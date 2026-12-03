@@ -1,0 +1,8 @@
+{
+  "id": "paseo-cursor-usage",
+  "name": "Cursor Usage",
+  "description": "Displays monthly personal Cursor quota usage in Paseo using Cursor CLI credentials.",
+  "requirements": {
+    "paseo": ">=0.18.2"
+  }
+}

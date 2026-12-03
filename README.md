@@ -1,0 +1,36 @@
+# paseo-plugins
+
+A collection of plugins for [Paseo](https://paseo.sh).
+
+## Plugins
+
+| Plugin | Type | Description | Install Source |
+| :--- | :--- | :--- | :--- |
+| [`paseo-cmd-enter-steer`](./paseo-cmd-enter-steer) | Client | When `Cmd/Ctrl+Enter` is configured to send & queue, pressing `Cmd/Ctrl+Enter` on an empty composer merges all queued messages and sends them immediately as **steer** (引导). | `github:stacezhou/paseo-plugins:paseo-cmd-enter-steer` |
+| [`paseo-agy-usage`](./paseo-agy-usage) | Server | Displays Antigravity (`agy`) 5-hour and weekly quota usage using local Antigravity CLI OAuth credentials. | `github:stacezhou/paseo-plugins:paseo-agy-usage` |
+| [`paseo-cursor-usage`](./paseo-cursor-usage) | Server | Displays monthly personal Cursor quota usage using local Cursor CLI (`cursor-agent`) credentials. | `github:stacezhou/paseo-plugins:paseo-cursor-usage` |
+
+## Installation
+
+### Paseo CLI
+
+```bash
+# Cmd+Enter empty composer -> steer queued messages
+paseo plugin install github:stacezhou/paseo-plugins:paseo-cmd-enter-steer
+
+# Antigravity (agy) usage source
+paseo plugin install github:stacezhou/paseo-plugins:paseo-agy-usage
+
+# Cursor usage source
+paseo plugin install github:stacezhou/paseo-plugins:paseo-cursor-usage
+```
+
+### Paseo Desktop / Web UI
+
+Open **Settings → Plugins → Install plugin** and paste any of the install sources from the table above (e.g. `github:stacezhou/paseo-plugins:paseo-cmd-enter-steer`).
+
+Make sure plugins are globally enabled (**Settings → Plugins → Enable plugins**, or `"pluginsEnabled": true` in `~/.paseo/config.json`).
+
+## License
+
+MIT

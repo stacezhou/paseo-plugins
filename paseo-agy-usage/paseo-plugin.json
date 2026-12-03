@@ -1,0 +1,8 @@
+{
+  "id": "paseo-agy-usage",
+  "name": "Antigravity Usage",
+  "description": "Displays Antigravity (agy) 5-hour and weekly quota usage in Paseo using local CLI OAuth credentials.",
+  "requirements": {
+    "paseo": ">=0.18.2"
+  }
+}

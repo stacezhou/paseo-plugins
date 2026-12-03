@@ -1,0 +1,31 @@
+{
+  "name": "paseo-agy-usage",
+  "version": "0.1.0",
+  "description": "Paseo plugin that displays Antigravity (agy) 5-hour and weekly quota usage using local CLI OAuth credentials.",
+  "license": "MIT",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/stacezhou/paseo-plugins.git",
+    "directory": "paseo-agy-usage"
+  },
+  "files": [
+    "paseo-plugin.json",
+    "OVERVIEW.md",
+    "OVERVIEW.zh-CN.md",
+    "icon.svg",
+    "index.server.ts",
+    "server/",
+    "shared/"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --test server/usage.test.ts"
+  },
+  "devDependencies": {
+    "@getpaseo/plugin": "0.18.2",
+    "@types/node": "^22.0.0",
+    "typescript": "^5.9.3",
+    "zod": "^4.4.3"
+  }
+}

@@ -1,0 +1,29 @@
+{
+  "name": "paseo-cmd-enter-steer",
+  "version": "0.1.0",
+  "description": "Paseo client plugin: when Cmd/Ctrl+Enter is configured to send and queue, pressing Cmd/Ctrl+Enter on an empty composer merges queued messages and sends them as steer.",
+  "license": "MIT",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/stacezhou/paseo-plugins.git",
+    "directory": "paseo-cmd-enter-steer"
+  },
+  "files": [
+    "paseo-plugin.json",
+    "OVERVIEW.md",
+    "OVERVIEW.zh-CN.md",
+    "README.md",
+    "index.client.ts",
+    "client/"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --experimental-strip-types --test client/steer-queued.test.ts"
+  },
+  "devDependencies": {
+    "@getpaseo/plugin": "0.18.2",
+    "@types/node": "^22.0.0",
+    "typescript": "^5.9.3"
+  }
+}

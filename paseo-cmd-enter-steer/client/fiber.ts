@@ -11,6 +11,7 @@ interface ReactFiberNode {
   return?: ReactFiberNode | null;
   child?: ReactFiberNode | null;
   sibling?: ReactFiberNode | null;
+  ref?: unknown;
   memoizedProps?: Record<string, unknown> | null;
   memoizedState?: ReactHookNode | null;
 }
@@ -20,9 +21,14 @@ interface ReactHookNode {
   next?: ReactHookNode | null;
 }
 
+interface MessageInputImperativeHandle {
+  replaceText(text: string, selection?: { start: number; end: number }): void;
+  getInputSnapshot?: () => unknown;
+}
+
 const MAX_ANCESTOR_STEPS = 80;
-const MAX_SUBTREE_NODES = 600;
-const MAX_HOOK_STEPS = 200;
+const MAX_SUBTREE_NODES = 1200;
+const MAX_HOOK_STEPS = 2000;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
@@ -179,6 +185,27 @@ function collectRenderedQueuedItems(
   return results;
 }
 
+function isMessageInputImperativeHandle(
+  value: unknown,
+): value is MessageInputImperativeHandle {
+  return (
+    isRecord(value) &&
+    typeof value.replaceText === "function" &&
+    typeof value.getInputSnapshot === "function"
+  );
+}
+
+function getImperativeHandleFromRef(
+  ref: unknown,
+): MessageInputImperativeHandle | null {
+  if (isRecord(ref) && "current" in ref) {
+    if (isMessageInputImperativeHandle(ref.current)) {
+      return ref.current;
+    }
+  }
+  return null;
+}
+
 function extractComposerHooks(
   composerFiber: ReactFiberNode,
   agentId: string,
@@ -186,9 +213,11 @@ function extractComposerHooks(
 ): {
   queueHandle: QueueStoreHandle | null;
   dispatchNative: NativeSteerDispatcher | null;
+  inputHandle: MessageInputImperativeHandle | null;
 } {
   let queueHandle: QueueStoreHandle | null = null;
   let dispatchNative: NativeSteerDispatcher | null = null;
+  let inputHandle: MessageInputImperativeHandle | null = null;
 
   let hook = composerFiber.memoizedState ?? null;
   let steps = 0;
@@ -218,23 +247,23 @@ function extractComposerHooks(
     }
 
     // useRef stores { current }
-    if (
-      !dispatchNative &&
-      isRecord(state) &&
-      "current" in state &&
-      isNativeSteerDispatcher(state.current)
-    ) {
-      dispatchNative = state.current;
+    if (isRecord(state) && "current" in state) {
+      if (!dispatchNative && isNativeSteerDispatcher(state.current)) {
+        dispatchNative = state.current;
+      }
+      if (!inputHandle && isMessageInputImperativeHandle(state.current)) {
+        inputHandle = state.current;
+      }
     }
 
-    if (queueHandle && dispatchNative) {
+    if (queueHandle && dispatchNative && inputHandle) {
       break;
     }
 
     hook = hook.next ?? null;
   }
 
-  return { queueHandle, dispatchNative };
+  return { queueHandle, dispatchNative, inputHandle };
 }
 
 export function inspectComposerFromInput(
@@ -249,10 +278,18 @@ export function inspectComposerFromInput(
   let messageInputFiber: ReactFiberNode | null = null;
   let messageInputProps: MessageInputPropsSnapshot | null = null;
   let composerFiber: ReactFiberNode | null = null;
+  let inputHandleFromFiber: MessageInputImperativeHandle | null = null;
   let steps = 0;
 
   while (current && steps < MAX_ANCESTOR_STEPS) {
     steps += 1;
+    const handleFromRef =
+      getImperativeHandleFromRef(current.ref) ??
+      getImperativeHandleFromRef(current.memoizedProps?.ref);
+    if (handleFromRef) {
+      inputHandleFromFiber = handleFromRef;
+    }
+
     if (!messageInputProps && isMessageInputProps(current.memoizedProps)) {
       messageInputFiber = current;
       messageInputProps = current.memoizedProps;
@@ -293,9 +330,33 @@ export function inspectComposerFromInput(
     ? collectRenderedQueuedItems(composerFiber)
     : [];
 
-  const { queueHandle, dispatchNative } = composerFiber
-    ? extractComposerHooks(composerFiber, agentId, renderedItems)
-    : { queueHandle: null, dispatchNative: null };
+  const { queueHandle, dispatchNative, inputHandle: inputHandleFromHooks } =
+    composerFiber
+      ? extractComposerHooks(composerFiber, agentId, renderedItems)
+      : { queueHandle: null, dispatchNative: null, inputHandle: null };
+
+  const inputHandle = inputHandleFromFiber ?? inputHandleFromHooks;
+
+  const composerOnChangeText =
+    composerFiber &&
+    isRecord(composerFiber.memoizedProps) &&
+    typeof composerFiber.memoizedProps.onChangeText === "function"
+      ? (composerFiber.memoizedProps.onChangeText as (text: string) => void)
+      : null;
+
+  const fallbackOnChangeText =
+    messageInputProps.onChangeText ?? composerOnChangeText;
+
+  const clearComposerText = (): void => {
+    if (inputHandle) {
+      inputHandle.replaceText("");
+    } else {
+      fallbackOnChangeText?.("");
+    }
+    if ("value" in inputElement && inputElement.value !== "") {
+      inputElement.value = "";
+    }
+  };
 
   const onChangeAttachments =
     composerFiber &&
@@ -313,6 +374,7 @@ export function inspectComposerFromInput(
     queueHandle,
     renderedItems,
     dispatchNative,
+    clearComposerText,
     clearComposerAttachments: onChangeAttachments
       ? () => onChangeAttachments([])
       : null,

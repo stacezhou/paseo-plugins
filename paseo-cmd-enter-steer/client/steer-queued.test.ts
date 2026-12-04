@@ -324,6 +324,48 @@ describe("steerAllQueuedMessages", () => {
     ]);
   });
 
+  it("uses clearComposerText to clear uncontrolled input after onEdit fallback", async () => {
+    const edited: string[] = [];
+    let domValue = "";
+    let onChangeTextCalled = false;
+
+    const ctx: ComposerContextSnapshot = {
+      serverId: "srv-1",
+      agentId: "agent-1",
+      messageInput: makeMessageInput({
+        onChangeText() {
+          onChangeTextCalled = true;
+        },
+      }),
+      queueHandle: null,
+      renderedItems: [
+        {
+          item: { id: "m1", text: "queued text", attachments: [] },
+          onEdit(id) {
+            edited.push(id);
+            domValue = "queued text";
+          },
+          onSendNow() {},
+        },
+      ],
+      dispatchNative: null,
+      clearComposerText() {
+        domValue = "";
+      },
+      clearComposerAttachments: null,
+    };
+
+    const result = await steerAllQueuedMessages(ctx, {
+      inFlightKeys: new Set(),
+      sendViaSdk: async () => {},
+    });
+
+    assert.deepEqual(result, { status: "steered", count: 1 });
+    assert.deepEqual(edited, ["m1"]);
+    assert.equal(domValue, "");
+    assert.equal(onChangeTextCalled, false);
+  });
+
   it("prevents concurrent duplicate steer sends for the same agent", async () => {
     const inFlightKeys = new Set<string>(["srv-1:agent-1"]);
     const queue = makeQueueStore({
@@ -412,5 +454,81 @@ describe("inspectComposerFromInput (React fiber extraction)", () => {
     assert.equal(snapshot.dispatchNative, nativeDispatch);
     assert.equal(snapshot.renderedItems.length, 1);
     assert.equal(snapshot.renderedItems[0]?.item.id, "q1");
+  });
+
+  it("extracts queueHandle and dispatchNative beyond 200 hooks and clears text via imperative replaceText", () => {
+    const queue = makeQueueStore({
+      "agent-1": [{ id: "q1", text: "queued text", attachments: [] }],
+    });
+
+    const nativeDispatch = async (
+      _agentId: string,
+      _text: string,
+      _attachments: readonly unknown[],
+      _activeTurnBehavior: "steer" | "interrupt",
+    ) => {
+      void "dispatchComposerAgentMessage";
+      void "activeTurnBehavior";
+    };
+
+    const replacedTexts: string[] = [];
+    const inputHandle = {
+      replaceText(text: string) {
+        replacedTexts.push(text);
+        fakeTextarea.value = text;
+      },
+      getInputSnapshot() {
+        return { text: fakeTextarea.value, selection: { start: 0, end: 0 } };
+      },
+    };
+
+    // Build a 260-node hook chain before queueHandle and dispatchNative
+    let tail: { memoizedState: unknown; next: unknown } = {
+      memoizedState: [queue.handle, ["srv-1"]],
+      next: {
+        memoizedState: { current: nativeDispatch },
+        next: null,
+      },
+    };
+    for (let i = 0; i < 260; i += 1) {
+      tail = { memoizedState: i, next: tail };
+    }
+
+    const composerFiber: Record<string, unknown> = {
+      memoizedProps: {
+        agentId: "agent-1",
+        serverId: "srv-1",
+        onChangeText: () => {},
+        onChangeAttachments: () => {},
+      },
+      memoizedState: tail,
+      child: null,
+    };
+
+    const messageInputFiber = {
+      ref: { current: inputHandle },
+      memoizedProps: makeMessageInput(),
+      return: composerFiber,
+    };
+
+    const textareaFiber = {
+      memoizedProps: {},
+      return: messageInputFiber,
+    };
+
+    const fakeTextarea = {
+      value: "queued text",
+      __reactFiber$test: textareaFiber,
+    } as unknown as HTMLTextAreaElement;
+
+    const snapshot = inspectComposerFromInput(fakeTextarea);
+    assert.ok(snapshot);
+    assert.equal(snapshot.queueHandle, queue.handle);
+    assert.equal(snapshot.dispatchNative, nativeDispatch);
+    assert.equal(typeof snapshot.clearComposerText, "function");
+
+    snapshot.clearComposerText?.();
+    assert.deepEqual(replacedTexts, [""]);
+    assert.equal(fakeTextarea.value, "");
   });
 });

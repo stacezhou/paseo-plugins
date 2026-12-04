@@ -177,7 +177,11 @@ export async function steerAllQueuedMessages(
           entry.onEdit(entry.item.id);
         }
       }
-      ctx.messageInput.onChangeText?.("");
+      if (ctx.clearComposerText) {
+        ctx.clearComposerText();
+      } else {
+        ctx.messageInput.onChangeText?.("");
+      }
       ctx.clearComposerAttachments?.();
     }
 

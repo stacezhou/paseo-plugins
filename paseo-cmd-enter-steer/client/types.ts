@@ -49,6 +49,7 @@ export interface ComposerContextSnapshot {
   readonly queueHandle: QueueStoreHandle | null;
   readonly renderedItems: readonly RenderedQueuedItem[];
   readonly dispatchNative: NativeSteerDispatcher | null;
+  readonly clearComposerText?: (() => void) | null;
   readonly clearComposerAttachments: (() => void) | null;
 }
 

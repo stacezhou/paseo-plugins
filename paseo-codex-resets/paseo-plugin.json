@@ -1,0 +1,6 @@
+{
+  "id": "paseo-codex-resets",
+  "name": "Codex Reset Cards",
+  "description": "Shows available Codex reset cards and expiration dates, with a desktop/web button to redeem a selected card.",
+  "requirements": { "paseo": ">=0.18.2" }
+}

@@ -3,12 +3,15 @@ import { describe, it } from "node:test";
 import {
   isModEnterKeydown,
   mergeQueuedMessages,
+  readQueuedMessages,
   shouldInterceptEmptyModEnter,
   steerAllQueuedMessages,
 } from "./steer-queued.ts";
 import { inspectComposerFromInput } from "./fiber.ts";
 import type {
   ComposerContextSnapshot,
+  HostAgentQueueItem,
+  HostAgentQueueModel,
   KeydownLikeEvent,
   MessageInputPropsSnapshot,
   QueuedComposerMessage,
@@ -74,6 +77,60 @@ function makeQueueStore(
       },
       write(updater) {
         store = updater(store);
+      },
+    },
+  };
+}
+
+function makeHostQueueModel(
+  initialItems: HostAgentQueueItem[],
+  busyIds: string[] = [],
+): {
+  items: HostAgentQueueItem[];
+  promoted: Array<{ messageId: string; behavior: "steer" | "interrupt" }>;
+  withdrawn: Array<{ messageId: string; optimistic?: boolean }>;
+  model: HostAgentQueueModel;
+} {
+  let items = [...initialItems];
+  const busy = new Set<string>(busyIds);
+  const promoted: Array<{ messageId: string; behavior: "steer" | "interrupt" }> = [];
+  const withdrawn: Array<{ messageId: string; optimistic?: boolean }> = [];
+
+  return {
+    get items() {
+      return items;
+    },
+    promoted,
+    withdrawn,
+    model: {
+      getSnapshot() {
+        return {
+          status: "ready",
+          held: false,
+          items,
+          busy,
+        };
+      },
+      subscribe() {
+        return () => {};
+      },
+      async withdraw(messageId, options) {
+        withdrawn.push({ messageId, optimistic: options?.optimistic });
+        const idx = items.findIndex((item) => item.id === messageId);
+        if (idx === -1) {
+          return { withdrawn: false, reason: "already_dispatching" };
+        }
+        const [removed] = items.splice(idx, 1);
+        return { withdrawn: true, item: removed! };
+      },
+      async promote(messageId, activeTurnBehavior) {
+        promoted.push({ messageId, behavior: activeTurnBehavior });
+        const idx = items.findIndex((item) => item.id === messageId);
+        if (idx === -1) {
+          return { promoted: false, reason: "already_dispatching" };
+        }
+        items.splice(idx, 1);
+        return { promoted: true };
       },
     },
   };
@@ -388,6 +445,149 @@ describe("steerAllQueuedMessages", () => {
     assert.deepEqual(result, { status: "in_flight" });
     assert.equal(queue.handle.read("agent-1").length, 1);
   });
+
+  it("promotes a single queued item natively via Paseo 0.19+ hostQueueModel", async () => {
+    const hostQueue = makeHostQueueModel([
+      {
+        id: "hq-1",
+        text: "single queued message",
+        attachments: [{ type: "uploaded_file", id: "u1" }],
+        sender: { kind: "user" },
+        state: "queued",
+      },
+    ]);
+
+    const ctx: ComposerContextSnapshot = {
+      serverId: "srv-1",
+      agentId: "agent-1",
+      messageInput: makeMessageInput(),
+      hostQueueModel: hostQueue.model,
+      queueHandle: null,
+      renderedItems: [],
+      dispatchNative: async () => {
+        assert.fail("single host queue item should use native promote");
+      },
+      clearComposerAttachments: null,
+    };
+
+    assert.equal(readQueuedMessages(ctx).length, 1);
+    const result = await steerAllQueuedMessages(ctx, {
+      inFlightKeys: new Set(),
+    });
+
+    assert.deepEqual(result, { status: "steered", count: 1 });
+    assert.deepEqual(hostQueue.promoted, [
+      { messageId: "hq-1", behavior: "steer" },
+    ]);
+    assert.equal(hostQueue.withdrawn.length, 0);
+    assert.equal(hostQueue.items.length, 0);
+  });
+
+  it("withdraws, wraps attachments, merges, and steers multiple user items via hostQueueModel", async () => {
+    const hostQueue = makeHostQueueModel(
+      [
+        {
+          id: "hq-busy",
+          text: "already sending",
+          sender: { kind: "user" },
+          state: "dispatching",
+        },
+        {
+          id: "hq-1",
+          text: "first queued",
+          attachments: [{ type: "uploaded_file", id: "att-1" }],
+          sender: { kind: "user" },
+          state: "queued",
+        },
+        {
+          id: "hq-2",
+          text: "second queued",
+          attachments: [{ type: "uploaded_file", id: "att-2" }],
+          sender: { kind: "user" },
+          state: "queued",
+        },
+      ],
+      [],
+    );
+
+    const dispatched: Array<{
+      agentId: string;
+      text: string;
+      attachments: readonly unknown[];
+      behavior: string;
+    }> = [];
+
+    const ctx: ComposerContextSnapshot = {
+      serverId: "srv-1",
+      agentId: "agent-1",
+      messageInput: makeMessageInput(),
+      hostQueueModel: hostQueue.model,
+      queueHandle: null,
+      renderedItems: [],
+      dispatchNative: async (agentId, text, attachments, behavior) => {
+        dispatched.push({ agentId, text, attachments, behavior });
+      },
+      clearComposerAttachments: null,
+    };
+
+    assert.deepEqual(
+      readQueuedMessages(ctx).map((m) => m.id),
+      ["hq-1", "hq-2"],
+    );
+
+    const result = await steerAllQueuedMessages(ctx, {
+      inFlightKeys: new Set(),
+    });
+
+    assert.deepEqual(result, { status: "steered", count: 2 });
+    assert.deepEqual(hostQueue.withdrawn, [
+      { messageId: "hq-1", optimistic: true },
+      { messageId: "hq-2", optimistic: true },
+    ]);
+    assert.deepEqual(dispatched, [
+      {
+        agentId: "agent-1",
+        text: "first queued\n\nsecond queued",
+        attachments: [
+          { kind: "agent_attachment", attachment: { type: "uploaded_file", id: "att-1" } },
+          { kind: "agent_attachment", attachment: { type: "uploaded_file", id: "att-2" } },
+        ],
+        behavior: "steer",
+      },
+    ]);
+  });
+
+  it("restores withdrawn text to composer if steer dispatch fails on hostQueueModel", async () => {
+    const hostQueue = makeHostQueueModel([
+      { id: "hq-1", text: "first", sender: { kind: "user" }, state: "queued" },
+      { id: "hq-2", text: "second", sender: { kind: "user" }, state: "queued" },
+    ]);
+
+    let restoredText: string | null = null;
+    const ctx: ComposerContextSnapshot = {
+      serverId: "srv-1",
+      agentId: "agent-1",
+      messageInput: makeMessageInput({
+        onChangeText(text) {
+          restoredText = text;
+        },
+      }),
+      hostQueueModel: hostQueue.model,
+      queueHandle: null,
+      renderedItems: [],
+      dispatchNative: async () => {
+        throw new Error("host disconnected");
+      },
+      clearComposerAttachments: null,
+    };
+
+    const result = await steerAllQueuedMessages(ctx, {
+      inFlightKeys: new Set(),
+    });
+
+    assert.equal(result.status, "failed");
+    assert.equal(restoredText, "first\n\nsecond");
+  });
 });
 
 describe("inspectComposerFromInput (React fiber extraction)", () => {
@@ -530,5 +730,85 @@ describe("inspectComposerFromInput (React fiber extraction)", () => {
     snapshot.clearComposerText?.();
     assert.deepEqual(replacedTexts, [""]);
     assert.equal(fakeTextarea.value, "");
+  });
+
+  it("extracts Paseo 0.19+ ComposerQueueTrack hostQueueModel and dispatchNative", () => {
+    const hostQueue = makeHostQueueModel([
+      { id: "hq-1", text: "queued on host", sender: { kind: "user" }, state: "queued" },
+    ]);
+
+    const nativeDispatch = async (
+      _agentId: string,
+      _text: string,
+      _attachments: readonly unknown[],
+      _activeTurnBehavior: "steer" | "interrupt",
+    ) => {
+      void "dispatchComposerAgentMessage";
+      void "activeTurnBehavior";
+    };
+
+    const composerQueueTrackFiber = {
+      memoizedProps: {
+        serverId: "srv-1",
+        agentId: "agent-1",
+        sendBehavior: "queue",
+        onRestore: () => {},
+        onAlreadySending: () => {},
+        onError: () => {},
+      },
+      memoizedState: {
+        // React Compiler memo cache hook followed by useActivatedStore's useMemo
+        memoizedState: new Array(52),
+        next: {
+          memoizedState: [hostQueue.model, ['["srv-1","agent-1"]']],
+          next: null,
+        },
+      },
+    };
+
+    const wrapperViewFiber = {
+      memoizedProps: {},
+      child: composerQueueTrackFiber,
+    };
+
+    const composerFiber: Record<string, unknown> = {
+      memoizedProps: {
+        agentId: "agent-1",
+        serverId: "srv-1",
+        onChangeText: () => {},
+        onChangeAttachments: () => {},
+      },
+      memoizedState: {
+        memoizedState: { current: nativeDispatch },
+        next: null,
+      },
+      child: wrapperViewFiber,
+    };
+
+    const messageInputFiber = {
+      memoizedProps: makeMessageInput(),
+      return: composerFiber,
+    };
+
+    const textareaFiber = {
+      memoizedProps: {},
+      return: messageInputFiber,
+    };
+
+    const fakeTextarea = {
+      __reactFiber$test: textareaFiber,
+    } as unknown as HTMLTextAreaElement;
+
+    const snapshot = inspectComposerFromInput(fakeTextarea);
+    assert.ok(snapshot);
+    assert.equal(snapshot.agentId, "agent-1");
+    assert.equal(snapshot.serverId, "srv-1");
+    assert.equal(snapshot.hostQueueModel, hostQueue.model);
+    assert.equal(snapshot.queueHandle, null);
+    assert.equal(snapshot.dispatchNative, nativeDispatch);
+    assert.deepEqual(
+      readQueuedMessages(snapshot).map((m) => m.id),
+      ["hq-1"],
+    );
   });
 });

@@ -1,5 +1,7 @@
 import type {
   ComposerContextSnapshot,
+  HostAgentQueueItem,
+  HostAgentQueueModel,
   KeydownLikeEvent,
   MessageInputPropsSnapshot,
   QueuedComposerMessage,
@@ -123,9 +125,52 @@ export function mergeQueuedMessages(
   };
 }
 
+function readHostQueuedItems(
+  model: HostAgentQueueModel,
+): HostAgentQueueItem[] {
+  const snapshot = model.getSnapshot();
+  if (!snapshot || !Array.isArray(snapshot.items)) {
+    return [];
+  }
+  const busy = snapshot.busy;
+  return snapshot.items.filter(
+    (item) =>
+      item.state !== "dispatching" &&
+      !(busy && typeof busy.has === "function" && busy.has(item.id)),
+  );
+}
+
+function toQueuedComposerMessage(
+  item: HostAgentQueueItem,
+  wrapAttachments: boolean,
+): QueuedComposerMessage {
+  const rawAttachments = Array.isArray(item.attachments) ? item.attachments : [];
+  const attachments = wrapAttachments
+    ? rawAttachments.map((attachment) => ({
+        kind: "agent_attachment",
+        attachment,
+      }))
+    : rawAttachments;
+  return {
+    id: item.id,
+    text: item.text,
+    attachments,
+  };
+}
+
 export function readQueuedMessages(
   ctx: ComposerContextSnapshot,
 ): readonly QueuedComposerMessage[] {
+  if (ctx.hostQueueModel) {
+    try {
+      const fromHost = readHostQueuedItems(ctx.hostQueueModel);
+      if (fromHost.length > 0) {
+        return fromHost.map((item) => toQueuedComposerMessage(item, false));
+      }
+    } catch {
+      // Fall back to legacy queue handles below
+    }
+  }
   if (ctx.queueHandle) {
     try {
       const fromStore = ctx.queueHandle.read(ctx.agentId);
@@ -139,6 +184,84 @@ export function readQueuedMessages(
   return ctx.renderedItems.map((entry) => entry.item);
 }
 
+async function steerViaHostQueueModel(
+  ctx: ComposerContextSnapshot,
+  model: HostAgentQueueModel,
+  options: SteerExecutionOptions,
+): Promise<SteerQueuedResult> {
+  const hostItems = readHostQueuedItems(model);
+  if (hostItems.length === 0) {
+    return { status: "empty" };
+  }
+
+  const userItems = hostItems.filter(
+    (item) => !item.sender || item.sender.kind === "user",
+  );
+
+  // When only one item (or at most one user item) is queued, promote it natively.
+  if (hostItems.length === 1 || userItems.length <= 1) {
+    const target = userItems.length === 1 ? userItems[0]! : hostItems[0]!;
+    const promoted = await model.promote(target.id, "steer");
+    if (promoted && promoted.promoted) {
+      return { status: "steered", count: 1 };
+    }
+    return { status: "empty" };
+  }
+
+  // Multiple user messages queued: withdraw in FIFO order, merge, and dispatch as steer.
+  const withdrawnItems: HostAgentQueueItem[] = [];
+  try {
+    for (const item of userItems) {
+      const result = await model.withdraw(item.id, { optimistic: true });
+      if (result && result.withdrawn) {
+        withdrawnItems.push(result.item);
+      }
+    }
+
+    if (withdrawnItems.length === 0) {
+      return { status: "empty" };
+    }
+
+    const merged = mergeQueuedMessages(
+      withdrawnItems.map((item) => toQueuedComposerMessage(item, true)),
+    );
+    if (!merged) {
+      return { status: "empty" };
+    }
+
+    if (ctx.dispatchNative) {
+      await ctx.dispatchNative(
+        ctx.agentId,
+        merged.text,
+        merged.attachments,
+        "steer",
+      );
+    } else if (options.sendViaSdk && merged.attachments.length === 0) {
+      await options.sendViaSdk(ctx.serverId, ctx.agentId, merged.text);
+    } else {
+      throw new Error(
+        "Unable to dispatch queued message with attachments without native composer dispatcher.",
+      );
+    }
+
+    return { status: "steered", count: withdrawnItems.length };
+  } catch (error) {
+    if (withdrawnItems.length > 0) {
+      const fallbackMerged = mergeQueuedMessages(
+        withdrawnItems.map((item) => toQueuedComposerMessage(item, false)),
+      );
+      if (fallbackMerged && fallbackMerged.text.length > 0) {
+        try {
+          ctx.messageInput.onChangeText?.(fallbackMerged.text);
+        } catch {
+          // Ignore restore errors
+        }
+      }
+    }
+    return { status: "failed", error };
+  }
+}
+
 export async function steerAllQueuedMessages(
   ctx: ComposerContextSnapshot,
   options: SteerExecutionOptions,
@@ -146,6 +269,17 @@ export async function steerAllQueuedMessages(
   const flightKey = `${ctx.serverId ?? "default"}:${ctx.agentId}`;
   if (options.inFlightKeys.has(flightKey)) {
     return { status: "in_flight" };
+  }
+
+  if (ctx.hostQueueModel) {
+    options.inFlightKeys.add(flightKey);
+    try {
+      return await steerViaHostQueueModel(ctx, ctx.hostQueueModel, options);
+    } catch (error) {
+      return { status: "failed", error };
+    } finally {
+      options.inFlightKeys.delete(flightKey);
+    }
   }
 
   const queuedItems = readQueuedMessages(ctx);

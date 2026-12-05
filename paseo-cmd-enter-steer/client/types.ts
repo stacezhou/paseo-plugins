@@ -4,6 +4,51 @@ export interface QueuedComposerMessage {
   readonly attachments: readonly unknown[];
 }
 
+export interface HostAgentQueueSender {
+  readonly kind: string;
+  readonly [key: string]: unknown;
+}
+
+export interface HostAgentQueueItem {
+  readonly id: string;
+  readonly text: string;
+  readonly attachments?: readonly unknown[];
+  readonly sender?: HostAgentQueueSender;
+  readonly state?: string;
+  readonly held?: boolean;
+  readonly providerSwitch?: unknown;
+}
+
+export interface HostAgentQueueSnapshot {
+  readonly status?: string;
+  readonly held?: boolean;
+  readonly items: readonly HostAgentQueueItem[];
+  readonly busy?: ReadonlySet<string>;
+}
+
+export type HostQueueWithdrawResult =
+  | null
+  | { readonly withdrawn: true; readonly item: HostAgentQueueItem }
+  | { readonly withdrawn: false; readonly reason: string };
+
+export type HostQueuePromoteResult =
+  | null
+  | { readonly promoted: true }
+  | { readonly promoted: false; readonly reason: string };
+
+export interface HostAgentQueueModel {
+  getSnapshot(): HostAgentQueueSnapshot;
+  subscribe(listener: () => void): () => void;
+  withdraw(
+    messageId: string,
+    options?: { optimistic?: boolean },
+  ): Promise<HostQueueWithdrawResult>;
+  promote(
+    messageId: string,
+    activeTurnBehavior: "steer" | "interrupt",
+  ): Promise<HostQueuePromoteResult>;
+}
+
 export interface QueueStoreHandle {
   read(agentId: string): readonly QueuedComposerMessage[];
   write(
@@ -46,6 +91,7 @@ export interface ComposerContextSnapshot {
   readonly serverId: string | null;
   readonly agentId: string;
   readonly messageInput: MessageInputPropsSnapshot;
+  readonly hostQueueModel?: HostAgentQueueModel | null;
   readonly queueHandle: QueueStoreHandle | null;
   readonly renderedItems: readonly RenderedQueuedItem[];
   readonly dispatchNative: NativeSteerDispatcher | null;

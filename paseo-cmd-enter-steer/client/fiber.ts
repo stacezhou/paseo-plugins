@@ -1,5 +1,6 @@
 import type {
   ComposerContextSnapshot,
+  HostAgentQueueModel,
   MessageInputPropsSnapshot,
   NativeSteerDispatcher,
   QueuedComposerMessage,
@@ -88,6 +89,66 @@ function isQueueStoreHandle(value: unknown): value is QueueStoreHandle {
   );
 }
 
+function isHostAgentQueueModel(value: unknown): value is HostAgentQueueModel {
+  return (
+    isRecord(value) &&
+    typeof value.getSnapshot === "function" &&
+    typeof value.withdraw === "function" &&
+    typeof value.promote === "function" &&
+    typeof value.subscribe === "function"
+  );
+}
+
+function isComposerQueueTrackFiber(
+  fiber: ReactFiberNode,
+  agentId: string,
+  serverId: string | null,
+): boolean {
+  const props = fiber.memoizedProps;
+  if (!isRecord(props) || fiber.memoizedState == null) {
+    return false;
+  }
+  if (props.agentId !== agentId) {
+    return false;
+  }
+  if (serverId !== null && props.serverId !== serverId) {
+    return false;
+  }
+  return (
+    typeof props.onRestore === "function" ||
+    typeof props.onAlreadySending === "function"
+  );
+}
+
+function extractHostQueueModelFromHooks(
+  fiber: ReactFiberNode,
+): HostAgentQueueModel | null {
+  let hook = fiber.memoizedState ?? null;
+  let steps = 0;
+
+  while (hook && steps < MAX_HOOK_STEPS) {
+    steps += 1;
+    const state = hook.memoizedState;
+
+    // useMemo stores [memoizedValue, deps]
+    if (Array.isArray(state) && state.length === 2 && isHostAgentQueueModel(state[0])) {
+      return state[0];
+    }
+
+    if (isHostAgentQueueModel(state)) {
+      return state;
+    }
+
+    if (isRecord(state) && "current" in state && isHostAgentQueueModel(state.current)) {
+      return state.current;
+    }
+
+    hook = hook.next ?? null;
+  }
+
+  return null;
+}
+
 function isNativeSteerDispatcher(value: unknown): value is NativeSteerDispatcher {
   if (typeof value !== "function" || value.length !== 4) {
     return false;
@@ -143,10 +204,16 @@ export function findComposerInputElement(
   return null;
 }
 
-function collectRenderedQueuedItems(
+function collectComposerSubtreeQueueInfo(
   rootFiber: ReactFiberNode,
-): RenderedQueuedItem[] {
-  const results: RenderedQueuedItem[] = [];
+  agentId: string,
+  serverId: string | null,
+): {
+  hostQueueModel: HostAgentQueueModel | null;
+  renderedItems: RenderedQueuedItem[];
+} {
+  let hostQueueModel: HostAgentQueueModel | null = null;
+  const renderedItems: RenderedQueuedItem[] = [];
   const seenIds = new Set<string>();
   const stack: ReactFiberNode[] = [];
   if (rootFiber.child) {
@@ -158,6 +225,10 @@ function collectRenderedQueuedItems(
     const node = stack.pop()!;
     visited += 1;
 
+    if (!hostQueueModel && isComposerQueueTrackFiber(node, agentId, serverId)) {
+      hostQueueModel = extractHostQueueModelFromHooks(node);
+    }
+
     const props = node.memoizedProps;
     if (
       isRecord(props) &&
@@ -167,7 +238,7 @@ function collectRenderedQueuedItems(
       !seenIds.has(props.item.id)
     ) {
       seenIds.add(props.item.id);
-      results.push({
+      renderedItems.push({
         item: props.item,
         onEdit: props.onEdit as (messageId: string) => void,
         onSendNow: props.onSendNow as (messageId: string) => void,
@@ -182,7 +253,7 @@ function collectRenderedQueuedItems(
     }
   }
 
-  return results;
+  return { hostQueueModel, renderedItems };
 }
 
 function isMessageInputImperativeHandle(
@@ -326,9 +397,9 @@ export function inspectComposerFromInput(
     return null;
   }
 
-  const renderedItems = composerFiber
-    ? collectRenderedQueuedItems(composerFiber)
-    : [];
+  const { hostQueueModel, renderedItems } = composerFiber
+    ? collectComposerSubtreeQueueInfo(composerFiber, agentId, serverId)
+    : { hostQueueModel: null, renderedItems: [] };
 
   const { queueHandle, dispatchNative, inputHandle: inputHandleFromHooks } =
     composerFiber
@@ -371,6 +442,7 @@ export function inspectComposerFromInput(
     serverId,
     agentId,
     messageInput: messageInputProps,
+    hostQueueModel,
     queueHandle,
     renderedItems,
     dispatchNative,

@@ -500,7 +500,7 @@ export class GoalTrackerEngine {
       const goal: Goal = {
         id,
         title: input.title.trim(),
-        description: (input.description ?? "").trim(),
+        description: input.description ?? "",
         status,
         priority: input.priority ?? "P2",
         progress,
@@ -542,7 +542,7 @@ export class GoalTrackerEngine {
       : normalizeKeyResults(patch.keyResults, target.keyResults, nowIso);
 
     if (patch.title !== undefined && patch.title.trim()) target.title = patch.title.trim();
-    if (patch.description !== undefined) target.description = patch.description.trim();
+    if (patch.description !== undefined) target.description = patch.description;
     if (patch.priority !== undefined) target.priority = patch.priority;
     if (patch.startAt !== undefined) target.startAt = patch.startAt;
     if (dueAt !== undefined) target.dueAt = dueAt;

@@ -172,7 +172,7 @@ export const goalSchema = z.object({
 export const goalInputSchema = z.object({
   id: z.string().trim().min(1).max(80).optional(),
   title: z.string().trim().min(1).max(200),
-  description: z.string().trim().max(20_000).default(""),
+  description: z.string().max(20_000).default(""),
   status: goalStatusSchema.optional(),
   priority: goalPrioritySchema.optional(),
   progress: z.number().min(0).max(100).nullable().optional(),
@@ -187,7 +187,7 @@ export const goalInputSchema = z.object({
 export const goalPatchSchema = z.object({
   id: z.string().trim().min(1),
   title: z.string().trim().min(1).max(200).optional(),
-  description: z.string().trim().max(20_000).optional(),
+  description: z.string().max(20_000).optional(),
   status: goalStatusSchema.optional(),
   priority: goalPrioritySchema.optional(),
   progress: z.number().min(0).max(100).nullable().optional(),

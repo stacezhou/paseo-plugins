@@ -35,6 +35,33 @@ function createFakeNotifier() {
 }
 
 describe("GoalTrackerEngine + Health Radar + Cross-Host Handoff + Recovery", () => {
+  it("preserves Markdown indentation, hard-break spaces and blank lines through save, patch and reload", async () => {
+    const store = new MemoryGoalStore();
+    const tracker = new GoalTrackerEngine({ store });
+    await tracker.initialize();
+    try {
+      const description = "    indented code\n\n正文  \n下一行\n\n";
+      const input = goalInputSchema.parse({ id: "markdown", title: "Markdown", description });
+      assert.equal(input.description, description);
+      await tracker.saveGoal(input);
+      assert.equal((await store.read())[0].description, description);
+      const patch = goalPatchSchema.parse({ id: "markdown", description: `${description}\n` });
+      assert.equal(patch.description, `${description}\n`);
+      await tracker.patchGoal(patch);
+      assert.equal((await store.read())[0].description, patch.description);
+      await tracker.saveGoal({ ...input, description });
+      const reopened = new GoalTrackerEngine({ store });
+      await reopened.initialize();
+      try {
+        assert.equal(reopened.snapshot().goals[0].description, description);
+      } finally {
+        await reopened.dispose();
+      }
+    } finally {
+      await tracker.dispose();
+    }
+  });
+
   it("defaults priority to P2 and persists every priority through create, patch, and save updates", async () => {
     const store = new MemoryGoalStore();
     const tracker = new GoalTrackerEngine({ store });

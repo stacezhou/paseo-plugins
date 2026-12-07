@@ -135,7 +135,7 @@ export function GoalDetail({
 
   useEffect(() => {
     if (!descDirty) setDescDraft(goal.description);
-    else if (descDraft.trim() === goal.description.trim()) setDescDirty(false);
+    else if (descDraft === goal.description) setDescDirty(false);
   }, [goal.description, descDirty, descDraft]);
 
   const togglePanel = (p: typeof activePanel) => {
@@ -167,8 +167,8 @@ export function GoalDetail({
   };
 
   const commitDesc = async () => {
-    const next = descDraft.trim();
-    if (next !== goal.description.trim()) {
+    const next = descDraft;
+    if (next !== goal.description) {
       await onPatchGoal({ id: goal.id, description: next });
     } else {
       setDescDirty(false);
@@ -562,7 +562,8 @@ export function GoalDetail({
                 value={descDraft}
                 onChangeText={(txt) => {
                   setDescDraft(txt);
-                  setDescDirty(txt.trim() !== goal.description.trim());
+                  // Newlines, indentation and trailing spaces are meaningful Markdown edits.
+                  setDescDirty(txt !== goal.description);
                 }}
                 onBlur={() => void commitDesc()}
                 multiline

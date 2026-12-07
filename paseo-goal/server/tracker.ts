@@ -1,0 +1,1314 @@
+import { randomUUID } from "node:crypto";
+import type {
+  BoundSession,
+  BoundSessionRole,
+  Goal,
+  GoalInput,
+  GoalPatch,
+  HostInfo,
+  LiveSession,
+  TrackerSnapshot,
+} from "../shared/contracts.ts";
+import {
+  boundSessionKey,
+  evaluateGoalRadar,
+  formatDuration,
+  getChildren,
+  getDescendants,
+  makeSessionKey,
+  toDateOnlyString,
+  wouldCreateDepCycle,
+  wouldCreateParentCycle,
+} from "../shared/health.ts";
+import type { DiscoveredAgent, FleetBridge, PaseoApi } from "./fleet.ts";
+import type { GoalStore } from "./store.ts";
+
+export interface GoalNotifier {
+  send(input: {
+    title: string;
+    body: string;
+    key?: string;
+    open?: { type: "agent"; agentId: string } | { type: "screen"; screenId: string; params?: Record<string, string> };
+  }): Promise<unknown>;
+}
+
+export interface TrackerOptions {
+  store: GoalStore;
+  fleet?: FleetBridge;
+  notifier?: GoalNotifier;
+  now?: () => Date;
+  autoResumeCooldownMs?: number;
+  sequentialHandoffGapMs?: number;
+}
+
+const DEFAULT_COOLDOWN_MS = 30_000;
+const DEFAULT_SEQ_HANDOFF_GAP_MS = 5_000;
+
+function normalizeDependencies(goals: readonly Goal[], targetId: string, deps: readonly string[]): string[] {
+  const validIds = new Set(goals.map((g) => g.id));
+  const out: string[] = [];
+  for (const raw of deps) {
+    const depId = raw.trim();
+    if (!depId || depId === targetId || !validIds.has(depId) || out.includes(depId)) continue;
+    if (wouldCreateDepCycle(goals, targetId, depId)) continue;
+    out.push(depId);
+  }
+  return out;
+}
+
+function parseExplicitDeps(labels?: Record<string, string>, metadata?: Record<string, unknown>): string[] {
+  const out: string[] = [];
+  const fromMeta = metadata?.["paseo-goal.dependsOn"];
+  if (Array.isArray(fromMeta)) {
+    for (const item of fromMeta) {
+      if (typeof item === "string" && item.trim()) out.push(item.trim());
+    }
+  } else if (typeof fromMeta === "string" && fromMeta.trim()) {
+    for (const part of fromMeta.split(",")) {
+      if (part.trim()) out.push(part.trim());
+    }
+  }
+  const fromLabel = labels?.["paseo-goal.depends-on"];
+  if (typeof fromLabel === "string" && fromLabel.trim()) {
+    for (const part of fromLabel.split(",")) {
+      if (part.trim()) out.push(part.trim());
+    }
+  }
+  return out;
+}
+
+export class GoalTrackerEngine {
+  private readonly store: GoalStore;
+  private readonly fleet: FleetBridge | null;
+  private readonly notifier: GoalNotifier | null;
+  private readonly now: () => Date;
+  private readonly autoResumeCooldownMs: number;
+  private readonly sequentialHandoffGapMs: number;
+
+  private goals: Goal[] = [];
+  private selfHost: { serverId: string; label: string } = { serverId: "local", label: "本机" };
+  private hosts: HostInfo[] = [{ serverId: "local", label: "本机", self: true, status: "online" }];
+  private liveSessions = new Map<string, LiveSession>();
+  private activeTurnStarts = new Map<string, number>(); // SessionKey -> epoch ms
+  private lastError: string | null = null;
+  private listeners = new Set<(snapshot: TrackerSnapshot) => void>();
+  private writeQueue: Promise<void> = Promise.resolve();
+  private disposed = false;
+
+  constructor(options: TrackerOptions) {
+    this.store = options.store;
+    this.fleet = options.fleet ?? null;
+    this.notifier = options.notifier ?? null;
+    this.now = options.now ?? (() => new Date());
+    this.autoResumeCooldownMs = options.autoResumeCooldownMs ?? DEFAULT_COOLDOWN_MS;
+    this.sequentialHandoffGapMs = options.sequentialHandoffGapMs ?? DEFAULT_SEQ_HANDOFF_GAP_MS;
+  }
+
+  async initialize(): Promise<void> {
+    this.goals = await this.store.read();
+    this.emit();
+  }
+
+  async dispose(): Promise<void> {
+    this.disposed = true;
+    await this.writeQueue.catch(() => undefined);
+    this.fleet?.dispose();
+    this.listeners.clear();
+  }
+
+  getSelfHostId(): string {
+    return this.fleet?.getSelfHost().serverId ?? this.selfHost.serverId;
+  }
+
+  getSelfHostLabel(): string {
+    return this.fleet?.getSelfHost().label ?? this.selfHost.label;
+  }
+
+  snapshot(): TrackerSnapshot {
+    const liveObj: Record<string, LiveSession> = {};
+    for (const [key, item] of this.liveSessions.entries()) {
+      liveObj[key] = structuredClone(item);
+    }
+    return {
+      selfHostId: this.getSelfHostId(),
+      selfHostLabel: this.getSelfHostLabel(),
+      hosts: this.hosts.map((h) => ({ ...h })),
+      goals: structuredClone(this.goals),
+      liveSessions: liveObj,
+      error: this.lastError,
+    };
+  }
+
+  subscribe(listener: (snapshot: TrackerSnapshot) => void): () => void {
+    this.listeners.add(listener);
+    listener(this.snapshot());
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  private emit(): void {
+    const snap = this.snapshot();
+    for (const listener of this.listeners) {
+      try {
+        listener(snap);
+      } catch {
+        // Isolate subscriber errors
+      }
+    }
+  }
+
+  private enqueueWrite<T>(work: () => Promise<T> | T): Promise<T> {
+    const run = this.writeQueue.then(async () => work());
+    this.writeQueue = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
+  private async persist(): Promise<void> {
+    this.lastError = null;
+    await this.store.write(this.goals);
+    this.emit();
+  }
+
+  findGoalsForSession(serverId: string, agentId: string): Goal[] {
+    const targetKey = makeSessionKey(serverId, agentId);
+    return this.goals.filter(
+      (g) => !g.archivedAt && g.sessions.some((s) => boundSessionKey(s) === targetKey),
+    );
+  }
+
+  private findPrimaryGoalForSession(sessionKey: string): Goal | null {
+    const matches = this.goals.filter(
+      (g) => !g.archivedAt && g.status !== "done" && g.sessions.some((s) => boundSessionKey(s) === sessionKey),
+    );
+    if (matches.length === 0) return null;
+    return matches.find((g) => g.sessions.some((s) => boundSessionKey(s) === sessionKey && s.role === "primary")) ?? matches[0];
+  }
+
+  // ==========================================================================
+  // Goal CRUD, Arbitrary Nesting, Archive & Safe Delete
+  // ==========================================================================
+
+  async saveGoal(input: GoalInput, originOverride?: Goal["origin"]): Promise<TrackerSnapshot> {
+    return this.enqueueWrite(async () => {
+      const nowIso = this.now().toISOString();
+      const todayYmd = toDateOnlyString(this.now());
+
+      if (input.id) {
+        const existing = this.goals.find((g) => g.id === input.id);
+        if (existing) {
+          this.applyPatchInMemory(
+            existing,
+            {
+              id: existing.id,
+              title: input.title,
+              description: input.description,
+              status: input.status,
+              progress: input.progress,
+              parentId: input.parentId,
+              dependencies: input.dependencies,
+              startAt: input.startAt,
+              dueAt: input.dueAt,
+              recoveryMode: input.recoveryMode,
+            },
+            nowIso,
+          );
+          await this.persist();
+          return this.snapshot();
+        }
+      }
+
+      const id = input.id ?? `goal-${randomUUID().slice(0, 8)}`;
+      const parentId =
+        input.parentId && this.goals.some((g) => g.id === input.parentId && !g.archivedAt)
+          ? input.parentId
+          : null;
+      const status = input.status ?? "todo";
+      const progress =
+        typeof input.progress === "number"
+          ? Math.max(0, Math.min(100, Math.round(input.progress)))
+          : status === "done"
+            ? 100
+            : status === "in_review"
+              ? 90
+              : null;
+
+      const goal: Goal = {
+        id,
+        title: input.title.trim(),
+        description: (input.description ?? "").trim(),
+        status,
+        progress,
+        parentId,
+        dependencies: normalizeDependencies(this.goals, id, input.dependencies ?? []),
+        sessions: [],
+        startAt: input.startAt === undefined ? todayYmd : input.startAt,
+        dueAt: input.dueAt ?? null,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+        startedAt: status === "in_progress" || status === "in_review" || status === "done" ? nowIso : null,
+        completedAt: status === "done" ? nowIso : null,
+        activeMs: 0,
+        archivedAt: null,
+        origin: originOverride ?? { kind: "manual" },
+        recovery: {
+          mode: input.recoveryMode ?? "retry_errors",
+          maxAttempts: 2,
+          attempts: 0,
+          lastAttemptAt: null,
+          pendingCheck: null,
+        },
+      };
+
+      this.goals.push(goal);
+      await this.persist();
+      return this.snapshot();
+    });
+  }
+
+  private applyPatchInMemory(target: Goal, patch: GoalPatch, nowIso: string): { enteredReview: boolean } {
+    let enteredReview = false;
+
+    if (patch.title !== undefined && patch.title.trim()) target.title = patch.title.trim();
+    if (patch.description !== undefined) target.description = patch.description.trim();
+    if (patch.startAt !== undefined) target.startAt = patch.startAt;
+    if (patch.dueAt !== undefined) target.dueAt = patch.dueAt;
+
+    if (patch.parentId !== undefined) {
+      const nextParent =
+        patch.parentId && this.goals.some((g) => g.id === patch.parentId && !g.archivedAt)
+          ? patch.parentId
+          : null;
+      if (!wouldCreateParentCycle(this.goals, target.id, nextParent)) {
+        target.parentId = nextParent;
+      }
+    }
+
+    if (patch.dependencies !== undefined) {
+      target.dependencies = normalizeDependencies(this.goals, target.id, patch.dependencies);
+    }
+
+    if (patch.progress !== undefined) {
+      target.progress = patch.progress === null ? null : Math.max(0, Math.min(100, Math.round(patch.progress)));
+      if (target.progress === 100 && patch.status === undefined) {
+        target.status = "done";
+        target.completedAt = target.completedAt ?? nowIso;
+        target.recovery.pendingCheck = null;
+      } else if (target.progress !== null && target.progress > 0 && target.status === "todo" && patch.status === undefined) {
+        target.status = "in_progress";
+        target.startedAt = target.startedAt ?? nowIso;
+      }
+    }
+
+    if (patch.recoveryMode !== undefined) {
+      target.recovery.mode = patch.recoveryMode;
+    }
+
+    if (patch.clearPendingCheck) {
+      target.recovery.pendingCheck = null;
+      target.recovery.attempts = 0;
+    }
+
+    if (patch.status !== undefined && patch.status !== target.status) {
+      const prev = target.status;
+      target.status = patch.status;
+      if ((patch.status === "in_progress" || patch.status === "in_review") && !target.startedAt) {
+        target.startedAt = nowIso;
+      }
+      if (patch.status === "in_review" && prev !== "in_review") {
+        enteredReview = true;
+        if (target.progress === null || target.progress < 90) target.progress = 90;
+      }
+      if (patch.status === "done") {
+        target.completedAt = nowIso;
+        target.progress = 100;
+        target.recovery.pendingCheck = null;
+        target.recovery.attempts = 0;
+      } else if (prev === "done") {
+        target.completedAt = null;
+        if (target.progress === 100) target.progress = 80;
+      }
+    }
+
+    target.updatedAt = nowIso;
+    return { enteredReview };
+  }
+
+  async patchGoal(patch: GoalPatch): Promise<TrackerSnapshot> {
+    let reviewGoal: Goal | null = null;
+    const snap = await this.enqueueWrite(async () => {
+      const target = this.goals.find((g) => g.id === patch.id);
+      if (!target) throw new Error(`找不到目标 ${patch.id}`);
+      const { enteredReview } = this.applyPatchInMemory(target, patch, this.now().toISOString());
+      if (enteredReview) reviewGoal = structuredClone(target);
+      await this.persist();
+      return this.snapshot();
+    });
+
+    if (reviewGoal) {
+      await this.notifyHuman({
+        title: `待人审：${(reviewGoal as Goal).title}`,
+        body: "目标已提交待人工验收，点击打开目标雷达确认完成或打回继续。",
+        key: `goal-review:${(reviewGoal as Goal).id}`,
+        open: { type: "screen", screenId: "goals", params: { goalId: (reviewGoal as Goal).id } },
+      });
+    }
+    return snap;
+  }
+
+  async archiveGoal(id: string, archived: boolean): Promise<TrackerSnapshot> {
+    return this.enqueueWrite(async () => {
+      const target = this.goals.find((g) => g.id === id);
+      if (!target) throw new Error(`找不到目标 ${id}`);
+      const nowIso = this.now().toISOString();
+      const nowMs = this.now().getTime();
+      const subtree = [target, ...getDescendants(this.goals, id, true)];
+
+      if (archived) {
+        for (const item of subtree) {
+          // Bank any active session durations before archiving
+          for (const bs of item.sessions) {
+            const key = boundSessionKey(bs);
+            const startMs = this.activeTurnStarts.get(key);
+            if (startMs !== undefined) {
+              item.activeMs += Math.max(0, nowMs - startMs);
+              this.activeTurnStarts.delete(key);
+            }
+          }
+          item.archivedAt = nowIso;
+          item.recovery.pendingCheck = null;
+          item.updatedAt = nowIso;
+        }
+      } else {
+        for (const item of subtree) {
+          item.archivedAt = null;
+          item.updatedAt = nowIso;
+        }
+        // If parent is still archived, detach restored root cleanly to top level
+        if (target.parentId) {
+          const parent = this.goals.find((g) => g.id === target.parentId);
+          if (!parent || parent.archivedAt) target.parentId = null;
+        }
+      }
+
+      await this.persist();
+      return this.snapshot();
+    });
+  }
+
+  async removeGoal(id: string, cascade = false): Promise<TrackerSnapshot> {
+    const detachedSessions: Array<{ serverId: string; agentId: string }> = [];
+    const snap = await this.enqueueWrite(async () => {
+      const target = this.goals.find((g) => g.id === id);
+      if (!target) return this.snapshot();
+
+      const removedIds = new Set<string>([id]);
+      if (cascade) {
+        for (const d of getDescendants(this.goals, id, true)) removedIds.add(d.id);
+      } else {
+        for (const g of this.goals) {
+          if (g.parentId === id) {
+            g.parentId = target.parentId;
+            g.updatedAt = this.now().toISOString();
+          }
+        }
+      }
+
+      for (const g of this.goals) {
+        if (removedIds.has(g.id)) {
+          for (const bs of g.sessions) {
+            detachedSessions.push({ serverId: bs.serverId, agentId: bs.agentId });
+          }
+        }
+      }
+
+      this.goals = this.goals.filter((g) => !removedIds.has(g.id));
+      for (const g of this.goals) {
+        if (g.dependencies.some((dep) => removedIds.has(dep))) {
+          g.dependencies = g.dependencies.filter((dep) => !removedIds.has(dep));
+          g.updatedAt = this.now().toISOString();
+        }
+      }
+
+      await this.persist();
+      return this.snapshot();
+    });
+
+    // Clear metadata tags on detached agents best-effort
+    for (const s of detachedSessions) {
+      if (this.findGoalsForSession(s.serverId, s.agentId).length === 0) {
+        void this.fleet?.setAgentGoalMetadata(s.serverId, s.agentId, null);
+      }
+    }
+    return snap;
+  }
+
+  // ==========================================================================
+  // Cross-Host Session Binding & Controls
+  // ==========================================================================
+
+  async bindSession(input: {
+    goalId: string;
+    serverId?: string;
+    hostLabel?: string;
+    agentId: string;
+    workspaceId?: string | null;
+    workspaceName?: string | null;
+    title?: string;
+    provider?: string;
+    role?: BoundSessionRole;
+  }): Promise<TrackerSnapshot> {
+    const serverId = input.serverId?.trim() || this.getSelfHostId();
+    const hostLabel = input.hostLabel?.trim() || this.fleet?.getHostLabel(serverId) || this.getSelfHostLabel();
+    const key = makeSessionKey(serverId, input.agentId);
+
+    const snap = await this.enqueueWrite(async () => {
+      const target = this.goals.find((g) => g.id === input.goalId);
+      if (!target) throw new Error(`找不到目标 ${input.goalId}`);
+      const nowIso = this.now().toISOString();
+      const live = this.liveSessions.get(key);
+
+      const nextBound: BoundSession = {
+        serverId,
+        hostLabel: live?.hostLabel || hostLabel,
+        agentId: input.agentId,
+        workspaceId: input.workspaceId ?? live?.workspaceId ?? null,
+        workspaceName: input.workspaceName ?? live?.workspaceName ?? null,
+        title: input.title ?? live?.title ?? "",
+        provider: input.provider ?? live?.provider ?? "",
+        role: input.role ?? "primary",
+        boundAt: nowIso,
+      };
+
+      const existingIdx = target.sessions.findIndex((s) => boundSessionKey(s) === key);
+      if (existingIdx >= 0) {
+        target.sessions[existingIdx] = { ...target.sessions[existingIdx], ...nextBound, boundAt: target.sessions[existingIdx].boundAt };
+      } else {
+        target.sessions.push(nextBound);
+      }
+
+      if (live && (live.status === "running" || live.status === "initializing")) {
+        if (target.status === "todo") target.status = "in_progress";
+        if (!target.startedAt) target.startedAt = nowIso;
+        target.recovery.pendingCheck = null;
+        if (!this.activeTurnStarts.has(key)) {
+          const parsed = live.turnStartedAt ? Date.parse(live.turnStartedAt) : NaN;
+          this.activeTurnStarts.set(key, Number.isNaN(parsed) ? this.now().getTime() : parsed);
+        }
+      }
+
+      target.updatedAt = nowIso;
+      await this.persist();
+      return this.snapshot();
+    });
+
+    void this.fleet?.setAgentGoalMetadata(serverId, input.agentId, input.goalId);
+    return snap;
+  }
+
+  async unbindSession(goalId: string, agentId: string, serverIdInput?: string): Promise<TrackerSnapshot> {
+    const snap = await this.enqueueWrite(async () => {
+      const target = this.goals.find((g) => g.id === goalId);
+      if (!target) return this.snapshot();
+
+      const before = target.sessions.length;
+      target.sessions = target.sessions.filter((s) => {
+        if (s.agentId !== agentId) return true;
+        if (serverIdInput && s.serverId !== serverIdInput) return true;
+        return false;
+      });
+
+      if (target.sessions.length !== before) {
+        target.updatedAt = this.now().toISOString();
+        await this.persist();
+      }
+      return this.snapshot();
+    });
+
+    const sid = serverIdInput || this.getSelfHostId();
+    if (this.findGoalsForSession(sid, agentId).length === 0) {
+      void this.fleet?.setAgentGoalMetadata(sid, agentId, null);
+    }
+    return snap;
+  }
+
+  async approvePermission(serverId: string, agentId: string, requestId?: string): Promise<TrackerSnapshot> {
+    if (!this.fleet) throw new Error("Fleet 不可用，无法执行跨主机审批。");
+    await this.fleet.approvePermission(serverId, agentId, requestId);
+    await this.onPermissionAfter(serverId, agentId);
+    return this.snapshot();
+  }
+
+  async resumeSession(goalId: string, serverId: string, agentId: string, customPrompt?: string): Promise<TrackerSnapshot> {
+    if (!this.fleet) throw new Error("Fleet 不可用，无法恢复会话。");
+    const target = this.goals.find((g) => g.id === goalId);
+    if (!target) throw new Error(`找不到目标 ${goalId}`);
+
+    const prompt =
+      customPrompt?.trim() ||
+      `请继续推进目标「${target.title}」(id: ${target.id})。完成后请调用 \`goal_save\` 将状态更新为 \`in_review\`（待人审）或 \`done\`（已完成），并同步最新进度。`;
+
+    await this.fleet.sendPrompt(serverId, agentId, prompt);
+    await this.patchGoal({
+      id: goalId,
+      status: target.status === "in_review" || target.status === "todo" ? "in_progress" : target.status,
+      clearPendingCheck: true,
+    });
+    return this.snapshot();
+  }
+
+  async dispatchSession(input: {
+    goalId: string;
+    serverId?: string;
+    workspaceId?: string;
+    provider?: string;
+    prompt?: string;
+  }): Promise<TrackerSnapshot> {
+    if (!this.fleet) throw new Error("Fleet 不可用，无法派发新会话。");
+    const target = this.goals.find((g) => g.id === input.goalId);
+    if (!target) throw new Error(`找不到目标 ${input.goalId}`);
+
+    const prompt =
+      input.prompt?.trim() ||
+      [
+        `请推进目标「${target.title}」(id: ${target.id})。`,
+        target.description ? `背景与要求：${target.description}` : "",
+        target.dueAt ? `截止日期：${target.dueAt}` : "",
+        `推进过程中请按需调用 \`goal_save\` 更新 progress；如拆分子任务或 handoff，请保持清晰结构；达到可验收状态时标记 \`status: "in_review"\` 或完成后标记 \`status: "done"\`。`,
+      ]
+        .filter(Boolean)
+        .join("\n");
+
+    const spawned = await this.fleet.dispatchSession({
+      serverId: input.serverId,
+      workspaceId: input.workspaceId,
+      provider: input.provider,
+      title: target.title,
+      prompt,
+      goalId: target.id,
+    });
+
+    await this.bindSession({
+      goalId: target.id,
+      serverId: spawned.serverId,
+      hostLabel: spawned.hostLabel,
+      agentId: spawned.agentId,
+      workspaceId: spawned.workspaceId,
+      workspaceName: spawned.workspaceName,
+      title: spawned.title,
+      provider: spawned.provider,
+      role: "primary",
+    });
+
+    await this.patchGoal({
+      id: target.id,
+      status: "in_progress",
+      clearPendingCheck: true,
+    });
+
+    return this.snapshot();
+  }
+
+  // ==========================================================================
+  // Automatic Paseo Handoff Adapter (Same-Host & Cross-Host!)
+  // ==========================================================================
+
+  async handleHandoffDiscovered(agent: {
+    serverId: string;
+    hostLabel?: string;
+    agentId: string;
+    workspaceId?: string | null;
+    workspaceName?: string | null;
+    title?: string | null;
+    provider?: string;
+    parentSessionKey: string | null;
+    background?: boolean;
+    labels?: Record<string, string>;
+    metadata?: Record<string, unknown>;
+  }): Promise<Goal | null> {
+    if (agent.background || !agent.parentSessionKey) return null;
+    const childKey = makeSessionKey(agent.serverId, agent.agentId);
+
+    const created = await this.enqueueWrite(async (): Promise<Goal | null> => {
+      // Idempotency: if this child session already created a sub-goal, just sync its title if improved
+      const existingByOrigin = this.goals.find((g) => g.origin.sourceSessionKey === childKey);
+      if (existingByOrigin) {
+        const nextTitle = agent.title?.trim();
+        if (nextTitle && existingByOrigin.title.startsWith("子任务 · ") && nextTitle !== existingByOrigin.title) {
+          existingByOrigin.title = nextTitle;
+          existingByOrigin.updatedAt = this.now().toISOString();
+          await this.persist();
+        }
+        return null;
+      }
+
+      // Skip if already explicitly bound to any goal
+      if (this.goals.some((g) => g.sessions.some((s) => boundSessionKey(s) === childKey))) {
+        return null;
+      }
+
+      const parentGoal = this.findPrimaryGoalForSession(agent.parentSessionKey!);
+      if (!parentGoal) return null;
+
+      const now = this.now();
+      const nowIso = now.toISOString();
+      const nowMs = now.getTime();
+      const childId = `goal-${randomUUID().slice(0, 8)}`;
+
+      // Determine dependencies cleanly:
+      // 1) Explicit metadata/label dependencies if provided
+      // 2) Sequential handoff dependency: if the same parent session previously handed off an
+      //    unfinished sibling > sequentialHandoffGapMs ago (not simultaneous parallel fan-out),
+      //    link the previous sibling as prerequisite!
+      const rawDeps = parseExplicitDeps(agent.labels, agent.metadata);
+      if (rawDeps.length === 0) {
+        const siblingsFromSameParent = this.goals
+          .filter(
+            (g) =>
+              !g.archivedAt &&
+              g.parentId === parentGoal.id &&
+              g.status !== "done" &&
+              g.origin.kind === "handoff" &&
+              g.origin.createdBySessionKey === agent.parentSessionKey,
+          )
+          .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
+
+        const latestPrior = siblingsFromSameParent.find((s) => {
+          const createdMs = Date.parse(s.createdAt);
+          return !Number.isNaN(createdMs) && nowMs - createdMs >= this.sequentialHandoffGapMs;
+        });
+        if (latestPrior) rawDeps.push(latestPrior.id);
+      }
+
+      const hostLabel = agent.hostLabel || this.fleet?.getHostLabel(agent.serverId) || this.getSelfHostLabel();
+      const childTitle = agent.title?.trim() || `子任务 · ${agent.provider || "agent"} (${agent.agentId.slice(0, 6)})`;
+
+      const childGoal: Goal = {
+        id: childId,
+        title: childTitle,
+        description: `由父会话自动 Handoff 派发（${agent.serverId === this.getSelfHostId() ? "本机" : hostLabel}）。`,
+        status: "in_progress",
+        progress: 0,
+        parentId: parentGoal.id,
+        dependencies: normalizeDependencies(this.goals, childId, rawDeps),
+        sessions: [
+          {
+            serverId: agent.serverId,
+            hostLabel,
+            agentId: agent.agentId,
+            workspaceId: agent.workspaceId ?? null,
+            workspaceName: agent.workspaceName ?? null,
+            title: childTitle,
+            provider: agent.provider ?? "",
+            role: "handoff",
+            boundAt: nowIso,
+          },
+        ],
+        startAt: toDateOnlyString(now),
+        dueAt: parentGoal.dueAt,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+        startedAt: nowIso,
+        completedAt: null,
+        activeMs: 0,
+        archivedAt: null,
+        origin: {
+          kind: "handoff",
+          sourceSessionKey: childKey,
+          createdBySessionKey: agent.parentSessionKey!,
+        },
+        recovery: {
+          mode: parentGoal.recovery.mode,
+          maxAttempts: parentGoal.recovery.maxAttempts,
+          attempts: 0,
+          lastAttemptAt: null,
+          pendingCheck: null,
+        },
+      };
+
+      this.goals.push(childGoal);
+      if (parentGoal.status === "todo") {
+        parentGoal.status = "in_progress";
+        parentGoal.startedAt = parentGoal.startedAt ?? nowIso;
+        parentGoal.updatedAt = nowIso;
+      }
+
+      await this.persist();
+      return structuredClone(childGoal);
+    });
+
+    if (created) {
+      void this.fleet?.setAgentGoalMetadata(agent.serverId, agent.agentId, created.id);
+    }
+    return created;
+  }
+
+  // ==========================================================================
+  // Multi-Host Live Sync + Lifecycle Hooks + Auto-Recovery & Notifications
+  // ==========================================================================
+
+  async syncFleet(paseo?: PaseoApi): Promise<TrackerSnapshot> {
+    if (!this.fleet) return this.snapshot();
+    try {
+      const prevSessions = new Map(this.liveSessions);
+      const { selfHost, hosts, discovered, liveSessions } = await this.fleet.syncAllHosts(paseo);
+      this.selfHost = selfHost;
+      this.hosts = hosts;
+
+      const onlineHosts = new Set(hosts.filter((h) => h.self || h.status === "online").map((h) => h.serverId));
+      const nowMs = this.now().getTime();
+      const nowIso = this.now().toISOString();
+
+      // Merge discovered live sessions & preserve local turn starts / offline states
+      const nextMap = new Map<string, LiveSession>();
+      for (const [key, fresh] of Object.entries(liveSessions)) {
+        const prev = prevSessions.get(key);
+        const turnStartedAt =
+          fresh.status === "running" || fresh.status === "initializing"
+            ? fresh.turnStartedAt ?? prev?.turnStartedAt ?? nowIso
+            : null;
+        nextMap.set(key, {
+          ...fresh,
+          turnStartedAt,
+          lastSummary: prev?.lastSummary ?? fresh.lastSummary,
+        });
+
+        if (fresh.status === "running" || fresh.status === "initializing") {
+          if (!this.activeTurnStarts.has(key)) {
+            const parsed = turnStartedAt ? Date.parse(turnStartedAt) : NaN;
+            this.activeTurnStarts.set(key, Number.isNaN(parsed) ? nowMs : parsed);
+          }
+        }
+      }
+
+      // Keep offline-host bound sessions visibly marked as hostOnline: false
+      for (const [key, prev] of prevSessions.entries()) {
+        if (!nextMap.has(key) && !onlineHosts.has(prev.serverId)) {
+          nextMap.set(key, { ...prev, hostOnline: false, status: "idle", turnStartedAt: null });
+          this.activeTurnStarts.delete(key);
+        }
+      }
+
+      this.liveSessions = nextMap;
+
+      // Sync bound metadata & detect remote host transitions (running -> idle/error/closed)
+      const remoteEndedEvents: Array<{ session: LiveSession; outcome: "completed" | "failed" | "closed" }> = [];
+      let dirty = false;
+
+      for (const [key, prev] of prevSessions.entries()) {
+        if (prev.serverId === selfHost.serverId) continue; // Local host handled directly by hooks
+        const curr = nextMap.get(key);
+        const wasRunning = prev.status === "running" || prev.status === "initializing";
+        if (wasRunning && curr && curr.hostOnline && curr.status !== "running" && curr.status !== "initializing") {
+          const outcome = curr.status === "error" ? "failed" : curr.status === "closed" ? "closed" : "completed";
+          remoteEndedEvents.push({ session: curr, outcome });
+        }
+      }
+
+      await this.enqueueWrite(async () => {
+        for (const g of this.goals) {
+          for (const bs of g.sessions) {
+            const live = this.liveSessions.get(boundSessionKey(bs));
+            if (!live) continue;
+            if (live.title && bs.title !== live.title) {
+              bs.title = live.title;
+              dirty = true;
+            }
+            if (live.hostLabel && bs.hostLabel !== live.hostLabel) {
+              bs.hostLabel = live.hostLabel;
+              dirty = true;
+            }
+            if (live.workspaceName && bs.workspaceName !== live.workspaceName) {
+              bs.workspaceName = live.workspaceName;
+              dirty = true;
+            }
+            if (live.status === "running" && !g.archivedAt && g.status === "todo") {
+              g.status = "in_progress";
+              g.startedAt = g.startedAt ?? nowIso;
+              dirty = true;
+            }
+          }
+        }
+        if (dirty) await this.store.write(this.goals);
+      });
+
+      // Automatically adapt Handoff children discovered on ANY host (local or remote!)
+      for (const ag of discovered) {
+        if (ag.parentSessionKey) {
+          await this.handleHandoffDiscovered(ag);
+        }
+      }
+
+      // Process remote-host ended sessions through the exact same recovery/notification pipeline
+      for (const ev of remoteEndedEvents) {
+        if (ev.outcome === "closed") {
+          await this.onSessionClosed(ev.session.serverId, ev.session.agentId, false);
+        } else {
+          await this.onTurnAfter(
+            {
+              serverId: ev.session.serverId,
+              id: ev.session.agentId,
+              workspaceId: ev.session.workspaceId,
+              title: ev.session.title,
+              provider: ev.session.provider,
+            },
+            ev.outcome,
+            null,
+          );
+        }
+      }
+
+      this.emit();
+    } catch (err) {
+      this.lastError = err instanceof Error ? err.message : String(err);
+      this.emit();
+    }
+    return this.snapshot();
+  }
+
+  async onTurnBefore(agent: {
+    serverId?: string;
+    id: string;
+    workspaceId?: string | null;
+    title?: string | null;
+    provider?: string;
+  }): Promise<void> {
+    const serverId = agent.serverId || this.getSelfHostId();
+    const key = makeSessionKey(serverId, agent.id);
+    const now = this.now();
+    const nowIso = now.toISOString();
+    const hostLabel = this.fleet?.getHostLabel(serverId) || this.getSelfHostLabel();
+
+    this.activeTurnStarts.set(key, now.getTime());
+    const prev = this.liveSessions.get(key);
+    this.liveSessions.set(key, {
+      key,
+      serverId,
+      hostLabel: prev?.hostLabel || hostLabel,
+      hostOnline: true,
+      agentId: agent.id,
+      workspaceId: agent.workspaceId ?? prev?.workspaceId ?? null,
+      workspaceName: prev?.workspaceName ?? null,
+      title: agent.title || prev?.title || agent.id.slice(0, 8),
+      provider: agent.provider || prev?.provider || "",
+      status: "running",
+      requiresAttention: false,
+      attentionReason: null,
+      pendingPermissionId: null,
+      pendingPermissionTitle: null,
+      turnStartedAt: nowIso,
+      lastActivityAt: nowIso,
+      lastSummary: prev?.lastSummary ?? null,
+      parentSessionKey: prev?.parentSessionKey ?? null,
+      background: prev?.background ?? false,
+    });
+
+    await this.enqueueWrite(async () => {
+      let dirty = false;
+      for (const g of this.goals) {
+        if (g.archivedAt) continue;
+        if (g.sessions.some((s) => boundSessionKey(s) === key)) {
+          if (g.status === "todo") {
+            g.status = "in_progress";
+            dirty = true;
+          }
+          if (!g.startedAt) {
+            g.startedAt = nowIso;
+            dirty = true;
+          }
+          if (g.recovery.pendingCheck) {
+            g.recovery.pendingCheck = null;
+            dirty = true;
+          }
+          if (dirty) g.updatedAt = nowIso;
+        }
+      }
+      if (dirty) await this.store.write(this.goals);
+    });
+    this.emit();
+  }
+
+  async onTurnAfter(
+    agent: {
+      serverId?: string;
+      id: string;
+      workspaceId?: string | null;
+      title?: string | null;
+      provider?: string;
+    },
+    outcome: "completed" | "failed" | "canceled",
+    lastSummary: string | null = null,
+  ): Promise<void> {
+    const serverId = agent.serverId || this.getSelfHostId();
+    const key = makeSessionKey(serverId, agent.id);
+    const now = this.now();
+    const nowMs = now.getTime();
+    const nowIso = now.toISOString();
+
+    const startedMs = this.activeTurnStarts.get(key);
+    const deltaMs = startedMs !== undefined ? Math.max(0, nowMs - startedMs) : 0;
+    this.activeTurnStarts.delete(key);
+
+    const prev = this.liveSessions.get(key);
+    const sessionTitle = agent.title || prev?.title || agent.id.slice(0, 8);
+    this.liveSessions.set(key, {
+      key,
+      serverId,
+      hostLabel: prev?.hostLabel || this.fleet?.getHostLabel(serverId) || this.getSelfHostLabel(),
+      hostOnline: true,
+      agentId: agent.id,
+      workspaceId: agent.workspaceId ?? prev?.workspaceId ?? null,
+      workspaceName: prev?.workspaceName ?? null,
+      title: sessionTitle,
+      provider: agent.provider || prev?.provider || "",
+      status: outcome === "failed" ? "error" : "idle",
+      requiresAttention: outcome === "failed",
+      attentionReason: outcome === "failed" ? "error" : null,
+      pendingPermissionId: null,
+      pendingPermissionTitle: null,
+      turnStartedAt: null,
+      lastActivityAt: nowIso,
+      lastSummary: lastSummary ?? prev?.lastSummary ?? null,
+      parentSessionKey: prev?.parentSessionKey ?? null,
+      background: prev?.background ?? false,
+    });
+
+    // Determine follow-up actions for each bound active goal
+    const toAutoResume: Array<{ goalId: string; goalTitle: string; prompt: string }> = [];
+    const toNotify: Array<{ goalId: string; title: string; body: string; key: string }> = [];
+
+    await this.enqueueWrite(async () => {
+      let dirty = false;
+
+      for (const g of this.goals) {
+        if (g.archivedAt || !g.sessions.some((s) => boundSessionKey(s) === key)) continue;
+
+        if (deltaMs > 0) {
+          g.activeMs += deltaMs;
+          g.updatedAt = nowIso;
+          dirty = true;
+        }
+
+        // Case 1: Human explicitly canceled -> NEVER auto-resume or spam
+        if (outcome === "canceled") continue;
+
+        // Already finished -> nothing to recover
+        if (g.status === "done") continue;
+
+        // Case 2: Goal is awaiting human review -> notify immediately, never auto-resume
+        if (g.status === "in_review") {
+          g.recovery.pendingCheck = {
+            reason: "awaiting_review",
+            sessionKey: key,
+            sessionTitle,
+            summary: lastSummary || "会话已提交成果，等待人工验收",
+            at: nowIso,
+          };
+          g.updatedAt = nowIso;
+          dirty = true;
+          toNotify.push({
+            goalId: g.id,
+            title: `待人审：${g.title}`,
+            body: lastSummary || `会话「${sessionTitle}」已完成阶段工作，等待你验收。`,
+            key: `goal-review:${g.id}`,
+          });
+          continue;
+        }
+
+        // Check cooldown & circuit breaker for auto-recovery
+        const lastAttemptMs = g.recovery.lastAttemptAt ? Date.parse(g.recovery.lastAttemptAt) : 0;
+        const cooldownOk = !lastAttemptMs || nowMs - lastAttemptMs >= this.autoResumeCooldownMs;
+        const underLimit = g.recovery.attempts < g.recovery.maxAttempts;
+
+        // Case 3: Failed turn -> auto-retry if mode is retry_errors or auto_continue (within circuit breaker)
+        if (outcome === "failed") {
+          if (g.recovery.mode !== "notify_only" && underLimit && cooldownOk && this.fleet) {
+            g.recovery.attempts += 1;
+            g.recovery.lastAttemptAt = nowIso;
+            g.updatedAt = nowIso;
+            dirty = true;
+            toAutoResume.push({
+              goalId: g.id,
+              goalTitle: g.title,
+              prompt: `上一轮执行出现异常中止，这是第 ${g.recovery.attempts}/${g.recovery.maxAttempts} 次自动恢复：请检查状态并继续推进目标「${g.title}」(id: ${g.id})；如遇需要人类介入的阻断，请说明原因并将目标状态改为 \`in_review\`。`,
+            });
+          } else {
+            g.recovery.pendingCheck = {
+              reason: "session_failed",
+              sessionKey: key,
+              sessionTitle,
+              summary: lastSummary || "会话异常失败且已触发自动恢复熔断，需要人工介入。",
+              at: nowIso,
+            };
+            g.updatedAt = nowIso;
+            dirty = true;
+            toNotify.push({
+              goalId: g.id,
+              title: `会话异常：${g.title}`,
+              body: lastSummary || `会话「${sessionTitle}」执行失败，目标仍未完成，请处理。`,
+              key: `goal-failed:${g.id}`,
+            });
+          }
+          continue;
+        }
+
+        // Case 4: Completed turn while goal is still in_progress (neither done nor in_review)
+        if (outcome === "completed" && g.status === "in_progress") {
+          if (g.recovery.mode === "auto_continue" && underLimit && cooldownOk && this.fleet) {
+            g.recovery.attempts += 1;
+            g.recovery.lastAttemptAt = nowIso;
+            g.updatedAt = nowIso;
+            dirty = true;
+            toAutoResume.push({
+              goalId: g.id,
+              goalTitle: g.title,
+              prompt: `目标「${g.title}」(id: ${g.id}) 仍处于进行中（第 ${g.recovery.attempts}/${g.recovery.maxAttempts} 次检查）：如果还有剩余步骤请继续推进；如果已完成或需要人类决策/验收，请调用 \`goal_save\` 将状态更新为 \`done\` 或 \`in_review\`。`,
+            });
+          } else {
+            g.recovery.pendingCheck = {
+              reason: "session_completed_unfinished",
+              sessionKey: key,
+              sessionTitle,
+              summary: lastSummary || `会话「${sessionTitle}」已停止，但目标仍未标记完成或送人审。`,
+              at: nowIso,
+            };
+            g.updatedAt = nowIso;
+            dirty = true;
+            toNotify.push({
+              goalId: g.id,
+              title: `会话已停未完成：${g.title}`,
+              body: lastSummary || `会话「${sessionTitle}」已结束，请确认是否继续推进、送人审或标记完成。`,
+              key: `goal-unfinished:${g.id}`,
+            });
+          }
+        }
+      }
+
+      if (dirty) await this.store.write(this.goals);
+    });
+
+    this.emit();
+
+    // Execute auto-resumes outside the write lock
+    for (const item of toAutoResume) {
+      if (this.disposed) break;
+      try {
+        await this.fleet?.sendPrompt(serverId, agent.id, item.prompt);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        await this.markRecoveryFailed(item.goalId, key, sessionTitle, `自动恢复失败：${msg}`);
+      }
+    }
+
+    for (const n of toNotify) {
+      await this.notifyHuman({
+        title: n.title,
+        body: n.body,
+        key: n.key,
+        open: { type: "screen", screenId: "goals", params: { goalId: n.goalId } },
+      });
+    }
+  }
+
+  private async markRecoveryFailed(goalId: string, sessionKey: string, sessionTitle: string, summary: string): Promise<void> {
+    const nowIso = this.now().toISOString();
+    await this.enqueueWrite(async () => {
+      const g = this.goals.find((x) => x.id === goalId);
+      if (!g) return;
+      g.recovery.pendingCheck = {
+        reason: "session_failed",
+        sessionKey,
+        sessionTitle,
+        summary,
+        at: nowIso,
+      };
+      g.updatedAt = nowIso;
+      await this.store.write(this.goals);
+    });
+    this.emit();
+    await this.notifyHuman({
+      title: `自动恢复失败：${this.goals.find((x) => x.id === goalId)?.title ?? goalId}`,
+      body: summary,
+      key: `goal-recover-fail:${goalId}`,
+      open: { type: "screen", screenId: "goals", params: { goalId } },
+    });
+  }
+
+  async onPermissionBefore(serverIdInput: string | undefined, agentId: string, requestId?: string, title?: string): Promise<void> {
+    const serverId = serverIdInput || this.getSelfHostId();
+    const key = makeSessionKey(serverId, agentId);
+    const prev = this.liveSessions.get(key);
+    if (prev) {
+      this.liveSessions.set(key, {
+        ...prev,
+        requiresAttention: true,
+        attentionReason: "permission",
+        pendingPermissionId: requestId ?? prev.pendingPermissionId,
+        pendingPermissionTitle: title ?? prev.pendingPermissionTitle,
+      });
+    } else {
+      this.liveSessions.set(key, {
+        key,
+        serverId,
+        hostLabel: this.fleet?.getHostLabel(serverId) || this.getSelfHostLabel(),
+        hostOnline: true,
+        agentId,
+        workspaceId: null,
+        workspaceName: null,
+        title: agentId.slice(0, 8),
+        provider: "",
+        status: "running",
+        requiresAttention: true,
+        attentionReason: "permission",
+        pendingPermissionId: requestId ?? null,
+        pendingPermissionTitle: title ?? null,
+        turnStartedAt: this.now().toISOString(),
+        lastActivityAt: this.now().toISOString(),
+        lastSummary: null,
+        parentSessionKey: null,
+        background: false,
+      });
+    }
+    this.emit();
+  }
+
+  async onPermissionAfter(serverIdInput: string | undefined, agentId: string): Promise<void> {
+    const serverId = serverIdInput || this.getSelfHostId();
+    const key = makeSessionKey(serverId, agentId);
+    const prev = this.liveSessions.get(key);
+    if (prev && prev.attentionReason === "permission") {
+      this.liveSessions.set(key, {
+        ...prev,
+        requiresAttention: false,
+        attentionReason: null,
+        pendingPermissionId: null,
+        pendingPermissionTitle: null,
+      });
+      this.emit();
+    }
+  }
+
+  async onSessionClosed(serverIdInput: string | undefined, agentId: string, archived: boolean): Promise<void> {
+    const serverId = serverIdInput || this.getSelfHostId();
+    const key = makeSessionKey(serverId, agentId);
+    const now = this.now();
+    const nowIso = now.toISOString();
+    const startedMs = this.activeTurnStarts.get(key);
+    const deltaMs = startedMs !== undefined ? Math.max(0, now.getTime() - startedMs) : 0;
+    this.activeTurnStarts.delete(key);
+
+    const prev = this.liveSessions.get(key);
+    const sessionTitle = prev?.title || agentId.slice(0, 8);
+    if (prev) {
+      this.liveSessions.set(key, {
+        ...prev,
+        status: "closed",
+        requiresAttention: false,
+        attentionReason: null,
+        turnStartedAt: null,
+        lastActivityAt: nowIso,
+      });
+    }
+
+    const notifyList: Array<{ goalId: string; title: string; body: string }> = [];
+
+    await this.enqueueWrite(async () => {
+      let dirty = false;
+      for (const g of this.goals) {
+        if (g.archivedAt || !g.sessions.some((s) => boundSessionKey(s) === key)) continue;
+        if (deltaMs > 0) {
+          g.activeMs += deltaMs;
+          dirty = true;
+        }
+        // If session closed/archived while goal is still in_progress and no other session is running -> alert user!
+        if (g.status === "in_progress") {
+          const otherRunning = g.sessions.some((bs) => {
+            const k = boundSessionKey(bs);
+            if (k === key) return false;
+            const live = this.liveSessions.get(k);
+            return live && live.hostOnline && (live.status === "running" || live.status === "initializing");
+          });
+          if (!otherRunning) {
+            g.recovery.pendingCheck = {
+              reason: "session_closed",
+              sessionKey: key,
+              sessionTitle,
+              summary: archived
+                ? `绑定会话「${sessionTitle}」已归档，但目标仍未完成。`
+                : `绑定会话「${sessionTitle}」已关闭退出，但目标仍未完成。`,
+              at: nowIso,
+            };
+            g.updatedAt = nowIso;
+            dirty = true;
+            notifyList.push({
+              goalId: g.id,
+              title: `会话已结束：${g.title}`,
+              body: g.recovery.pendingCheck.summary,
+            });
+          }
+        }
+      }
+      if (dirty) await this.store.write(this.goals);
+    });
+
+    this.emit();
+
+    for (const item of notifyList) {
+      await this.notifyHuman({
+        title: item.title,
+        body: item.body,
+        key: `goal-closed:${item.goalId}`,
+        open: { type: "screen", screenId: "goals", params: { goalId: item.goalId } },
+      });
+    }
+  }
+
+  private async notifyHuman(input: Parameters<GoalNotifier["send"]>[0]): Promise<void> {
+    if (!this.notifier) return;
+    try {
+      await this.notifier.send(input);
+    } catch {
+      // Never fail tracker mutation due to notification delivery
+    }
+  }
+
+  // ==========================================================================
+  // Human-readable report for the `goal_list` MCP tool
+  // ==========================================================================
+
+  formatGoalsReport(): string {
+    const active = this.goals.filter((g) => !g.archivedAt);
+    if (active.length === 0) return "No active goals yet. Use `goal_save` to create one.";
+
+    const liveObj: Record<string, LiveSession> = {};
+    for (const [k, v] of this.liveSessions.entries()) liveObj[k] = v;
+    const radar = evaluateGoalRadar(this.goals, liveObj, this.now().getTime());
+
+    const lines: string[] = [];
+    const walk = (parentId: string | null, depth: number) => {
+      for (const g of getChildren(active, parentId, false)) {
+        const h = radar.get(g.id)!;
+        const indent = "  ".repeat(depth);
+        const sessTag =
+          h.ownPerm > 0
+            ? " [WAITING APPROVAL]"
+            : h.ownRunning > 0
+              ? ` [RUNNING x${h.ownRunning}]`
+              : g.sessions.length > 0
+                ? ` [${g.sessions.length} bound]`
+                : "";
+        const dueTag = g.dueAt ? ` due:${g.dueAt}(${h.dueLabel})` : "";
+        const depTag = g.dependencies.length > 0 ? ` deps:[${g.dependencies.join(",")}]` : "";
+        lines.push(
+          `${indent}- [${g.status} | ${h.verdictText} | ${h.progress}%] ${g.title} (id: ${g.id})${sessTag}${dueTag}${depTag} active:${formatDuration(h.subtreeActiveMs)}`,
+        );
+        walk(g.id, depth + 1);
+      }
+    };
+    walk(null, 0);
+    return lines.join("\n");
+  }
+}

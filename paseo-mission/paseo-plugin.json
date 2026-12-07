@@ -1,8 +1,0 @@
-{
-  "id": "paseo-mission",
-  "name": "Mission Control",
-  "description": "Unified Goal + Resource control plane for Paseo with pluggable ResourceDrivers, AI-native session creation, Git branch write admission, and session auto-nudge.",
-  "requirements": {
-    "paseo": ">=0.19.1"
-  }
-}

@@ -288,6 +288,8 @@ export class GoalTrackerEngine {
         message: "等待首次进度上报",
         createdAt: nowIso,
         updatedAt: nowIso,
+        startedAt: null,
+        estimatedCompletionAt: null,
         lastHeartbeatAt: null,
         attentionAt: null,
         handledAt: null,

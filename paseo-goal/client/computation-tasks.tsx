@@ -1,9 +1,15 @@
 import { Text, View } from "react-native";
 import type { Goal, LiveSession } from "../shared/contracts";
-import { COMPUTATION_STATUS_LABEL } from "../shared/computation";
+import { COMPUTATION_STATUS_LABEL, getComputationTiming } from "../shared/computation";
 import { formatDuration, makeSessionKey } from "../shared/health";
 import { ActionBtn, MONO_FONT, SectionHeader } from "./primitives";
 import { hairline, type Colors, type GoalPalette } from "./theme";
+
+function formatTimestamp(ms: number | null): string {
+  return ms === null ? "未知" : new Date(ms).toLocaleString(undefined, {
+    year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false,
+  });
+}
 
 export function ComputationTasks({ goal, liveSessions, nowMs, busy, colors, palette, onSetAutoNudge, onRemove, onFollowup }: {
   goal: Goal;
@@ -41,6 +47,7 @@ export function ComputationTasks({ goal, liveSessions, nowMs, busy, colors, pale
         const canFollowup = bound && live?.hostOnline && live.status === "idle" && live.attentionReason !== "permission";
         const tone = task.status === "running" || task.status === "completed" ? colors.statusSuccess : colors.statusWarning;
         const heartbeatMs = task.lastHeartbeatAt ? Date.parse(task.lastHeartbeatAt) : NaN;
+        const timing = getComputationTiming(task, nowMs);
         return (
           <View key={task.id} style={{ padding: 10, gap: 7, borderRadius: 9, backgroundColor: palette.canvas, borderWidth: hairline(), borderColor: palette.border }}>
             <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
@@ -54,6 +61,19 @@ export function ComputationTasks({ goal, liveSessions, nowMs, busy, colors, pale
               <Text style={{ fontSize: 11, fontFamily: MONO_FONT, color: colors.foregroundMuted }}>{task.progress === null ? "进度待上报" : `${Math.round(task.progress)}%`}</Text>
             </View>
             {task.message ? <Text numberOfLines={3} style={{ fontSize: 11.5, lineHeight: 16, color: colors.foregroundMuted }}>{task.message}</Text> : null}
+            <View style={{ gap: 3 }}>
+              <Text style={{ fontSize: 10.5, color: colors.foregroundMuted }}>
+                开始时间：{formatTimestamp(timing.startedAtMs)}{timing.startIsRegistration ? "（登记时间）" : ""}
+              </Text>
+              <Text style={{ fontSize: 10.5, color: colors.foregroundMuted }}>
+                持续时间：{timing.elapsedMs === null ? "未知" : formatDuration(timing.elapsedMs)}
+              </Text>
+              <Text style={{ fontSize: 10.5, color: colors.foregroundMuted }}>
+                预期完成时间：{timing.estimatedCompletionAtMs !== null
+                  ? `${formatTimestamp(timing.estimatedCompletionAtMs)}${timing.estimatedCompletionAtMs < nowMs ? "（已超时）" : ""}`
+                  : task.status === "running" ? "待上报" : task.status === "stalled" ? "异常，待更新" : "已结束"}
+              </Text>
+            </View>
             <Text style={{ fontSize: 10.5, color: colors.foregroundMuted }}>
               {Number.isNaN(heartbeatMs) ? "尚未收到心跳" : `最近心跳 ${formatDuration(Math.max(0, nowMs - heartbeatMs))}前`}
               {!bound ? " · 会话已解绑" : !live?.hostOnline ? " · 会话离线" : ""}

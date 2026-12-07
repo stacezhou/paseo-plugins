@@ -57,6 +57,8 @@ export const computationReportSchema = z.object({
   status: z.enum(["running", "stalled", "completed", "failed", "canceled"]),
   progress: z.number().finite().min(0).max(100).nullable().default(null),
   message: z.string().max(2000).default(""),
+  startedAt: z.iso.datetime({ offset: true }).nullable().optional(),
+  estimatedCompletionAt: z.iso.datetime({ offset: true }).nullable().optional(),
 });
 
 export const computationRegistrationSchema = z.object({
@@ -81,6 +83,8 @@ export const computationTaskSchema = z.object({
   message: z.string(),
   createdAt: z.string(),
   updatedAt: z.string(),
+  startedAt: z.string().nullable().default(null),
+  estimatedCompletionAt: z.string().nullable().default(null),
   lastHeartbeatAt: z.string().nullable(),
   attentionAt: z.string().nullable(),
   handledAt: z.string().nullable(),

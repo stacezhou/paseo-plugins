@@ -38,8 +38,11 @@ export async function observeComputation(
   task: ComputationTask,
   nowMs: number,
   processAlive = isProcessAlive,
-): Promise<Pick<ComputationTask, "status" | "progress" | "message" | "lastHeartbeatAt"> & { eventAtMs?: number }> {
-  const previous = { status: task.status, progress: task.progress, message: task.message, lastHeartbeatAt: task.lastHeartbeatAt };
+): Promise<Pick<ComputationTask, "status" | "progress" | "message" | "lastHeartbeatAt" | "startedAt" | "estimatedCompletionAt"> & { eventAtMs?: number }> {
+  const previous = {
+    status: task.status, progress: task.progress, message: task.message, lastHeartbeatAt: task.lastHeartbeatAt,
+    startedAt: task.startedAt, estimatedCompletionAt: task.estimatedCompletionAt,
+  };
   if (isComputationTerminal(task)) return { ...previous, eventAtMs: Date.parse(task.lastHeartbeatAt ?? task.updatedAt) };
 
   let observation = previous;
@@ -52,11 +55,14 @@ export async function observeComputation(
     }
     // A future timestamp is not evidence of a healthy heartbeat.
     if (mtimeMs > nowMs + 5_000) throw new Error("进度文件时间超前，请检查主机时钟");
+    if (report.startedAt && Date.parse(report.startedAt) > nowMs + 5_000) throw new Error("任务开始时间超前，请检查主机时钟");
     observation = {
       status: report.status,
       progress: report.progress,
       message: report.message,
       lastHeartbeatAt: new Date(Math.min(mtimeMs, nowMs)).toISOString(),
+      startedAt: report.startedAt === undefined ? task.startedAt : report.startedAt,
+      estimatedCompletionAt: report.estimatedCompletionAt === undefined ? task.estimatedCompletionAt : report.estimatedCompletionAt,
     };
     if (report.status !== "running") return { ...observation, eventAtMs: Math.min(mtimeMs, nowMs) };
     readError = "进度心跳已超时";

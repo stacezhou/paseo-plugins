@@ -14,6 +14,26 @@ export const COMPUTATION_STATUS_LABEL: Record<ComputationTask["status"], string>
   canceled: "计算中止",
 };
 
+/** Wall time continues through stalls; terminal event time freezes the duration. */
+export function getComputationTiming(task: ComputationTask, nowMs: number) {
+  const parseTime = (value: string | null): number | null => {
+    const ms = value ? Date.parse(value) : NaN;
+    return Number.isFinite(ms) ? ms : null;
+  };
+  const reportedStartMs = parseTime(task.startedAt);
+  const startedAtMs = reportedStartMs ?? parseTime(task.createdAt);
+  const terminal = task.status === "completed" || task.status === "failed" || task.status === "canceled";
+  const endedAtMs = terminal
+    ? parseTime(task.attentionAt) ?? parseTime(task.lastHeartbeatAt) ?? parseTime(task.updatedAt)
+    : null;
+  return {
+    startedAtMs,
+    startIsRegistration: reportedStartMs === null,
+    elapsedMs: startedAtMs === null ? null : Math.max(0, Math.min(endedAtMs ?? nowMs, nowMs) - startedAtMs),
+    estimatedCompletionAtMs: task.status === "running" ? parseTime(task.estimatedCompletionAt) : null,
+  };
+}
+
 export function getTaskAttention(goal: Goal): ComputationTask | undefined {
   return goal.tasks
     .filter((task) => task.attentionAt && !task.acknowledgedAt && task.status !== "running" &&

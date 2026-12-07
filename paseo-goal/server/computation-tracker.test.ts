@@ -66,6 +66,43 @@ async function fixture(options: { autoNudge?: boolean; notifierFails?: boolean }
 }
 
 describe("background computation tracker", () => {
+  it("persists observer timing, preserves omitted values, and allows explicit estimate clearing", async () => {
+    const f = await fixture();
+    try {
+      const startedAt = new Date(f.now().getTime() - 600_000).toISOString();
+      const estimatedCompletionAt = new Date(f.now().getTime() + 600_000).toISOString();
+      const reportTiming = async (timing: Record<string, unknown>) => {
+        await writeFile(f.path(), JSON.stringify({ taskId: "batch", status: "running", progress: 50, ...timing }));
+        await utimes(f.path(), f.now().getTime() / 1000, f.now().getTime() / 1000);
+      };
+      await reportTiming({ startedAt, estimatedCompletionAt });
+      await f.register();
+      assert.equal(f.task().startedAt, startedAt);
+      assert.equal(f.task().estimatedCompletionAt, estimatedCompletionAt);
+      assert.notEqual(f.task().createdAt, startedAt, "registration time remains separate from actual job start");
+      f.advance(1000); await f.report("running", 60); await f.tracker.pollComputations();
+      assert.equal(f.task().startedAt, startedAt);
+      assert.equal(f.task().estimatedCompletionAt, estimatedCompletionAt);
+      await reportTiming({ estimatedCompletionAt: null }); await f.tracker.pollComputations();
+      assert.equal(f.task().estimatedCompletionAt, null);
+      const reopened = new GoalTrackerEngine({ store: f.store, fleet: f.fleet, now: f.now });
+      await reopened.initialize();
+      assert.equal(reopened.snapshot().goals[0].tasks[0].startedAt, startedAt);
+      assert.equal(reopened.snapshot().goals[0].tasks[0].estimatedCompletionAt, null);
+      await reopened.dispose();
+      const lastHeartbeatAt = f.task().lastHeartbeatAt;
+      f.advance(1000);
+      await reportTiming({ startedAt: "invalid" }); await f.tracker.pollComputations();
+      assert.equal(f.task().startedAt, startedAt);
+      assert.equal(f.task().lastHeartbeatAt, lastHeartbeatAt);
+      f.advance(1000);
+      await reportTiming({ startedAt: new Date(f.now().getTime() + 60_000).toISOString() });
+      await f.tracker.pollComputations();
+      assert.equal(f.task().startedAt, startedAt);
+      assert.equal(f.task().lastHeartbeatAt, lastHeartbeatAt);
+    } finally { await f.close(); }
+  });
+
   it("preserves computation state and user consent independently of key results and precise deadlines", async () => {
     const f = await fixture();
     try {

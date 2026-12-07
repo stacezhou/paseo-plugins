@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { computationSummary, getTaskAttention, isSessionActive } from "../shared/computation.ts";
-import { computationTaskSchema, goalInputSchema, goalPatchSchema, goalSchema, liveSessionSchema, trackerSnapshotSchema } from "../shared/contracts.ts";
+import { computationSummary, getComputationTiming, getTaskAttention, isSessionActive } from "../shared/computation.ts";
+import { computationReportSchema, computationTaskSchema, goalInputSchema, goalPatchSchema, goalSchema, liveSessionSchema, trackerSnapshotSchema } from "../shared/contracts.ts";
 import { evaluateGoalRadar } from "../shared/health.ts";
 import { goalKey, scopeSnapshot } from "./fleet-store.ts";
 
@@ -21,6 +21,47 @@ const goal = () => goalSchema.parse({
 const session = () => liveSessionSchema.parse({ key: "local:agent", serverId: "local", agentId: "agent", status: "idle", computationActive: true });
 
 describe("computation progress in goal views", () => {
+  it("uses reported start time, falls back to registration, and accepts only zoned report timestamps", () => {
+    const nowMs = Date.parse(now) + 60_000;
+    assert.deepEqual(getComputationTiming(task(), nowMs), {
+      startedAtMs: Date.parse(now), startIsRegistration: true, elapsedMs: 60_000, estimatedCompletionAtMs: null,
+    });
+    const startedAt = "2026-12-07T15:50:00+08:00";
+    const estimatedCompletionAt = "2026-12-07T08:10:00Z";
+    assert.deepEqual(getComputationTiming(task({ startedAt, estimatedCompletionAt }), nowMs), {
+      startedAtMs: Date.parse(startedAt), startIsRegistration: false,
+      elapsedMs: 11 * 60_000, estimatedCompletionAtMs: Date.parse(estimatedCompletionAt),
+    });
+    assert.equal(computationReportSchema.parse({ status: "running", startedAt, estimatedCompletionAt }).startedAt, startedAt);
+    for (const value of ["tomorrow", "2026-12-07", "2026-12-07T08:00:00", "2026-02-30T08:00:00Z"]) {
+      for (const field of ["startedAt", "estimatedCompletionAt"]) {
+        assert.equal(computationReportSchema.safeParse({ status: "running", [field]: value }).success, false);
+      }
+    }
+  });
+
+  it("keeps wall time advancing through stalls and freezes it at terminal events despite later edits", () => {
+    const end = "2026-12-07T08:02:00Z";
+    const nowMs = Date.parse(now) + 600_000;
+    const stalled = task({ status: "stalled", attentionAt: end, estimatedCompletionAt: end });
+    assert.equal(getComputationTiming(stalled, nowMs).elapsedMs, 600_000);
+    assert.equal(getComputationTiming(stalled, nowMs).estimatedCompletionAtMs, null);
+    for (const status of ["completed", "failed", "canceled"]) {
+      const ended = task({ status, attentionAt: end, updatedAt: new Date(nowMs).toISOString(), estimatedCompletionAt: end });
+      assert.equal(getComputationTiming(ended, nowMs).elapsedMs, 120_000);
+      assert.equal(getComputationTiming(ended, nowMs + 600_000).elapsedMs, 120_000);
+      assert.equal(getComputationTiming(ended, nowMs).estimatedCompletionAtMs, null);
+    }
+  });
+
+  it("handles old terminal tasks and invalid persisted dates without invalid durations", () => {
+    const nowMs = Date.parse(now) + 60_000;
+    assert.equal(getComputationTiming(task({ status: "completed", lastHeartbeatAt: null }), nowMs).elapsedMs, 0);
+    assert.equal(getComputationTiming(task({ startedAt: "bad", estimatedCompletionAt: "bad" }), nowMs).startedAtMs, Date.parse(now));
+    assert.equal(getComputationTiming(task({ createdAt: "bad" }), nowMs).elapsedMs, null);
+    assert.equal(getComputationTiming(task(), Date.parse(now) - 60_000).elapsedMs, 0);
+  });
+
   it("defaults old goals safely and keeps user nudge consent outside Agent goal_save", () => {
     const old = goalSchema.parse({ id: "old", title: "Old", createdAt: now, updatedAt: now });
     assert.deepEqual(old.tasks, []);

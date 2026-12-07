@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -37,7 +37,14 @@ async function main() {
     await run("paseo", ["--home", home, "daemon", "start", "--timeout", "60"], cleanEnv);
     daemonStarted = true;
 
-    const installed = await run("paseo", ["--home", home, "plugin", "install", pluginDir, "--json"], cleanEnv);
+    // Copy plugin WITHOUT node_modules to simulate a fresh GitHub install on another host!
+    const cleanPluginDir = join(tempRoot, "paseo-mission-clean");
+    await cp(pluginDir, cleanPluginDir, {
+      recursive: true,
+      filter: (src) => !src.includes("/node_modules") && !src.includes("\\node_modules"),
+    });
+
+    const installed = await run("paseo", ["--home", home, "plugin", "install", cleanPluginDir, "--json"], cleanEnv);
     assert.ok(installed.stdout.length > 0, "Expected JSON response from plugin install");
 
     const listed = JSON.parse((await run("paseo", ["--home", home, "plugin", "ls", "paseo-mission", "--json"], cleanEnv)).stdout);
@@ -60,7 +67,8 @@ async function main() {
           result: "passed",
           plugin: "paseo-mission",
           checks: [
-            "isolated paseo 0.19.1 daemon boot",
+            "isolated paseo daemon boot",
+            "clean checkout without node_modules",
             "client + server bundle compilation",
             "plugin install & ready",
             "plugin hot reload",

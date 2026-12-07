@@ -1,4 +1,3 @@
-import type { PaseoApi } from "@getpaseo/client";
 import type {
   Goal,
   GrantContext,
@@ -8,7 +7,7 @@ import type {
   ResourcePolicy,
   WritePreview,
 } from "../../shared/contracts.ts";
-import type { PaseoAgentAdapter } from "../paseo-client.ts";
+import type { PaseoAgentAdapter, PaseoApi } from "../paseo-client.ts";
 
 export type AgentLifecycleEvent =
   | { type: "turn.after"; agentId: string; outcome: "completed" | "failed" | "canceled"; errorMessage?: string }

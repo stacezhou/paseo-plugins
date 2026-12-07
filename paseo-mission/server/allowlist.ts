@@ -1,4 +1,11 @@
-import type { AgentPermissionRequest } from "@getpaseo/protocol/agent-types";
+export interface PermissionRequestLike {
+  kind: string;
+  name: string;
+  title?: string;
+  description?: string;
+  input?: unknown;
+  metadata?: unknown;
+}
 
 export const MISSION_TOOL_ALLOWLIST = new Set<string>([
   "resource_inspect",
@@ -25,9 +32,7 @@ function readStringField(obj: Record<string, unknown> | undefined, key: string):
  * on Paseo's built-in `paseo` MCP server. Never auto-approves shell, file edits,
  * other built-in Paseo MCP tools, or third-party MCP servers.
  */
-export function isAllowlistedMissionToolPermission(
-  request: Pick<AgentPermissionRequest, "kind" | "name" | "title" | "description" | "input" | "metadata">,
-): boolean {
+export function isAllowlistedMissionToolPermission(request: PermissionRequestLike): boolean {
   if (request.kind !== "tool") return false;
 
   const meta = request.metadata as Record<string, unknown> | undefined;

@@ -1,6 +1,5 @@
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
-import type { PaseoApi } from "@getpaseo/client";
 import {
   goalInputSchema,
   resourceInputSchema,
@@ -24,7 +23,7 @@ import {
 import { resolveRepoAndBranch } from "./drivers/git.ts";
 import { DriverRegistry } from "./drivers/registry.ts";
 import type { AgentLifecycleEvent, DriverRuntime } from "./drivers/types.ts";
-import type { PaseoAgentAdapter } from "./paseo-client.ts";
+import type { PaseoAgentAdapter, PaseoApi } from "./paseo-client.ts";
 import { defaultSettings, type KernelStores } from "./store.ts";
 
 export interface NotificationEvent {

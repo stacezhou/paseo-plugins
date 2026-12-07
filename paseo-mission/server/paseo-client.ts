@@ -1,9 +1,11 @@
 import { execFile } from "node:child_process";
 import { mkdir } from "node:fs/promises";
 import { promisify } from "node:util";
-import type { PaseoApi } from "@getpaseo/client";
+import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import { z } from "zod";
 import { isAllowlistedMissionToolPermission } from "./allowlist.ts";
+
+export type PaseoApi = PluginHandlerContext["paseo"];
 
 const exec = promisify(execFile);
 

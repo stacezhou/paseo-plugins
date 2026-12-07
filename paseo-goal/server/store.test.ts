@@ -23,6 +23,7 @@ describe("GoalStore", () => {
           status: "in_progress",
           priority: "P0",
           progress: 40,
+          keyResults: [],
           parentId: null,
           dependencies: [],
           sessions: [

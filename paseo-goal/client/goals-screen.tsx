@@ -4,7 +4,6 @@ import type { PluginScreenProps } from "@getpaseo/plugin/client";
 import { Icon, Loading, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import type { Goal, GoalPriority } from "../shared/contracts";
 import {
-  addDaysYmd,
   boundSessionKey,
   evaluateGoalRadar,
   formatClock,
@@ -18,6 +17,7 @@ import {
   type GoalDecision,
   type GoalHealth,
 } from "../shared/health";
+import { addDaysDeadline, formatDeadlineAt } from "../shared/deadline";
 import { GoalDetail } from "./goal-detail";
 import { DEFAULT_PANE_SIZES, MAX_INBOX_WIDTH, MIN_PANE_WIDTHS, PANE_HANDLE_WIDTH, loadPaneSizes, resizePanes, resolvePaneWidths, savePaneSizes, type PaneBoundary } from "./pane-layout";
 import { PaneResizeHandle } from "./pane-resize-handle";
@@ -81,7 +81,7 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
     () => Object.values(liveSessions).some((s) => s.hostOnline && (s.status === "running" || s.status === "initializing")),
     [liveSessions],
   );
-  const nowMs = useLiveClock(hasAnyRunning);
+  const nowMs = useLiveClock(hasAnyRunning || goals.some((g) => !g.archivedAt && (g.status !== "done" || g.keyResults?.some((result) => !result.completed && result.dueAt))));
 
   const [filter, setFilter] = useState<FilterTab>("all");
   const [view, setView] = useState<MainView>("tree");
@@ -251,8 +251,10 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
     try {
       await work();
       if (okMsg) toast.show(okMsg, { variant: "success" });
+      return true;
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err));
+      return false;
     }
   };
 
@@ -564,7 +566,7 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
     if (colId === "due") {
       const dueCol = info.overdue ? colors.statusDanger : info.dueSoon ? colors.statusWarning : colors.foregroundMuted;
       return (
-        <View key={colId} style={{ width: 76, alignItems: "flex-end" }}>
+        <View key={colId} accessibilityLabel={`截止时间 ${formatDeadlineAt(g.dueAt)}`} style={{ width: 112, alignItems: "flex-end" }}>
           <Text
             style={{
               fontSize: 11.5,
@@ -1082,6 +1084,11 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
                               {!hostFilter && trackerHosts.length > 1 ? (
                                 <Text numberOfLines={1} style={{ fontSize: 10, color: colors.foregroundMuted, maxWidth: 110 }}>@{goalHostLabel(g)}</Text>
                               ) : null}
+                              {g.keyResults?.length ? (
+                                <Text accessibilityLabel={`关键结果 ${g.keyResults.filter((result) => result.completed).length}/${g.keyResults.length} 已达成`} style={{ fontSize: 10, fontFamily: MONO_FONT, color: colors.foregroundMuted }}>
+                                  KR {g.keyResults.filter((result) => result.completed).length}/{g.keyResults.length}
+                                </Text>
+                              ) : null}
                               {info.childTotal > 0 ? (
                                 <View
                                   style={{
@@ -1516,7 +1523,7 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
                             variant="primary"
                             colors={colors}
                             palette={palette}
-                            onPress={() => void handleAction(() => patchGoal({ id: g.id, dueAt: addDaysYmd(2, nowMs) }), "已顺延 2 天")}
+                            onPress={() => void handleAction(() => patchGoal({ id: g.id, dueAt: addDaysDeadline(2, nowMs, g.dueAt) }), "已顺延 2 天")}
                           />
                           <ActionBtn
                             label="标记完成"
@@ -1570,7 +1577,7 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
                             size="xs"
                             colors={colors}
                             palette={palette}
-                            onPress={() => void handleAction(() => patchGoal({ id: g.id, status: "todo", dueAt: addDaysYmd(7, nowMs) }), "已暂缓顺延 7 天")}
+                            onPress={() => void handleAction(() => patchGoal({ id: g.id, status: "todo", dueAt: addDaysDeadline(7, nowMs, g.dueAt) }), "已暂缓顺延 7 天")}
                           />
                         </>
                       )}

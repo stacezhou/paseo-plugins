@@ -6,9 +6,13 @@ import type {
   GoalInput,
   GoalPatch,
   HostInfo,
+  KeyResult,
+  KeyResultInput,
   LiveSession,
   TrackerSnapshot,
 } from "../shared/contracts.ts";
+import { goalPatchSchema, keyResultSchema, keyResultsInputSchema } from "../shared/contracts.ts";
+import { deadlineEndMs, isValidDeadline } from "../shared/deadline.ts";
 import {
   boundSessionKey,
   evaluateGoalRadar,
@@ -44,6 +48,12 @@ export interface TrackerOptions {
 const DEFAULT_COOLDOWN_MS = 30_000;
 const DEFAULT_SEQ_HANDOFF_GAP_MS = 5_000;
 
+function upgradeLegacyDeadline(raw: string | null): string | null {
+  if (!raw || isValidDeadline(raw.trim())) return raw;
+  const ms = deadlineEndMs(raw);
+  return ms === null ? raw : new Date(ms).toISOString();
+}
+
 function normalizeDependencies(goals: readonly Goal[], targetId: string, deps: readonly string[]): string[] {
   const validIds = new Set(goals.map((g) => g.id));
   const out: string[] = [];
@@ -54,6 +64,35 @@ function normalizeDependencies(goals: readonly Goal[], targetId: string, deps: r
     out.push(depId);
   }
   return out;
+}
+
+function normalizeKeyResults(input: readonly KeyResultInput[], previous: readonly KeyResult[], nowIso: string): KeyResult[] {
+  const parsed = keyResultsInputSchema.parse(input);
+  const existing = new Map(previous.map((result) => [result.id, result]));
+  return parsed.map((result) => {
+    const id = result.id ?? `kr-${randomUUID()}`;
+    const old = existing.get(id);
+    const next = keyResultSchema.parse({ ...old, ...result, id });
+    const completed = next.kind === "metric"
+      ? next.comparison === "gte" ? next.currentValue >= next.targetValue : next.currentValue <= next.targetValue
+      : old?.kind === "metric" ? result.completed ?? false : next.completed;
+    // A metric measurement cannot serve as verification of a boolean outcome (or vice versa).
+    const sameCompletionKind = old?.kind === next.kind;
+    return {
+      ...next,
+      completed,
+      completedAt: completed ? (sameCompletionKind && old?.completed ? old.completedAt ?? nowIso : nowIso) : null,
+    };
+  });
+}
+
+export function formatKeyResults(goal: Pick<Goal, "keyResults">): string[] {
+  return goal.keyResults.map((result) => {
+    const metric = result.kind === "metric"
+      ? ` ${result.currentValue}${result.unit} / target ${result.comparison === "gte" ? ">=" : "<="} ${result.targetValue}${result.unit}`
+      : " (verified outcome)";
+    return `- [${result.completed ? "x" : " "}] KR ${result.title} (id: ${result.id})${metric}${result.dueAt ? ` due:${result.dueAt}` : ""}`;
+  });
 }
 
 function parseExplicitDeps(labels?: Record<string, string>, metadata?: Record<string, unknown>): string[] {
@@ -105,7 +144,14 @@ export class GoalTrackerEngine {
   }
 
   async initialize(): Promise<void> {
-    this.goals = await this.store.read();
+    this.goals = (await this.store.read()).map((goal) => ({
+      ...goal,
+      dueAt: upgradeLegacyDeadline(goal.dueAt),
+      keyResults: (goal.keyResults ?? []).map((result) => ({
+        ...result,
+        dueAt: upgradeLegacyDeadline(result.dueAt),
+      })),
+    }));
     this.emit();
   }
 
@@ -194,6 +240,8 @@ export class GoalTrackerEngine {
 
   async saveGoal(input: GoalInput, originOverride?: Goal["origin"]): Promise<TrackerSnapshot> {
     return this.enqueueWrite(async () => {
+      // Validate deadlines and KRs before touching the live in-memory goal.
+      const dueAt = goalPatchSchema.shape.dueAt.parse(input.dueAt);
       const nowIso = this.now().toISOString();
       const todayYmd = toDateOnlyString(this.now());
 
@@ -209,10 +257,11 @@ export class GoalTrackerEngine {
               status: input.status,
               priority: input.priority,
               progress: input.progress,
+              keyResults: input.keyResults,
               parentId: input.parentId,
               dependencies: input.dependencies,
               startAt: input.startAt,
-              dueAt: input.dueAt,
+              dueAt,
               recoveryMode: input.recoveryMode,
             },
             nowIso,
@@ -244,11 +293,12 @@ export class GoalTrackerEngine {
         status,
         priority: input.priority ?? "P2",
         progress,
+        keyResults: normalizeKeyResults(input.keyResults ?? [], [], nowIso),
         parentId,
         dependencies: normalizeDependencies(this.goals, id, input.dependencies ?? []),
         sessions: [],
         startAt: input.startAt === undefined ? todayYmd : input.startAt,
-        dueAt: input.dueAt ?? null,
+        dueAt: dueAt ?? null,
         createdAt: nowIso,
         updatedAt: nowIso,
         startedAt: status === "in_progress" || status === "in_review" || status === "done" ? nowIso : null,
@@ -273,12 +323,17 @@ export class GoalTrackerEngine {
 
   private applyPatchInMemory(target: Goal, patch: GoalPatch, nowIso: string): { enteredReview: boolean } {
     let enteredReview = false;
+    const dueAt = goalPatchSchema.shape.dueAt.parse(patch.dueAt);
+    const keyResults = patch.keyResults === undefined
+      ? undefined
+      : normalizeKeyResults(patch.keyResults, target.keyResults, nowIso);
 
     if (patch.title !== undefined && patch.title.trim()) target.title = patch.title.trim();
     if (patch.description !== undefined) target.description = patch.description.trim();
     if (patch.priority !== undefined) target.priority = patch.priority;
     if (patch.startAt !== undefined) target.startAt = patch.startAt;
-    if (patch.dueAt !== undefined) target.dueAt = patch.dueAt;
+    if (dueAt !== undefined) target.dueAt = dueAt;
+    if (keyResults !== undefined) target.keyResults = keyResults;
 
     if (patch.parentId !== undefined) {
       const nextParent =
@@ -580,6 +635,8 @@ export class GoalTrackerEngine {
         `请推进目标「${target.title}」(id: ${target.id})。`,
         target.description ? `背景与要求：${target.description}` : "",
         target.dueAt ? `截止日期：${target.dueAt}` : "",
+        ...formatKeyResults(target),
+        target.keyResults.length ? "KR 是可验证的结果，不是子任务完成率；请在验证后更新 keyResults 的 currentValue 或 boolean completed，并保留其他 KR。" : "",
         `推进过程中请按需调用 \`goal_save\` 更新 progress；如拆分子任务或 handoff，请保持清晰结构；达到可验收状态时标记 \`status: "in_review"\` 或完成后标记 \`status: "done"\`。`,
       ]
         .filter(Boolean)
@@ -696,6 +753,7 @@ export class GoalTrackerEngine {
         status: "in_progress",
         priority: "P2",
         progress: 0,
+        keyResults: [],
         parentId: parentGoal.id,
         dependencies: normalizeDependencies(this.goals, childId, rawDeps),
         sessions: [
@@ -1309,6 +1367,7 @@ export class GoalTrackerEngine {
         lines.push(
           `${indent}- [${g.status} | ${h.verdictText} | ${h.progress}%] ${g.title} (id: ${g.id})${sessTag}${dueTag}${depTag} active:${formatDuration(h.subtreeActiveMs)}`,
         );
+        for (const result of formatKeyResults(g)) lines.push(`${indent}  ${result}`);
         walk(g.id, depth + 1);
       }
     };

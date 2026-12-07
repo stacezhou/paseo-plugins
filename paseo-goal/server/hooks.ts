@@ -3,7 +3,7 @@ import { z } from "zod";
 import { goalInputSchema } from "../shared/contracts.ts";
 import { isAllowlistedGoalToolPermission } from "./allowlist.ts";
 import { extractParentSessionKey, type FleetBridge, type PaseoApi } from "./fleet.ts";
-import type { GoalTrackerEngine } from "./tracker.ts";
+import { formatKeyResults, type GoalTrackerEngine } from "./tracker.ts";
 
 export function registerTrackerHooks(
   server: PluginServerContext,
@@ -29,9 +29,9 @@ export function registerTrackerHooks(
           `## Bound Paseo Goals\nThis session is advancing:\n${boundGoals
             .map(
               (g) =>
-                `- [${g.status}${typeof g.progress === "number" ? ` ${g.progress}%` : ""}] ${g.title} (id: ${g.id}${g.dueAt ? `, due: ${g.dueAt}` : ""})`,
+                `- [${g.status}${typeof g.progress === "number" ? ` ${g.progress}%` : ""}] ${g.title} (id: ${g.id}${g.dueAt ? `, due: ${g.dueAt}` : ""})${formatKeyResults(g).map((line) => `\n  ${line}`).join("")}`,
             )
-            .join("\n")}\nUse \`goal_list\` / \`goal_save\` to update \`progress\` (0-100), add nested sub-goals (\`parentId\`) or dependencies (\`dependencies\`), set \`status: "in_review"\` when ready for human approval/review, or \`status: "done"\` when complete.`,
+            .join("\n")}\nUse \`goal_list\` / \`goal_save\` to update \`progress\` (0-100), add nested sub-goals (\`parentId\`) or dependencies (\`dependencies\`), set \`status: "in_review"\` when ready for human approval/review, or \`status: "done"\` when complete. Key results measure verified outcomes separately from task progress. Update metric KR currentValue after measurement, or boolean KR completed only after verification. Supplying keyResults replaces the list: retain the other entries and existing IDs; omit keyResults to preserve it. KRs do not automatically complete the goal.`,
         );
       }
 
@@ -41,7 +41,7 @@ export function registerTrackerHooks(
           name: "goal_list",
           title: "List Goals & Health Radar",
           description:
-            "Inspect the nested goal tree including progress, health status, dependencies, due dates, durations, and bound cross-host Paseo sessions.",
+            "Inspect the nested goal tree including progress, key results and their IDs/measurements/verification/deadlines, health status, dependencies, due dates, durations, and bound cross-host Paseo sessions.",
           input: z.object({}),
           async execute() {
             const t = await options.getTracker();
@@ -52,7 +52,7 @@ export function registerTrackerHooks(
           name: "goal_save",
           title: "Create or Update Goal",
           description:
-            "Create a nested goal/sub-goal or update an existing goal (supports parentId, dependencies, progress 0-100, startAt/dueAt YYYY-MM-DD, status todo|in_progress|in_review|done, recoveryMode).",
+            "Create a nested goal/sub-goal or update an existing goal (parentId, dependencies, progress 0-100, startAt, dueAt, status todo|in_progress|in_review|done, recoveryMode). dueAt accepts ISO timestamps with explicit timezone for hourly deadlines (e.g. 2026-12-07T18:00:00+08:00); legacy YYYY-MM-DD means end of that day. keyResults replaces the entire KR list (preserve other entries and IDs, omit to preserve, [] to clear). Each KR has title, optional id, kind metric|boolean, currentValue, targetValue, comparison gte|lte, unit, independent dueAt; metric completion is automatic, boolean completed requires verified evidence. KR completion does not change goal execution progress/status.",
           input: goalInputSchema,
           async execute(input) {
             const t = await options.getTracker();
@@ -60,7 +60,7 @@ export function registerTrackerHooks(
             const snap = await t.saveGoal(input, { kind: "agent_tool" });
             const saved = input.id ? snap.goals.find((g) => g.id === input.id) : snap.goals[snap.goals.length - 1];
             return {
-              text: `Saved goal "${saved?.title ?? input.title}" (id: ${saved?.id ?? ""}, status: ${saved?.status ?? "todo"}, progress: ${saved?.progress ?? 0}%).`,
+              text: `Saved goal "${saved?.title ?? input.title}" (id: ${saved?.id ?? ""}, status: ${saved?.status ?? "todo"}, progress: ${saved?.progress ?? 0}%, KR: ${saved?.keyResults.filter((result) => result.completed).length ?? 0}/${saved?.keyResults.length ?? 0}).${saved?.keyResults.length ? `\n${formatKeyResults(saved).join("\n")}` : ""}`,
             };
           },
         }),

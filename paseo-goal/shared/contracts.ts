@@ -1,5 +1,6 @@
 import { defineRpc, defineSubscription } from "@getpaseo/plugin";
 import { z } from "zod";
+import { isValidDeadline } from "./deadline.ts";
 
 // ============================================================================
 // 1. Core Goal Data Model (Pure Hierarchy Tree + Dependency DAG + Cross-Host Sessions)
@@ -7,6 +8,44 @@ import { z } from "zod";
 
 export const goalStatusSchema = z.enum(["todo", "in_progress", "in_review", "done"]);
 export const goalPrioritySchema = z.enum(["P0", "P1", "P2", "P3"]);
+
+const dueAtInputSchema = z.string().trim().min(1).max(64)
+  .refine(isValidDeadline, "Use YYYY-MM-DD or an ISO timestamp with timezone")
+  .nullable();
+
+// Key results measure outcomes independently of the goal's execution tree.
+export const keyResultSchema = z.object({
+  id: z.string().trim().min(1).max(80),
+  title: z.string().trim().min(1).max(200),
+  kind: z.enum(["metric", "boolean"]).default("boolean"),
+  currentValue: z.number().finite().default(0),
+  targetValue: z.number().finite().default(1),
+  comparison: z.enum(["gte", "lte"]).default("gte"),
+  unit: z.string().trim().max(40).default(""),
+  completed: z.boolean().default(false),
+  completedAt: z.string().nullable().default(null),
+  dueAt: z.string().nullable().default(null),
+});
+
+export const keyResultInputSchema = z.object({
+  id: keyResultSchema.shape.id.optional(),
+  title: keyResultSchema.shape.title,
+  kind: z.enum(["metric", "boolean"]).optional(),
+  currentValue: z.number().finite().optional(),
+  targetValue: z.number().finite().optional(),
+  comparison: z.enum(["gte", "lte"]).optional(),
+  unit: z.string().trim().max(40).optional(),
+  completed: z.boolean().optional(),
+  dueAt: dueAtInputSchema.optional(),
+});
+
+export const keyResultsInputSchema = z.array(keyResultInputSchema).max(100).refine(
+  (results) => {
+    const ids = results.flatMap((result) => result.id ? [result.id] : []);
+    return new Set(ids).size === ids.length;
+  },
+  { message: "KR IDs must be unique within a goal." },
+);
 
 export const recoveryModeSchema = z.enum(["notify_only", "retry_errors", "auto_continue"]);
 
@@ -54,6 +93,7 @@ export const goalSchema = z.object({
   priority: goalPrioritySchema.default("P2"),
   // Leaf progress (0-100); parents recursively roll up from active children
   progress: z.number().min(0).max(100).nullable().default(null),
+  keyResults: z.array(keyResultSchema).default([]),
 
   // Two orthogonal relationships between goals:
   // 1) Unlimited arbitrary parent-child nesting
@@ -94,10 +134,11 @@ export const goalInputSchema = z.object({
   status: goalStatusSchema.optional(),
   priority: goalPrioritySchema.optional(),
   progress: z.number().min(0).max(100).nullable().optional(),
+  keyResults: keyResultsInputSchema.optional(),
   parentId: z.string().trim().min(1).nullable().optional(),
   dependencies: z.array(z.string().trim().min(1)).max(100).optional(),
   startAt: z.string().trim().min(1).max(64).nullable().optional(),
-  dueAt: z.string().trim().min(1).max(64).nullable().optional(),
+  dueAt: dueAtInputSchema.optional(),
   recoveryMode: recoveryModeSchema.optional(),
 });
 
@@ -108,10 +149,11 @@ export const goalPatchSchema = z.object({
   status: goalStatusSchema.optional(),
   priority: goalPrioritySchema.optional(),
   progress: z.number().min(0).max(100).nullable().optional(),
+  keyResults: keyResultsInputSchema.optional(),
   parentId: z.string().trim().min(1).nullable().optional(),
   dependencies: z.array(z.string().trim().min(1)).max(100).optional(),
   startAt: z.string().trim().min(1).max(64).nullable().optional(),
-  dueAt: z.string().trim().min(1).max(64).nullable().optional(),
+  dueAt: dueAtInputSchema.optional(),
   recoveryMode: recoveryModeSchema.optional(),
   clearPendingCheck: z.boolean().optional(),
 });
@@ -162,6 +204,8 @@ export const trackerSnapshotSchema = z.object({
 
 export type GoalStatus = z.infer<typeof goalStatusSchema>;
 export type GoalPriority = z.infer<typeof goalPrioritySchema>;
+export type KeyResult = z.infer<typeof keyResultSchema>;
+export type KeyResultInput = z.infer<typeof keyResultInputSchema>;
 export type RecoveryMode = z.infer<typeof recoveryModeSchema>;
 export type BoundSessionRole = z.infer<typeof boundSessionRoleSchema>;
 export type BoundSession = z.infer<typeof boundSessionSchema>;

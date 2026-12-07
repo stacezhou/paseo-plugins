@@ -23,7 +23,7 @@ export function AgentGoalPanel({ agentId, host, theme, onOpenGoal }: AgentGoalPa
   const hostLabel = host?.label || snapshot?.selfHostLabel || "本机";
   const myKey = makeSessionKey(serverId, agentId);
   const myLive = liveSessions[myKey];
-  const nowMs = useLiveClock(myLive?.status === "running" || myLive?.status === "initializing");
+  const nowMs = useLiveClock(myLive?.status === "running" || myLive?.status === "initializing" || goals.some((g) => !g.archivedAt && (g.status !== "done" || g.keyResults?.some((result) => !result.completed && result.dueAt))));
 
   const [search, setSearch] = useState("");
   const [newTitle, setNewTitle] = useState("");

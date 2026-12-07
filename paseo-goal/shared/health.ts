@@ -1,4 +1,5 @@
 import type { BoundSession, Goal, LiveSession } from "./contracts.ts";
+import { deadlineEndMs, formatDeadlineInput } from "./deadline.ts";
 
 // ============================================================================
 // 1. Session Key & Date / Duration Formatters
@@ -26,14 +27,7 @@ export function addDaysYmd(offsetDays: number, nowMs = Date.now()): string {
 }
 
 export function parseDueEndMs(raw: string | null | undefined): number | null {
-  if (!raw || !raw.trim()) return null;
-  const trimmed = raw.trim();
-  const ymd = /^(\d{4})-(\d{2})-(\d{2})$/.exec(trimmed);
-  if (ymd) {
-    return new Date(Number(ymd[1]), Number(ymd[2]) - 1, Number(ymd[3]), 23, 59, 59, 999).getTime();
-  }
-  const ts = Date.parse(trimmed);
-  return Number.isNaN(ts) ? null : ts;
+  return deadlineEndMs(raw);
 }
 
 export function parseDayStartMs(raw: string | null | undefined): number | null {
@@ -79,26 +73,31 @@ export function formatDueShort(dueAt: string | null | undefined, status: Goal["s
   if (endMs === null) return { label: "—", daysLeft: null, overdue: false, dueSoon: false };
 
   const now = new Date(nowMs);
-  const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
-  const dueStart = parseDayStartMs(dueAt) ?? endMs;
-  const daysLeft = Math.round((dueStart - todayStart) / 86_400_000);
+  const due = new Date(endMs);
+  const daysLeft = Math.round((Date.UTC(due.getFullYear(), due.getMonth(), due.getDate()) - Date.UTC(now.getFullYear(), now.getMonth(), now.getDate())) / 86_400_000);
+  const remaining = endMs - nowMs;
+  const hasTime = !/^\d{4}-\d{2}-\d{2}$/.test(dueAt?.trim() ?? "");
+  const absolute = hasTime ? formatDeadlineInput(dueAt).slice(5) : `${String(due.getMonth() + 1).padStart(2, "0")}/${String(due.getDate()).padStart(2, "0")}`;
 
   if (status === "done") {
-    const d = new Date(dueStart);
     return {
-      label: `${String(d.getMonth() + 1).padStart(2, "0")}/${String(d.getDate()).padStart(2, "0")}`,
+      label: absolute,
       daysLeft,
       overdue: false,
       dueSoon: false,
     };
   }
-  if (daysLeft < 0) return { label: `逾期 ${Math.abs(daysLeft)}天`, daysLeft, overdue: true, dueSoon: true };
-  if (daysLeft === 0) return { label: "今日截止", daysLeft: 0, overdue: false, dueSoon: true };
-  if (daysLeft <= 2) return { label: `剩 ${daysLeft}天`, daysLeft, overdue: false, dueSoon: true };
-  if (daysLeft <= 14) return { label: `剩 ${daysLeft}天`, daysLeft, overdue: false, dueSoon: false };
-  const d = new Date(dueStart);
+  if (remaining <= 0) {
+    const elapsed = Math.abs(remaining);
+    const duration = elapsed < 3600_000 ? `${Math.max(1, Math.ceil(elapsed / 60_000))}分钟` : elapsed < 86_400_000 ? `${Math.ceil(elapsed / 3600_000)}小时` : `${Math.floor(elapsed / 86_400_000)}天`;
+    return { label: `逾期 ${duration}`, daysLeft, overdue: true, dueSoon: true };
+  }
+  if (hasTime && remaining < 3600_000) return { label: `剩 ${Math.ceil(remaining / 60_000)}分钟`, daysLeft, overdue: false, dueSoon: true };
+  if (hasTime && remaining <= 48 * 3600_000) return { label: `剩 ${Math.ceil(remaining / 3600_000)}小时`, daysLeft, overdue: false, dueSoon: true };
+  if (!hasTime && daysLeft === 0) return { label: "今日截止", daysLeft, overdue: false, dueSoon: true };
+  if (!hasTime && daysLeft <= 14) return { label: `剩 ${daysLeft}天`, daysLeft, overdue: false, dueSoon: remaining <= 48 * 3600_000 };
   return {
-    label: `${String(d.getMonth() + 1).padStart(2, "0")}/${String(d.getDate()).padStart(2, "0")}`,
+    label: absolute,
     daysLeft,
     overdue: false,
     dueSoon: false,
@@ -267,7 +266,7 @@ function computeTimeElapsedPct(goal: Goal, nowMs: number): number | null {
   if (dueEnd === null) return null;
   const startMs = parseDayStartMs(goal.startAt) ?? Date.parse(goal.startedAt ?? goal.createdAt);
   if (Number.isNaN(startMs)) return null;
-  const total = Math.max(86_400_000, dueEnd - startMs);
+  const total = Math.max(1, dueEnd - startMs);
   const passed = nowMs - startMs;
   return Math.max(0, Math.min(100, Math.round((passed / total) * 100)));
 }
@@ -439,18 +438,18 @@ export function evaluateGoalRadar(
         why,
       };
     } else if (info.overdue) {
-      const days = Math.abs(info.daysLeft ?? 1);
+      const elapsed = info.dueLabel.replace(/^逾期 /, "");
       const why =
         info.subtreeRunning > 0
-          ? `已超期 ${days} 天，当前仍有活跃会话冲刺（进展 ${info.progress}%），建议顺延截止日或收口完成`
-          : `已超期 ${days} 天且无活跃会话推进（进展 ${info.progress}%），需立即决策`;
+          ? `已逾期 ${elapsed}，当前仍有活跃会话冲刺（进展 ${info.progress}%），建议顺延截止时间或收口完成`
+          : `已逾期 ${elapsed}且无活跃会话推进（进展 ${info.progress}%），需立即决策`;
       info.level = "blocker";
-      info.verdictText = `已逾期 ${days}天`;
+      info.verdictText = `已逾期 ${elapsed}`;
       info.reasons.push(why);
       info.decision = {
         kind: "overdue",
         severity: "high",
-        tag: `已逾期 ${days} 天`,
+        tag: `已逾期 ${elapsed}`,
         goalId: g.id,
         why,
       };

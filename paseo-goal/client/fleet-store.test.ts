@@ -56,6 +56,21 @@ describe("multi-host goals", () => {
     assert.equal(raw.goals[0].sessions[0].serverId, "local", "source snapshot stays local");
   });
 
+  it("keeps KR IDs local to their goal and preserves exact deadlines when editing a remote host", async () => {
+    const store = new FleetStore();
+    const raw = snapshot();
+    raw.goals[0].keyResults = [{ id: "latency", title: "P95 <= 200ms", kind: "metric", currentValue: 300, targetValue: 200, comparison: "lte", unit: "ms", completed: false, completedAt: null, dueAt: "2026-12-08T14:00:00+08:00" }];
+    let sent: unknown;
+    const remote = { rpc: (async (_contract: unknown, input: unknown) => { sent = input; return raw; }) as NonNullable<TrackerHost["client"]>["rpc"] };
+    store.register("B", "Remote", remote).update(raw);
+    const goal = store.read()[0].snapshot!.goals[0];
+    assert.equal(goal.keyResults[0].id, "latency");
+    const patch = { id: goal.id, keyResults: [{ ...goal.keyResults[0], currentValue: 200 }], dueAt: "2026-12-09T10:00:00Z" };
+    await createFleetGoalActions(store, "A", null).patchGoal(patch);
+    assert.deepEqual(sent, { ...patch, id: "root" });
+    assert.equal(raw.goals[0].keyResults[0].currentValue, 300, "scoping/editing does not mutate the source snapshot");
+  });
+
   it("keeps mutation results after errors, retires old registrations, and rejects offline writes", () => {
     const store = new FleetStore();
     const firstClient = client();

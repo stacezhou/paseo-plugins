@@ -1,7 +1,8 @@
 import { PixelRatio, Platform, StyleSheet } from "react-native";
 import type { PluginScreenProps } from "@getpaseo/plugin/client";
 import type { GoalPriority, GoalStatus, LiveSession, RecoveryMode } from "../shared/contracts";
-import { addDaysYmd, type HealthLevel } from "../shared/health";
+import type { HealthLevel } from "../shared/health";
+import { addDaysDeadline } from "../shared/deadline";
 
 export type Colors = PluginScreenProps["theme"]["colors"];
 
@@ -37,7 +38,7 @@ export const COLUMN_DEFS: readonly ColumnDef[] = [
   { id: "priority", label: "优先级", hint: "P0 最高 / P3 最低", width: 64, align: "left", defaultOn: true },
   { id: "progress", label: "进展", hint: "进度条 + 今日标尺", width: 112, align: "left", defaultOn: true },
   { id: "session", label: "活跃会话", hint: "实时推进 / 待审批", width: 108, align: "left", defaultOn: true },
-  { id: "due", label: "截止日期", hint: "倒计时 / 逾期", width: 76, align: "right", defaultOn: true },
+  { id: "due", label: "截止时间", hint: "小时级倒计时 / 逾期", width: 112, align: "right", defaultOn: true },
   { id: "health", label: "健康判定", hint: "综合文字结论", width: 130, align: "left", defaultOn: false },
   { id: "deps", label: "依赖状态", hint: "前置 / 上游风险", width: 92, align: "left", defaultOn: false },
   { id: "activeDur", label: "推进耗时", hint: "活跃累计（含子）", width: 74, align: "right", defaultOn: false },
@@ -122,13 +123,13 @@ export function sessionVisual(
   return { label: "空闲", color: colors.foregroundMuted, running: false, permission: false, offline: false };
 }
 
-export function dueDatePresets(nowMs = Date.now()): { label: string; value: string }[] {
+export function dueDatePresets(nowMs = Date.now(), existing?: string | null): { label: string; value: string }[] {
   return [
-    { label: "今天", value: addDaysYmd(0, nowMs) },
-    { label: "明天", value: addDaysYmd(1, nowMs) },
-    { label: "+2天", value: addDaysYmd(2, nowMs) },
-    { label: "+5天", value: addDaysYmd(5, nowMs) },
-    { label: "+7天", value: addDaysYmd(7, nowMs) },
+    { label: "今天", value: addDaysDeadline(0, nowMs, existing) },
+    { label: "明天", value: addDaysDeadline(1, nowMs, existing) },
+    { label: "+2天", value: addDaysDeadline(2, nowMs, existing) },
+    { label: "+5天", value: addDaysDeadline(5, nowMs, existing) },
+    { label: "+7天", value: addDaysDeadline(7, nowMs, existing) },
   ];
 }
 

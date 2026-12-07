@@ -3,7 +3,6 @@ import { Pressable, Text, View } from "react-native";
 import { copyText, Icon, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import type { Goal, GoalPatch, GoalStatus, HostInfo, LiveSession, RecoveryMode } from "../shared/contracts";
 import {
-  addDaysYmd,
   boundSessionKey,
   formatClock,
   formatDuration,
@@ -14,6 +13,8 @@ import {
   wouldCreateDepCycle,
   type GoalHealth,
 } from "../shared/health";
+import { addDaysDeadline, deadlineTimezoneLabel, formatDeadlineAt, formatDeadlineInput, parseDeadlineInput } from "../shared/deadline";
+import { KeyResults } from "./key-results";
 import { ActionBtn, LiveDot, MONO_FONT, SectionHeader, StatusRing } from "./primitives";
 import {
   dueDatePresets,
@@ -108,7 +109,7 @@ export function GoalDetail({
 
   // Inline pickers & confirms
   const [activePanel, setActivePanel] = useState<"none" | "parent" | "delete" | "due" | "session" | "dep" | "dispatch" | "recovery">("none");
-  const [customDue, setCustomDue] = useState(goal.dueAt ?? "");
+  const [customDue, setCustomDue] = useState(formatDeadlineInput(goal.dueAt));
   const [sessionSearch, setSessionSearch] = useState("");
   const [subTitle, setSubTitle] = useState("");
 
@@ -117,7 +118,7 @@ export function GoalDetail({
     setDescDraft(goal.description);
     setTitleDirty(false);
     setDescDirty(false);
-    setCustomDue(goal.dueAt ?? "");
+    setCustomDue(formatDeadlineInput(goal.dueAt));
     setActivePanel("none");
     setSessionSearch("");
   }, [goal.id]);
@@ -130,7 +131,10 @@ export function GoalDetail({
     if (!descDirty) setDescDraft(goal.description);
   }, [goal.description, descDirty]);
 
-  const togglePanel = (p: typeof activePanel) => setActivePanel((prev) => (prev === p ? "none" : p));
+  const togglePanel = (p: typeof activePanel) => {
+    if (p === "due" && activePanel !== "due") setCustomDue(formatDeadlineInput(goal.dueAt));
+    setActivePanel((prev) => (prev === p ? "none" : p));
+  };
 
   const copyGoalPath = async () => {
     const path = [...ancestors, goal].map((item) => item.title).join(" / ");
@@ -206,7 +210,7 @@ export function GoalDetail({
   }, [liveSessions, goal.sessions, sessionSearch]);
 
   const onlineHosts = useMemo(() => hosts.filter((h) => h.self || h.status === "online"), [hosts]);
-  const presets = useMemo(() => dueDatePresets(nowMs), [nowMs]);
+  const presets = useMemo(() => dueDatePresets(nowMs, goal.dueAt), [nowMs, goal.dueAt]);
 
   if (!info) return null;
 
@@ -606,6 +610,10 @@ export function GoalDetail({
             </View>
           ) : null}
 
+          <Text style={{ fontSize: 11.5, color: info.overdue ? colors.statusDanger : colors.foregroundMuted }}>
+            截止时间：{formatDeadlineAt(goal.dueAt)}{goal.dueAt ? `（${deadlineTimezoneLabel()}）` : ""}
+          </Text>
+
           <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
             <View style={{ width: "48.5%", padding: 8, borderRadius: 7, backgroundColor: palette.surface, borderWidth: hairline(), borderColor: palette.border }}>
               <Text style={{ fontSize: 10.5, color: colors.foregroundMuted }}>① 活跃会话动力</Text>
@@ -693,7 +701,7 @@ export function GoalDetail({
                 </>
               ) : info.decision.kind === "overdue" ? (
                 <>
-                  <ActionBtn label="决策：顺延 2 天" variant="primary" size="xs" colors={colors} palette={palette} onPress={() => void onPatchGoal({ id: goal.id, dueAt: addDaysYmd(2, nowMs) })} />
+                  <ActionBtn label="决策：顺延 2 天" variant="primary" size="xs" colors={colors} palette={palette} onPress={() => void onPatchGoal({ id: goal.id, dueAt: addDaysDeadline(2, nowMs, goal.dueAt) })} />
                   <ActionBtn label="标记完成" size="xs" colors={colors} palette={palette} onPress={() => void onPatchGoal({ id: goal.id, status: "done" })} />
                 </>
               ) : info.decision.kind === "session_stopped" ? (
@@ -716,7 +724,7 @@ export function GoalDetail({
               ) : (
                 <>
                   <ActionBtn label="⚡ 派会话推进" variant="primary" size="xs" colors={colors} palette={palette} onPress={() => void onDispatchSession(goal.id)} />
-                  <ActionBtn label="暂缓顺延 7 天" size="xs" colors={colors} palette={palette} onPress={() => void onPatchGoal({ id: goal.id, status: "todo", dueAt: addDaysYmd(7, nowMs) })} />
+                  <ActionBtn label="暂缓顺延 7 天" size="xs" colors={colors} palette={palette} onPress={() => void onPatchGoal({ id: goal.id, status: "todo", dueAt: addDaysDeadline(7, nowMs, goal.dueAt) })} />
                 </>
               )}
             </View>
@@ -726,20 +734,23 @@ export function GoalDetail({
         {/* Inline Schedule Picker */}
         {activePanel === "due" ? (
           <View style={{ padding: 10, borderRadius: 9, backgroundColor: palette.elevated, borderWidth: hairline(), borderColor: palette.borderStrong, gap: 8 }}>
-            <Text style={{ fontSize: 11.5, fontWeight: "600", color: colors.foregroundMuted }}>快捷设置截止日期（YYYY-MM-DD）</Text>
+            <Text style={{ fontSize: 11.5, fontWeight: "600", color: colors.foregroundMuted }}>截止时间（{deadlineTimezoneLabel()}，YYYY-MM-DD HH:mm）</Text>
+            <Text style={{ fontSize: 11, color: colors.foregroundMuted }}>快捷日期保留已设的时分；未设置时默认为 23:00。</Text>
             <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 5 }}>
               {presets.map((p) => (
                 <ActionBtn
                   key={p.label}
                   label={p.label}
                   size="xs"
+                  disabled={busy || Boolean(goal.archivedAt)}
                   variant={goal.dueAt === p.value ? "primary" : "default"}
                   colors={colors}
                   palette={palette}
                   onPress={async () => {
-                    await onPatchGoal({ id: goal.id, dueAt: p.value });
-                    setCustomDue(p.value);
-                    setActivePanel("none");
+                    if (await onPatchGoal({ id: goal.id, dueAt: p.value }) !== false) {
+                      setCustomDue(formatDeadlineInput(p.value));
+                      setActivePanel("none");
+                    }
                   }}
                 />
               ))}
@@ -747,12 +758,14 @@ export function GoalDetail({
                 label="清除"
                 size="xs"
                 variant="ghost"
+                disabled={busy || Boolean(goal.archivedAt)}
                 colors={colors}
                 palette={palette}
                 onPress={async () => {
-                  await onPatchGoal({ id: goal.id, dueAt: null });
-                  setCustomDue("");
-                  setActivePanel("none");
+                  if (await onPatchGoal({ id: goal.id, dueAt: null }) !== false) {
+                    setCustomDue("");
+                    setActivePanel("none");
+                  }
                 }}
               />
             </View>
@@ -760,7 +773,9 @@ export function GoalDetail({
               <TextInput
                 value={customDue}
                 onChangeText={setCustomDue}
-                placeholder="YYYY-MM-DD"
+                placeholder="YYYY-MM-DD HH:mm"
+                accessibilityLabel="目标截止时间"
+                editable={!busy && !goal.archivedAt}
                 placeholderTextColor={colors.foregroundMuted}
                 style={{
                   flex: 1,
@@ -779,11 +794,16 @@ export function GoalDetail({
                 label="应用"
                 size="xs"
                 variant="primary"
+                disabled={busy || Boolean(goal.archivedAt)}
                 colors={colors}
                 palette={palette}
                 onPress={async () => {
-                  await onPatchGoal({ id: goal.id, dueAt: customDue.trim() || null });
-                  setActivePanel("none");
+                  try {
+                    const dueAt = customDue === formatDeadlineInput(goal.dueAt) ? goal.dueAt : parseDeadlineInput(customDue);
+                    if (await onPatchGoal({ id: goal.id, dueAt }) !== false) setActivePanel("none");
+                  } catch (error) {
+                    toast.error(error instanceof Error ? error.message : String(error));
+                  }
                 }}
               />
             </View>
@@ -822,6 +842,8 @@ export function GoalDetail({
             })}
           </View>
         ) : null}
+
+        <KeyResults goal={goal} busy={busy} nowMs={nowMs} colors={colors} palette={palette} onPatchGoal={onPatchGoal} />
 
         {/* Leaf Progress Calibrator */}
         {children.length === 0 && !goal.archivedAt ? (

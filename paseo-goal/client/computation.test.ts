@@ -24,13 +24,13 @@ describe("computation progress in goal views", () => {
   it("uses reported start time, falls back to registration, and accepts only zoned report timestamps", () => {
     const nowMs = Date.parse(now) + 60_000;
     assert.deepEqual(getComputationTiming(task(), nowMs), {
-      startedAtMs: Date.parse(now), startIsRegistration: true, elapsedMs: 60_000, estimatedCompletionAtMs: null,
+      startedAtMs: Date.parse(now), startIsRegistration: true, elapsedMs: 60_000, estimatedCompletionAtMs: Date.parse(now) + 60_000 / 0.42, estimateIsExtrapolated: true,
     });
     const startedAt = "2026-12-07T15:50:00+08:00";
     const estimatedCompletionAt = "2026-12-07T08:10:00Z";
     assert.deepEqual(getComputationTiming(task({ startedAt, estimatedCompletionAt }), nowMs), {
       startedAtMs: Date.parse(startedAt), startIsRegistration: false,
-      elapsedMs: 11 * 60_000, estimatedCompletionAtMs: Date.parse(estimatedCompletionAt),
+      elapsedMs: 11 * 60_000, estimatedCompletionAtMs: Date.parse(estimatedCompletionAt), estimateIsExtrapolated: false,
     });
     assert.equal(computationReportSchema.parse({ status: "running", startedAt, estimatedCompletionAt }).startedAt, startedAt);
     for (const value of ["tomorrow", "2026-12-07", "2026-12-07T08:00:00", "2026-02-30T08:00:00Z"]) {
@@ -38,6 +38,25 @@ describe("computation progress in goal views", () => {
         assert.equal(computationReportSchema.safeParse({ status: "running", [field]: value }).success, false);
       }
     }
+  });
+
+  it("estimates completion from elapsed time and progress with safe boundary handling", () => {
+    const startMs = Date.parse(now);
+    const nowMs = startMs + 600_000;
+    const timing = getComputationTiming(task({ progress: 25 }), nowMs);
+    assert.equal(timing.estimatedCompletionAtMs, startMs + 2_400_000);
+    assert.equal(timing.estimateIsExtrapolated, true);
+    assert.equal(getComputationTiming(task({ progress: 50 }), nowMs).estimatedCompletionAtMs, startMs + 1_200_000);
+    assert.equal(getComputationTiming(task({ progress: 100 }), nowMs).estimatedCompletionAtMs, nowMs);
+    for (const progress of [0, null, Number.MIN_VALUE]) {
+      assert.equal(getComputationTiming(task({ progress }), nowMs).estimatedCompletionAtMs, null);
+    }
+    assert.equal(getComputationTiming(task(), startMs).estimatedCompletionAtMs, null);
+    assert.equal(getComputationTiming(task(), startMs - 1).estimatedCompletionAtMs, null);
+    assert.equal(getComputationTiming(task({ createdAt: "bad" }), nowMs).estimatedCompletionAtMs, null);
+    assert.equal(getComputationTiming(task({ status: "stalled" }), nowMs).estimateIsExtrapolated, false);
+    const reportedStart = new Date(startMs - 600_000).toISOString();
+    assert.equal(getComputationTiming(task({ startedAt: reportedStart, progress: 50 }), nowMs).estimatedCompletionAtMs, startMs + 1_800_000);
   });
 
   it("keeps wall time advancing through stalls and freezes it at terminal events despite later edits", () => {

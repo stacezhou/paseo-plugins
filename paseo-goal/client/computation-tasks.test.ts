@@ -51,8 +51,14 @@ describe("computation task timing display", () => {
     const lines = renderTimes();
     assert.ok(lines.some((line) => line.startsWith("开始时间：") && line.endsWith("（登记时间）")));
     assert.ok(lines.includes("持续时间：1m"));
-    assert.ok(lines.includes("预期完成时间：待上报"));
+    assert.ok(lines.includes("预期完成时间：进度不足，待估算"));
     assert.ok(renderTimes({}, Date.parse(start) + 120_000).includes("持续时间：2m"));
+  });
+
+  it("labels automatic estimates based on progress", () => {
+    assert.ok(renderTimes({ progress: 25 }).some((line) => line.startsWith("预期完成时间：") && line.endsWith("（按进度估算）")));
+    assert.ok(renderTimes({ progress: 0 }).includes("预期完成时间：进度不足，待估算"));
+    assert.ok(renderTimes({ progress: 25, estimatedCompletionAt: start }).some((line) => line.startsWith("预期完成时间：") && !line.includes("按进度估算") && line.endsWith("（已超时）")));
   });
 
   it("shows reported start and overdue estimate, then freezes elapsed time at completion", () => {

@@ -26,11 +26,20 @@ export function getComputationTiming(task: ComputationTask, nowMs: number) {
   const endedAtMs = terminal
     ? parseTime(task.attentionAt) ?? parseTime(task.lastHeartbeatAt) ?? parseTime(task.updatedAt)
     : null;
+  const elapsedMs = startedAtMs === null ? null : Math.max(0, Math.min(endedAtMs ?? nowMs, nowMs) - startedAtMs);
+  const reportedEstimateMs = parseTime(task.estimatedCompletionAt);
+  const projectedEstimateMs = startedAtMs !== null && elapsedMs !== null && elapsedMs > 0 &&
+    task.progress !== null && task.progress > 0 && task.progress <= 100
+    ? startedAtMs + elapsedMs / (task.progress / 100)
+    : null;
+  const validProjectionMs = projectedEstimateMs !== null && Number.isFinite(projectedEstimateMs) &&
+    projectedEstimateMs <= 8.64e15 ? projectedEstimateMs : null;
   return {
     startedAtMs,
     startIsRegistration: reportedStartMs === null,
-    elapsedMs: startedAtMs === null ? null : Math.max(0, Math.min(endedAtMs ?? nowMs, nowMs) - startedAtMs),
-    estimatedCompletionAtMs: task.status === "running" ? parseTime(task.estimatedCompletionAt) : null,
+    elapsedMs,
+    estimatedCompletionAtMs: task.status === "running" ? reportedEstimateMs ?? validProjectionMs : null,
+    estimateIsExtrapolated: task.status === "running" && reportedEstimateMs === null && validProjectionMs !== null,
   };
 }
 

@@ -70,8 +70,8 @@ export function ComputationTasks({ goal, liveSessions, nowMs, busy, colors, pale
               </Text>
               <Text style={{ fontSize: 10.5, color: colors.foregroundMuted }}>
                 预期完成时间：{timing.estimatedCompletionAtMs !== null
-                  ? `${formatTimestamp(timing.estimatedCompletionAtMs)}${timing.estimatedCompletionAtMs < nowMs ? "（已超时）" : ""}`
-                  : task.status === "running" ? "待上报" : task.status === "stalled" ? "异常，待更新" : "已结束"}
+                  ? `${formatTimestamp(timing.estimatedCompletionAtMs)}${timing.estimateIsExtrapolated ? "（按进度估算）" : ""}${timing.estimatedCompletionAtMs < nowMs ? "（已超时）" : ""}`
+                  : task.status === "running" ? "进度不足，待估算" : task.status === "stalled" ? "异常，待更新" : "已结束"}
               </Text>
             </View>
             <Text style={{ fontSize: 10.5, color: colors.foregroundMuted }}>

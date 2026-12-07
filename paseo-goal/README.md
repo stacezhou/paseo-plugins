@@ -62,9 +62,9 @@ Write a UTF-8 JSON object to a regular file of **at most 64 KiB**:
 | `progress` | A finite number from 0 to 100, or `null` if unknown. Omitted values default to `null`. |
 | `message` | Source evidence or explanation, at most 2000 characters. Defaults to an empty string. Identify estimates and their scope. |
 | `startedAt` | Optional actual job start, as an ISO timestamp with timezone. If unavailable, the UI uses registration time and labels that fallback. |
-| `estimatedCompletionAt` | Optional expected finish, as an ISO timestamp with timezone. The observer derives this from task evidence; the plugin does not extrapolate percentages. Omit to retain the previous estimate, or send `null` to clear it. |
+| `estimatedCompletionAt` | Optional expected finish, as an ISO timestamp with timezone. An observer-provided estimate takes priority. Otherwise, running tasks with positive progress and elapsed time use start + elapsed / (progress / 100), labeled as a progress-based estimate. The start falls back to registration time when unavailable; unknown or zero progress cannot be estimated. Omit to retain the previous estimate, or send `null` to clear it. |
 
-Both timing fields persist across restarts; omission preserves the last reported value and explicit `null` clears it. Goal details show local start time, elapsed wall time, and expected finish. Elapsed time includes stalls and freezes at the terminal report's heartbeat time. Missing estimates show **待上报**, overdue estimates show **已超时**, and stalled or terminal tasks hide their old estimate.
+Both timing fields persist across restarts; omission preserves the last reported value and explicit `null` clears it. Goal details show local start time, elapsed wall time, and expected finish. Elapsed time includes stalls and freezes at the terminal report's heartbeat time. When no reported estimate or usable progress is available, expected finish shows **进度不足，待估算**, overdue estimates show **已超时**, and stalled or terminal tasks hide their old estimate.
 
 `goalId`, `pid`, and `staleAfterMs` are registration parameters, not report fields. The plugin does not prescribe an observer CLI, language, stdout format, or source-log grammar.
 

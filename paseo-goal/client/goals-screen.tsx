@@ -48,7 +48,8 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
   const palette = useMemo(() => buildPalette(colors), [colors]);
   const toast = useToast();
   const { width } = useWindowDimensions();
-  const isCompact = layout.compact || width < 920;
+  const [screenWidth, setScreenWidth] = useState(width);
+  const isCompact = layout.compact || Math.min(width, screenWidth) < 1100;
   const [hostFilter, setHostFilter] = useState<string | null>(null);
 
   const {
@@ -86,7 +87,7 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
   const [selectedId, setSelectedId] = useState<string | null>(params?.goalId ? goalKey(goalHostId, params.goalId) : null);
   const [focusRootId, setFocusRootId] = useState<string | null>(null);
   const [inspectorOpen, setInspectorOpen] = useState(true);
-  const [deckExpanded, setDeckExpanded] = useState(true);
+  const [compactPane, setCompactPane] = useState<"goals" | "inbox">("goals");
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
   const [visibleCols, setVisibleCols] = useState<VisibleColumns>(() => loadSavedColumns());
   const [showColMenu, setShowColMenu] = useState(false);
@@ -202,6 +203,7 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
 
   // Visible columns
   const activeCols = useMemo(() => COLUMN_DEFS.filter((c) => visibleCols[c.id]), [visibleCols]);
+  const treeMinWidth = 360 + activeCols.reduce((total, col) => total + col.width + 12, 0);
 
   const toggleColumn = (id: ColumnId) => {
     const next = { ...visibleCols, [id]: !visibleCols[id] };
@@ -437,7 +439,7 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
   // Mobile full-screen detail mode
   if (isCompact && selectedGoal && inspectorOpen) {
     return (
-      <View style={{ flex: 1, backgroundColor: palette.canvas }}>
+      <View onLayout={(event) => setScreenWidth(event.nativeEvent.layout.width)} style={{ flex: 1, minHeight: 0, backgroundColor: palette.canvas }}>
         <GoalDetail
           goal={selectedGoal}
           allGoals={selectedHostGoals}
@@ -640,7 +642,7 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
   };
 
   return (
-    <View style={{ flex: 1, backgroundColor: palette.canvas }}>
+    <View onLayout={(event) => setScreenWidth(event.nativeEvent.layout.width)} style={{ flex: 1, minHeight: 0, backgroundColor: palette.canvas }}>
       <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6, paddingHorizontal: 18, paddingVertical: 8, backgroundColor: palette.surface, borderBottomWidth: hairline(), borderBottomColor: palette.border }}>
         <Text style={{ fontSize: 11, color: colors.foregroundMuted }}>主机</Text>
         {[{ hostId: null, label: "All Host", client: true }, ...trackerHosts].map((h) => (
@@ -873,60 +875,37 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
         </View>
       ) : null}
 
-      {/* 2. Top Decision Inbox Deck ("现在哪些地方有卡点需要决策？") */}
-      {decisions.length === 0 ? (
-        <View
-          style={{
-            flexDirection: "row",
-            alignItems: "center",
-            justifyContent: "space-between",
-            paddingHorizontal: 18,
-            paddingVertical: 8,
-            backgroundColor: palette.successSoft,
-            borderBottomWidth: hairline(),
-            borderBottomColor: palette.border,
-          }}
-        >
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-            <LiveDot color={colors.statusSuccess} size={7} />
-            <Text style={{ fontSize: 12.5, fontWeight: "700", color: colors.statusSuccess }}>当前无待决策卡点</Text>
-            <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>
-              {runningSessionCount > 0 ? `${runningSessionCount} 个活跃会话正在按预期推进目标` : "所有活跃目标状态清晰"}
-            </Text>
-          </View>
+      {isCompact ? (
+        <View accessibilityRole="tablist" style={{ flexDirection: "row", gap: 6, paddingHorizontal: 18, paddingVertical: 8, backgroundColor: palette.surface, borderBottomWidth: hairline(), borderBottomColor: palette.border }}>
+          {([{ id: "inbox", label: `Attention Inbox · ${decisions.length}` }, { id: "goals", label: "Goal 列表" }] as const).map((pane) => (
+            <Pressable key={pane.id} accessibilityRole="tab" accessibilityState={{ selected: compactPane === pane.id }} onPress={() => setCompactPane(pane.id)} style={{ paddingHorizontal: 10, paddingVertical: 6, borderRadius: 7, backgroundColor: compactPane === pane.id ? palette.selected : "transparent" }}>
+              <Text style={{ fontSize: 12, fontWeight: "600", color: compactPane === pane.id ? colors.accent : colors.foregroundMuted }}>{pane.label}</Text>
+            </Pressable>
+          ))}
         </View>
-      ) : (
-        <View
-          style={{
-            paddingHorizontal: 18,
-            paddingVertical: 10,
-            backgroundColor: palette.surface,
-            borderBottomWidth: hairline(),
-            borderBottomColor: palette.border,
-            gap: 8,
-          }}
-        >
-          <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 7 }}>
-              <LiveDot color={colors.statusDanger} size={7} />
-              <Text style={{ fontSize: 12, fontWeight: "700", color: colors.foreground }}>需要你决策的 {decisions.length} 个卡点</Text>
-              {runningSessionCount > 0 ? (
-                <Text style={{ fontSize: 11.5, color: colors.foregroundMuted }}>· 另外 {runningSessionCount} 个会话正在按预期推进</Text>
-              ) : null}
-            </View>
-            <ActionBtn
-              label={deckExpanded ? "收起卡点区" : "展开卡点区"}
-              icon={deckExpanded ? "ChevronUp" : "ChevronDown"}
-              size="xs"
-              variant="ghost"
-              colors={colors}
-              palette={palette}
-              onPress={() => setDeckExpanded((v) => !v)}
-            />
-          </View>
+      ) : null}
 
-          {deckExpanded ? (
-            <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 10, paddingRight: 6 }}>
+      {/* Independent inbox, goal list and detail columns share the available height. */}
+      <View style={{ flex: 1, flexDirection: "row", minHeight: 0 }}>
+        {!isCompact || compactPane === "inbox" ? (
+          <View accessibilityLabel="Attention Inbox" style={{ flex: isCompact ? 1 : undefined, width: isCompact ? undefined : 280, minHeight: 0, backgroundColor: palette.surface, borderRightWidth: isCompact ? 0 : hairline(), borderRightColor: palette.border }}>
+            <View style={{ paddingHorizontal: 14, paddingVertical: 12, gap: 5, borderBottomWidth: hairline(), borderBottomColor: palette.border }}>
+              <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                <Text accessibilityRole="header" style={{ fontSize: 13, fontWeight: "700", color: colors.foreground }}>Attention Inbox</Text>
+                <Text accessibilityLiveRegion="polite" style={{ fontSize: 11, fontFamily: MONO_FONT, color: decisions.length > 0 ? colors.statusDanger : colors.statusSuccess }}>{decisions.length}</Text>
+              </View>
+              <Text style={{ fontSize: 11, color: colors.foregroundMuted }}>
+                {runningSessionCount > 0 ? `${runningSessionCount} 个活跃会话正在推进` : "需要你介入的目标会集中在这里"}
+              </Text>
+            </View>
+            <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: 12, gap: 10, paddingBottom: 24 }}>
+              {decisions.length === 0 ? (
+                <View style={{ paddingHorizontal: 8, paddingVertical: 24, alignItems: "center", gap: 8 }}>
+                  <Icon name="Check" size={20} color={colors.statusSuccess} />
+                  <Text style={{ fontSize: 12.5, fontWeight: "600", color: colors.statusSuccess }}>当前无待决策卡点</Text>
+                  <Text style={{ fontSize: 11.5, lineHeight: 17, textAlign: "center", color: colors.foregroundMuted }}>所有活跃目标状态清晰</Text>
+                </View>
+              ) : null}
               {decisions.map(({ goal: g, decision }) => {
                 const ancs = getAncestors(goals, g.id);
                 const down = getDownstream(goals, g.id, false).filter((d) => d.status !== "done");
@@ -934,14 +913,20 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
                 return (
                   <Pressable
                     key={`${g.id}-${decision.kind}`}
-                    onPress={() => selectGoal(g.id)}
+                    accessibilityRole="button"
+                    accessibilityLabel={`${decision.tag}：${g.title}`}
+                    accessibilityState={{ selected: selectedId === g.id }}
+                    onPress={() => {
+                      setFilter("all");
+                      setFocusRootId(null);
+                      selectGoal(g.id);
+                    }}
                     style={{
-                      width: 310,
                       padding: 10,
                       borderRadius: 10,
-                      backgroundColor: palette.canvas,
+                      backgroundColor: selectedId === g.id ? palette.selected : palette.canvas,
                       borderWidth: hairline(),
-                      borderColor: palette.borderStrong,
+                      borderColor: selectedId === g.id ? colors.accent : palette.borderStrong,
                       borderLeftWidth: 3,
                       borderLeftColor: sevCol,
                       gap: 5,
@@ -1082,14 +1067,11 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
                 );
               })}
             </ScrollView>
-          ) : null}
-        </View>
-      )}
+          </View>
+        ) : null}
 
-      {/* 3. Main Workspace (Left Tree/Timeline + Right Permanent Inspector) */}
-      <View style={{ flex: 1, flexDirection: "row", minHeight: 0 }}>
-        {/* Left Main Pane */}
-        <View style={{ flex: 1, minWidth: 0 }}>
+        {!isCompact || compactPane === "goals" ? (
+        <View accessibilityLabel="Goal 列表" style={{ flex: 1, minWidth: 0, minHeight: 0 }}>
           {/* Focus Subtree Breadcrumb Bar */}
           {focusGoal ? (
             <View
@@ -1134,7 +1116,8 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
           ) : null}
 
           {view === "tree" ? (
-            <View style={{ flex: 1 }}>
+            <ScrollView horizontal style={{ flex: 1 }} contentContainerStyle={{ flexGrow: 1 }}>
+            <View style={{ flex: 1, minWidth: treeMinWidth }}>
               {/* Table Header */}
               <View
                 style={{
@@ -1353,6 +1336,7 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
                 ) : null}
               </ScrollView>
             </View>
+            </ScrollView>
           ) : (
             /* View B: 14-Day Horizontal Timeline & Dependency Risk View */
             <View style={{ flex: 1, flexDirection: "row" }}>
@@ -1530,6 +1514,7 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
             </View>
           )}
         </View>
+        ) : null}
 
         {/* Right Permanent Diagnosis & Decision Workbench (Desktop Wide) */}
         {!isCompact && inspectorOpen && selectedGoal ? (
@@ -1558,6 +1543,11 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
             onDispatchSession={(gid, sid) => handleAction(() => dispatchSession({ goalId: gid, serverId: sid }), "已派发新会话")}
             onOpenSession={navigation ? openSession : undefined}
           />
+        ) : !isCompact && inspectorOpen ? (
+          <View accessibilityLabel="Goal 详情" style={{ width: 416, borderLeftWidth: hairline(), borderLeftColor: palette.border, backgroundColor: palette.surface, alignItems: "center", justifyContent: "center", padding: 24, gap: 8 }}>
+            <Icon name="Target" size={24} color={colors.foregroundMuted} />
+            <Text style={{ fontSize: 13, color: colors.foregroundMuted }}>选择一个 Goal 查看详情</Text>
+          </View>
         ) : null}
       </View>
     </View>

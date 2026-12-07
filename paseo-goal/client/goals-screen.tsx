@@ -886,7 +886,7 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
 
       {isCompact ? (
         <View accessibilityRole="tablist" style={{ flexDirection: "row", gap: 6, paddingHorizontal: 18, paddingVertical: 8, backgroundColor: palette.surface, borderBottomWidth: hairline(), borderBottomColor: palette.border }}>
-          {([{ id: "goals", label: "Goal 列表" }, { id: "inbox", label: `Attention Inbox · ${decisions.length}` }] as const).map((pane) => (
+          {([{ id: "goals", label: "Goal 列表" }, { id: "inbox", label: `Inbox · ${decisions.length}` }] as const).map((pane) => (
             <Pressable key={pane.id} accessibilityRole="tab" accessibilityState={{ selected: compactPane === pane.id }} onPress={() => setCompactPane(pane.id)} style={{ paddingHorizontal: 10, paddingVertical: 6, borderRadius: 7, backgroundColor: compactPane === pane.id ? palette.selected : "transparent" }}>
               <Text style={{ fontSize: 12, fontWeight: "600", color: compactPane === pane.id ? colors.accent : colors.foregroundMuted }}>{pane.label}</Text>
             </Pressable>
@@ -1391,7 +1391,7 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
         ) : null}
         {!isCompact ? (
           <PaneResizeHandle
-            label={inspectorOpen ? "调整 Goal 详情与 Attention Inbox 宽度" : "调整 Goal 列表与 Attention Inbox 宽度"}
+            label={inspectorOpen ? "调整 Goal 详情与 Inbox 宽度" : "调整 Goal 列表与 Inbox 宽度"}
             value={paneContentWidth - paneWidths.inbox}
             min={paneContentWidth - Math.min(MAX_INBOX_WIDTH, paneContentWidth - (inspectorOpen ? paneWidths.list + MIN_PANE_WIDTHS.detail : MIN_PANE_WIDTHS.list))}
             max={paneContentWidth - MIN_PANE_WIDTHS.inbox}
@@ -1403,10 +1403,10 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
         ) : null}
 
         {!isCompact || compactPane === "inbox" ? (
-          <View accessibilityLabel="Attention Inbox" style={{ flex: isCompact ? 1 : undefined, width: isCompact ? undefined : paneWidths.inbox, minWidth: 0, flexShrink: 0, minHeight: 0, backgroundColor: palette.surface }}>
+          <View accessibilityLabel="Inbox" style={{ flex: isCompact ? 1 : undefined, width: isCompact ? undefined : paneWidths.inbox, minWidth: 0, flexShrink: 0, minHeight: 0, backgroundColor: palette.surface }}>
             <View style={{ paddingHorizontal: 14, paddingVertical: 12, gap: 5, borderBottomWidth: hairline(), borderBottomColor: palette.border }}>
               <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                <Text accessibilityRole="header" style={{ fontSize: 13, fontWeight: "700", color: colors.foreground }}>Attention Inbox</Text>
+                <Text accessibilityRole="header" style={{ fontSize: 13, fontWeight: "700", color: colors.foreground }}>Inbox</Text>
                 <Text accessibilityLiveRegion="polite" style={{ fontSize: 11, fontFamily: MONO_FONT, color: decisions.length > 0 ? colors.statusDanger : colors.statusSuccess }}>{decisions.length}</Text>
               </View>
               <Text style={{ fontSize: 11, color: colors.foregroundMuted }}>
@@ -1487,9 +1487,6 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
                               void handleAction(() => approvePermission(g.id, decision.serverId!, decision.agentId!, decision.requestId ?? undefined), "已放行权限")
                             }
                           />
-                          {navigation ? (
-                            <ActionBtn label="查看会话 →" size="xs" colors={colors} palette={palette} onPress={() => openSession(decision.serverId!, decision.agentId!)} />
-                          ) : null}
                         </>
                       ) : decision.kind === "review" ? (
                         <>
@@ -1578,6 +1575,23 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
                         </>
                       )}
                     </View>
+                    {navigation ? g.sessions.map((session) => (
+                      <Pressable
+                        key={boundSessionKey(session)}
+                        accessibilityRole="link"
+                        accessibilityLabel={`查看会话：${liveSessions[boundSessionKey(session)]?.title || session.title || session.agentId}（${session.hostLabel || session.serverId}）`}
+                        onPress={(event) => {
+                          event.stopPropagation();
+                          openSession(session.serverId, session.agentId);
+                        }}
+                        style={({ pressed }) => ({ flexDirection: "row", alignItems: "center", gap: 6, paddingVertical: 5, opacity: pressed ? 0.65 : 1 })}
+                      >
+                        <Text numberOfLines={1} style={{ flex: 1, minWidth: 0, fontSize: 11.5, color: colors.foregroundMuted }}>
+                          {liveSessions[boundSessionKey(session)]?.title || session.title || session.agentId.slice(0, 8)}
+                        </Text>
+                        <Text style={{ fontSize: 11, color: colors.accent }}>查看会话 →</Text>
+                      </Pressable>
+                    )) : null}
                   </Pressable>
                 );
               })}

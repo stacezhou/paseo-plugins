@@ -39,6 +39,7 @@ export interface GoalDetailProps {
   nowMs: number;
   busy: boolean;
   compact: boolean;
+  width?: number;
   colors: Colors;
   palette: GoalPalette;
   onCloseMobile?: () => void;
@@ -75,6 +76,7 @@ export function GoalDetail({
   nowMs,
   busy,
   compact,
+  width = 416,
   colors,
   palette,
   onCloseMobile,
@@ -237,9 +239,10 @@ export function GoalDetail({
     <View
       style={{
         flex: compact ? 1 : undefined,
-        width: compact ? undefined : 416,
-        borderLeftWidth: compact ? 0 : hairline(),
-        borderLeftColor: palette.border,
+        width: compact ? undefined : width,
+        minWidth: 0,
+        minHeight: 0,
+        flexShrink: 0,
         backgroundColor: palette.surface,
       }}
     >

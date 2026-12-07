@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { Pressable, Text, View } from "react-native";
-import { copyText, Icon, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
+import { copyText, Icon, Markdown, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import type { Goal, GoalPatch, GoalStatus, HostInfo, LiveSession, RecoveryMode } from "../shared/contracts";
 import { isSessionActive } from "../shared/computation";
 import { ComputationTasks } from "./computation-tasks";
@@ -108,6 +108,8 @@ export function GoalDetail({
   const [descDraft, setDescDraft] = useState(goal.description);
   const [titleDirty, setTitleDirty] = useState(false);
   const [descDirty, setDescDirty] = useState(false);
+  const [descMode, setDescMode] = useState<"edit" | "preview">(goal.description.trim() ? "preview" : "edit");
+  const [diagnosisExpanded, setDiagnosisExpanded] = useState(false);
 
   // Inline pickers & confirms
   const [activePanel, setActivePanel] = useState<"none" | "parent" | "delete" | "due" | "session" | "dep" | "dispatch" | "recovery">("none");
@@ -120,6 +122,8 @@ export function GoalDetail({
     setDescDraft(goal.description);
     setTitleDirty(false);
     setDescDirty(false);
+    setDescMode(goal.description.trim() ? "preview" : "edit");
+    setDiagnosisExpanded(false);
     setCustomDue(formatDeadlineInput(goal.dueAt));
     setActivePanel("none");
     setSessionSearch("");
@@ -131,7 +135,8 @@ export function GoalDetail({
 
   useEffect(() => {
     if (!descDirty) setDescDraft(goal.description);
-  }, [goal.description, descDirty]);
+    else if (descDraft.trim() === goal.description.trim()) setDescDirty(false);
+  }, [goal.description, descDirty, descDraft]);
 
   const togglePanel = (p: typeof activePanel) => {
     if (p === "due" && activePanel !== "due") setCustomDue(formatDeadlineInput(goal.dueAt));
@@ -163,9 +168,10 @@ export function GoalDetail({
 
   const commitDesc = async () => {
     const next = descDraft.trim();
-    setDescDirty(false);
     if (next !== goal.description.trim()) {
       await onPatchGoal({ id: goal.id, description: next });
+    } else {
+      setDescDirty(false);
     }
   };
 
@@ -217,6 +223,7 @@ export function GoalDetail({
   if (!info) return null;
 
   const hColor = healthColor(info.level, colors);
+  const diagnosisReasons = diagnosisExpanded ? info.reasons : info.reasons.slice(0, 1);
   const diagBg =
     info.level === "blocker"
       ? palette.dangerSoft
@@ -534,31 +541,53 @@ export function GoalDetail({
               </View>
             ) : null}
 
-            <TextInput
-              value={descDraft}
-              onChangeText={(txt) => {
-                setDescDraft(txt);
-                setDescDirty(txt.trim() !== goal.description.trim());
-              }}
-              onBlur={() => void commitDesc()}
-              multiline
-              placeholder="点击添加目标背景、验收标准或关键说明…"
-              placeholderTextColor={colors.foregroundMuted}
-              style={{
-                fontSize: 12.5,
-                lineHeight: 19,
-                color: colors.foregroundMuted,
-                minHeight: 52,
-                paddingVertical: 6,
-                paddingHorizontal: 7,
-                marginHorizontal: -7,
-                borderRadius: 7,
-                borderWidth: hairline(),
-                borderColor: descDirty ? colors.accent : "transparent",
-                backgroundColor: descDirty ? palette.canvas : "transparent",
-                textAlignVertical: "top",
-              }}
-            />
+            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginTop: 8, gap: 8 }}>
+              <Text style={{ fontSize: 11, color: colors.foregroundMuted }}>目标说明 · Markdown</Text>
+              <View accessibilityRole="tablist" style={{ flexDirection: "row", gap: 4 }}>
+                {(["edit", "preview"] as const).map((mode) => (
+                  <Pressable
+                    key={mode}
+                    accessibilityRole="tab"
+                    accessibilityState={{ selected: descMode === mode }}
+                    onPress={() => setDescMode(mode)}
+                    style={{ paddingVertical: 4, paddingHorizontal: 8, borderRadius: 6, backgroundColor: descMode === mode ? palette.elevated : "transparent" }}
+                  >
+                    <Text style={{ fontSize: 11.5, color: descMode === mode ? colors.foreground : colors.foregroundMuted }}>{mode === "edit" ? "编辑" : "预览"}</Text>
+                  </Pressable>
+                ))}
+              </View>
+            </View>
+            {descMode === "edit" ? (
+              <TextInput
+                value={descDraft}
+                onChangeText={(txt) => {
+                  setDescDraft(txt);
+                  setDescDirty(txt.trim() !== goal.description.trim());
+                }}
+                onBlur={() => void commitDesc()}
+                multiline
+                accessibilityLabel="目标说明（Markdown）"
+                placeholder={"添加目标背景、验收标准或关键说明…\n\n支持 Markdown：标题、列表、代码块等"}
+                placeholderTextColor={colors.foregroundMuted}
+                style={{
+                  fontSize: 13,
+                  lineHeight: 21,
+                  color: colors.foreground,
+                  minHeight: 200,
+                  paddingVertical: 12,
+                  paddingHorizontal: 12,
+                  borderRadius: 7,
+                  borderWidth: hairline(),
+                  borderColor: descDirty ? colors.accent : palette.border,
+                  backgroundColor: palette.canvas,
+                  textAlignVertical: "top",
+                }}
+              />
+            ) : (
+              <View style={{ minHeight: 120, padding: 12, borderRadius: 7, borderWidth: hairline(), borderColor: palette.border, backgroundColor: palette.canvas }}>
+                {descDraft.trim() ? <Markdown>{descDraft}</Markdown> : <Text style={{ fontSize: 12.5, lineHeight: 20, color: colors.foregroundMuted }}>暂无说明，切换到「编辑」添加内容。</Text>}
+              </View>
+            )}
             {descDirty ? (
               <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 5 }}>
                 <ActionBtn
@@ -578,7 +607,7 @@ export function GoalDetail({
           </View>
         </View>
 
-        {/* 4-Dimension Health Diagnosis Card */}
+        {/* Compact health summary with optional diagnostic details */}
         <View
           style={{
             borderRadius: 10,
@@ -586,25 +615,29 @@ export function GoalDetail({
             backgroundColor: diagBg,
             borderWidth: hairline(),
             borderColor: diagBd,
-            gap: 10,
+            gap: 8,
           }}
         >
-          <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+          <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
             <View style={{ flexDirection: "row", alignItems: "center", gap: 7, flex: 1 }}>
               <LiveDot color={hColor} size={7} />
-              <Text numberOfLines={1} style={{ fontSize: 13, fontWeight: "700", color: hColor, flex: 1 }}>
+              <Text style={{ fontSize: 12.5, fontWeight: "600", color: hColor, flex: 1 }}>
                 健康诊断：{info.verdictText}
               </Text>
             </View>
-            <View style={{ flexDirection: "row", gap: 4 }}>
-              <ActionBtn label="排期" size="xs" variant={activePanel === "due" ? "primary" : "default"} colors={colors} palette={palette} onPress={() => togglePanel("due")} />
-              <ActionBtn label="恢复策略" size="xs" variant={activePanel === "recovery" ? "primary" : "default"} colors={colors} palette={palette} onPress={() => togglePanel("recovery")} />
-            </View>
+            <Pressable accessibilityRole="button" accessibilityLabel={diagnosisExpanded ? "收起健康诊断详情" : "展开健康诊断详情"} accessibilityState={{ expanded: diagnosisExpanded }} onPress={() => setDiagnosisExpanded((expanded) => !expanded)} hitSlop={6} style={{ flexDirection: "row", alignItems: "center", gap: 3 }}>
+              <Text style={{ fontSize: 11.5, color: colors.foregroundMuted }}>{diagnosisExpanded ? "收起" : "详情"}</Text>
+              <Icon name={diagnosisExpanded ? "ChevronUp" : "ChevronDown"} size={12} color={colors.foregroundMuted} />
+            </Pressable>
           </View>
 
-          {info.reasons.length > 0 ? (
+          <Text style={{ fontSize: 12, lineHeight: 18, color: colors.foregroundMuted }}>
+            进度 {info.progress}%{info.timePct !== null ? ` / 预期 ${info.timePct}%` : ""} · {info.dueLabel === "—" ? "未设截止日期" : info.dueLabel}
+          </Text>
+
+          {diagnosisReasons.length > 0 ? (
             <View style={{ gap: 3 }}>
-              {info.reasons.map((r, i) => (
+              {diagnosisReasons.map((r, i) => (
                 <Text key={i} style={{ fontSize: 12, color: colors.foregroundMuted, lineHeight: 17 }}>
                   · {r}
                 </Text>
@@ -616,65 +649,73 @@ export function GoalDetail({
             截止时间：{formatDeadlineAt(goal.dueAt)}{goal.dueAt ? `（${deadlineTimezoneLabel()}）` : ""}
           </Text>
 
-          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
-            <View style={{ width: "48.5%", padding: 8, borderRadius: 7, backgroundColor: palette.surface, borderWidth: hairline(), borderColor: palette.border }}>
-              <Text style={{ fontSize: 10.5, color: colors.foregroundMuted }}>① 活跃会话动力</Text>
-              <Text
-                numberOfLines={1}
-                style={{
-                  fontSize: 12,
-                  fontWeight: "600",
-                  marginTop: 2,
-                  color: info.ownPerm > 0 ? colors.statusWarning : info.subtreeRunning > 0 ? colors.statusSuccess : colors.foregroundMuted,
-                }}
-              >
-                {info.ownPerm > 0 ? "等待人工审批" : info.subtreeRunning > 0 ? `${info.subtreeRunning} 个会话推进中` : "当前无活跃会话"}
-              </Text>
-            </View>
-            <View style={{ width: "48.5%", padding: 8, borderRadius: 7, backgroundColor: palette.surface, borderWidth: hairline(), borderColor: palette.border }}>
-              <Text style={{ fontSize: 10.5, color: colors.foregroundMuted }}>② 进展 vs 预期</Text>
-              <Text
-                style={{
-                  fontSize: 12,
-                  fontWeight: "600",
-                  marginTop: 2,
-                  fontFamily: MONO_FONT,
-                  color: info.severelyBehind ? colors.statusDanger : info.slightlyBehind ? colors.statusWarning : colors.statusSuccess,
-                }}
-              >
-                {info.progress}% {info.timePct !== null ? `/ 预期 ${info.timePct}%` : ""}
-              </Text>
-            </View>
-            <View style={{ width: "48.5%", padding: 8, borderRadius: 7, backgroundColor: palette.surface, borderWidth: hairline(), borderColor: palette.border }}>
-              <Text style={{ fontSize: 10.5, color: colors.foregroundMuted }}>③ 截止与投入</Text>
-              <Text
-                numberOfLines={1}
-                style={{
-                  fontSize: 12,
-                  fontWeight: "600",
-                  marginTop: 2,
-                  fontFamily: MONO_FONT,
-                  color: info.overdue ? colors.statusDanger : info.dueSoon ? colors.statusWarning : colors.foreground,
-                }}
-              >
-                {info.dueLabel} · {formatDuration(info.subtreeActiveMs)}
-              </Text>
-            </View>
-            <View style={{ width: "48.5%", padding: 8, borderRadius: 7, backgroundColor: palette.surface, borderWidth: hairline(), borderColor: palette.border }}>
-              <Text style={{ fontSize: 10.5, color: colors.foregroundMuted }}>④ 风险传导</Text>
-              <Text
-                numberOfLines={1}
-                style={{
-                  fontSize: 12,
-                  fontWeight: "600",
-                  marginTop: 2,
-                  color: info.upstreamRiskIds.length > 0 ? colors.statusWarning : colors.statusSuccess,
-                }}
-              >
-                {info.upstreamRiskIds.length > 0 ? `${info.upstreamRiskIds.length} 个上游有风险` : goal.dependencies.length > 0 ? "上游状态正常" : "无上游传导"}
-              </Text>
-            </View>
-          </View>
+          {diagnosisExpanded ? (
+            <>
+              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+                <ActionBtn label="排期" size="xs" variant={activePanel === "due" ? "primary" : "default"} colors={colors} palette={palette} onPress={() => togglePanel("due")} />
+                <ActionBtn label="恢复策略" size="xs" variant={activePanel === "recovery" ? "primary" : "default"} colors={colors} palette={palette} onPress={() => togglePanel("recovery")} />
+              </View>
+              <View style={{ gap: 6 }}>
+                <View style={{ flexDirection: "row", justifyContent: "space-between", flexWrap: "wrap", gap: 4 }}>
+                  <Text style={{ fontSize: 11.5, color: colors.foregroundMuted }}>活跃会话</Text>
+                  <Text
+                    numberOfLines={1}
+                    style={{
+                      fontSize: 12,
+                      fontWeight: "600",
+                      marginTop: 2,
+                      color: info.ownPerm > 0 ? colors.statusWarning : info.subtreeRunning > 0 ? colors.statusSuccess : colors.foregroundMuted,
+                    }}
+                  >
+                    {info.ownPerm > 0 ? "等待人工审批" : info.subtreeRunning > 0 ? `${info.subtreeRunning} 个会话推进中` : "当前无活跃会话"}
+                  </Text>
+                </View>
+                <View style={{ flexDirection: "row", justifyContent: "space-between", flexWrap: "wrap", gap: 4 }}>
+                  <Text style={{ fontSize: 11.5, color: colors.foregroundMuted }}>进度 / 预期</Text>
+                  <Text
+                    style={{
+                      fontSize: 12,
+                      fontWeight: "600",
+                      marginTop: 2,
+                      fontFamily: MONO_FONT,
+                      color: info.severelyBehind ? colors.statusDanger : info.slightlyBehind ? colors.statusWarning : colors.statusSuccess,
+                    }}
+                  >
+                    {info.progress}% {info.timePct !== null ? `/ 预期 ${info.timePct}%` : ""}
+                  </Text>
+                </View>
+                <View style={{ flexDirection: "row", justifyContent: "space-between", flexWrap: "wrap", gap: 4 }}>
+                  <Text style={{ fontSize: 11.5, color: colors.foregroundMuted }}>截止 / 投入</Text>
+                  <Text
+                    numberOfLines={1}
+                    style={{
+                      fontSize: 12,
+                      fontWeight: "600",
+                      marginTop: 2,
+                      fontFamily: MONO_FONT,
+                      color: info.overdue ? colors.statusDanger : info.dueSoon ? colors.statusWarning : colors.foreground,
+                    }}
+                  >
+                    {info.dueLabel} · {formatDuration(info.subtreeActiveMs)}
+                  </Text>
+                </View>
+                <View style={{ flexDirection: "row", justifyContent: "space-between", flexWrap: "wrap", gap: 4 }}>
+                  <Text style={{ fontSize: 11.5, color: colors.foregroundMuted }}>上游依赖</Text>
+                  <Text
+                    numberOfLines={1}
+                    style={{
+                      fontSize: 12,
+                      fontWeight: "600",
+                      marginTop: 2,
+                      color: info.upstreamRiskIds.length > 0 ? colors.statusWarning : colors.statusSuccess,
+                    }}
+                  >
+                    {info.upstreamRiskIds.length > 0 ? `${info.upstreamRiskIds.length} 个上游有风险` : goal.dependencies.length > 0 ? "上游状态正常" : "无上游传导"}
+                  </Text>
+                </View>
+              </View>
+            </>
+          ) : null}
 
           {/* Direct Actionable Decision Buttons */}
           {info.decision ? (

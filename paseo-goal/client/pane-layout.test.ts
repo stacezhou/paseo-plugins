@@ -24,13 +24,21 @@ describe("goal panes", () => {
     const total = 1400;
     const before = resolvePaneWidths(total, DEFAULT_PANE_SIZES, true);
     const listDrag = resolvePaneWidths(total, resizePanes(total, DEFAULT_PANE_SIZES, true, "list", 50), true);
-    assert.equal(listDrag.list, before.list + 50);
-    assert.equal(listDrag.detail, before.detail - 50);
+    assert.equal(listDrag.list, before.list - 50);
+    assert.equal(listDrag.detail, before.detail + 50);
     assert.equal(listDrag.inbox, before.inbox);
     const inboxDrag = resolvePaneWidths(total, resizePanes(total, DEFAULT_PANE_SIZES, true, "inbox", -50), true);
     assert.equal(inboxDrag.list, before.list);
-    assert.equal(inboxDrag.detail, before.detail - 50);
-    assert.equal(inboxDrag.inbox, before.inbox + 50);
+    assert.equal(inboxDrag.detail, before.detail + 50);
+    assert.equal(inboxDrag.inbox, before.inbox - 50);
+    const listLeft = resolvePaneWidths(total, resizePanes(total, DEFAULT_PANE_SIZES, true, "list", -50), true);
+    assert.equal(listLeft.list, before.list + 50);
+    assert.equal(listLeft.detail, before.detail - 50);
+    assert.equal(listLeft.inbox, before.inbox);
+    const inboxRight = resolvePaneWidths(total, resizePanes(total, DEFAULT_PANE_SIZES, true, "inbox", 50), true);
+    assert.equal(inboxRight.list, before.list);
+    assert.equal(inboxRight.detail, before.detail - 50);
+    assert.equal(inboxRight.inbox, before.inbox + 50);
     for (const boundary of ["list", "inbox"] as const) {
       for (const delta of [-10000, 10000]) {
         const widths = resolvePaneWidths(total, resizePanes(total, DEFAULT_PANE_SIZES, true, boundary, delta), true);
@@ -46,14 +54,21 @@ describe("goal panes", () => {
     const hidden = resolvePaneWidths(total, DEFAULT_PANE_SIZES, false);
     assert.equal(hidden.detail, 0);
     assert.equal(hidden.list + hidden.inbox, total);
-    const sizes = resizePanes(total, DEFAULT_PANE_SIZES, false, "inbox", -80);
+    const sizes = resizePanes(total, DEFAULT_PANE_SIZES, false, "inbox", -50);
     const resized = resolvePaneWidths(total, sizes, false);
-    assert.equal(resized.inbox, hidden.inbox + 80);
-    assert.equal(resized.list, hidden.list - 80);
+    assert.equal(resized.inbox, hidden.inbox - 50);
+    assert.equal(resized.list, hidden.list + 50);
     assert.ok(Math.abs(sizes.list / sizes.detail - DEFAULT_PANE_SIZES.list / DEFAULT_PANE_SIZES.detail) < 1e-10);
     const reopened = resolvePaneWidths(total - 8, sizes, true);
     assert.ok(reopened.detail >= MIN_PANE_WIDTHS.detail);
     assert.equal(reopened.list + reopened.detail + reopened.inbox, total - 8);
+    for (const delta of [-10000, 10000]) {
+      const widths = resolvePaneWidths(total, resizePanes(total, DEFAULT_PANE_SIZES, false, "inbox", delta), false);
+      assert.equal(widths.list + widths.inbox, total);
+      assert.equal(widths.detail, 0);
+      assert.ok(widths.list >= MIN_PANE_WIDTHS.list);
+      assert.ok(widths.inbox >= MIN_PANE_WIDTHS.inbox && widths.inbox <= MAX_INBOX_WIDTH);
+    }
   });
 
   it("remembers normalized preferences and rejects corrupted storage", () => {

@@ -893,7 +893,7 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
 
       {isCompact ? (
         <View accessibilityRole="tablist" style={{ flexDirection: "row", gap: 6, paddingHorizontal: 18, paddingVertical: 8, backgroundColor: palette.surface, borderBottomWidth: hairline(), borderBottomColor: palette.border }}>
-          {([{ id: "goals", label: "Goal 列表" }, { id: "inbox", label: `Inbox · ${decisions.length}` }] as const).map((pane) => (
+          {([{ id: "inbox", label: `Inbox · ${decisions.length}` }, { id: "goals", label: "Goal 列表" }] as const).map((pane) => (
             <Pressable key={pane.id} accessibilityRole="tab" accessibilityState={{ selected: compactPane === pane.id }} onPress={() => setCompactPane(pane.id)} style={{ paddingHorizontal: 10, paddingVertical: 6, borderRadius: 7, backgroundColor: compactPane === pane.id ? palette.selected : "transparent" }}>
               <Text style={{ fontSize: 12, fontWeight: "600", color: compactPane === pane.id ? colors.accent : colors.foregroundMuted }}>{pane.label}</Text>
             </Pressable>
@@ -901,8 +901,265 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
         </View>
       ) : null}
 
-      {/* Goal list → detail → inbox, with independent scrolling and bounded resizing. */}
+      {/* Inbox → detail → goal list, with independent scrolling and bounded resizing. */}
       <View style={{ flex: 1, flexDirection: "row", minHeight: 0 }}>
+        {!isCompact || compactPane === "inbox" ? (
+          <View accessibilityLabel="Inbox" style={{ flex: isCompact ? 1 : undefined, width: isCompact ? undefined : paneWidths.inbox, minWidth: 0, flexShrink: 0, minHeight: 0, backgroundColor: palette.surface }}>
+            <View style={{ paddingHorizontal: 14, paddingVertical: 12, gap: 5, borderBottomWidth: hairline(), borderBottomColor: palette.border }}>
+              <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                <Text accessibilityRole="header" style={{ fontSize: 13, fontWeight: "700", color: colors.foreground }}>Inbox</Text>
+                <Text accessibilityLiveRegion="polite" style={{ fontSize: 11, fontFamily: MONO_FONT, color: decisions.length > 0 ? colors.statusDanger : colors.statusSuccess }}>{decisions.length}</Text>
+              </View>
+              <Text style={{ fontSize: 11, color: colors.foregroundMuted }}>
+                {runningSessionCount > 0 ? `${runningSessionCount} 个活跃会话正在推进` : "需要你介入的目标会集中在这里"}
+              </Text>
+            </View>
+            <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: 12, gap: 10, paddingBottom: 24 }}>
+              {decisions.length === 0 ? (
+                <View style={{ paddingHorizontal: 8, paddingVertical: 24, alignItems: "center", gap: 8 }}>
+                  <Icon name="Check" size={20} color={colors.statusSuccess} />
+                  <Text style={{ fontSize: 12.5, fontWeight: "600", color: colors.statusSuccess }}>当前无待决策卡点</Text>
+                  <Text style={{ fontSize: 11.5, lineHeight: 17, textAlign: "center", color: colors.foregroundMuted }}>所有活跃目标状态清晰</Text>
+                </View>
+              ) : null}
+              {decisions.map(({ goal: g, decision }) => {
+                const ancs = getAncestors(goals, g.id);
+                const down = getDownstream(goals, g.id, false).filter((d) => d.status !== "done");
+                const sevCol = decision.severity === "high" ? colors.statusDanger : colors.statusWarning;
+                return (
+                  <Pressable
+                    key={`${g.id}-${decision.kind}`}
+                    accessibilityRole="button"
+                    accessibilityLabel={`${decision.tag}：${g.title}`}
+                    accessibilityState={{ selected: selectedId === g.id }}
+                    onPress={() => {
+                      setFilter("all");
+                      setFocusRootId(null);
+                      selectGoal(g.id);
+                    }}
+                    style={{
+                      padding: 10,
+                      borderRadius: 10,
+                      backgroundColor: selectedId === g.id ? palette.selected : palette.canvas,
+                      borderWidth: hairline(),
+                      borderColor: selectedId === g.id ? colors.accent : palette.borderStrong,
+                      borderLeftWidth: 3,
+                      borderLeftColor: sevCol,
+                      gap: 5,
+                    }}
+                  >
+                    <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+                      <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
+                        <LiveDot color={sevCol} size={6} />
+                        <Text style={{ fontSize: 11, fontWeight: "700", color: sevCol }}>{decision.tag}</Text>
+                      </View>
+                      {down.length > 0 ? (
+                        <Text numberOfLines={1} style={{ fontSize: 10.5, color: colors.foregroundMuted, flexShrink: 1 }}>
+                          影响：{down[0].title}
+                        </Text>
+                      ) : ancs.length > 0 ? (
+                        <Text style={{ fontSize: 10.5, color: colors.foregroundMuted, fontFamily: MONO_FONT }}>L{ancs.length + 1}</Text>
+                      ) : null}
+                    </View>
+
+                    {ancs.length > 0 ? (
+                      <Text numberOfLines={1} style={{ fontSize: 10.5, color: colors.foregroundMuted }}>
+                        {ancs.map((a) => a.title).join(" › ")}
+                      </Text>
+                    ) : null}
+
+                    <Text numberOfLines={1} style={{ fontSize: 13, fontWeight: "700", color: colors.foreground }}>
+                      {g.title}
+                    </Text>
+                    <Text numberOfLines={2} style={{ fontSize: 11.5, color: colors.foregroundMuted, lineHeight: 16 }}>
+                      {decision.why}
+                    </Text>
+
+                    <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 5, marginTop: 2 }}>
+                      {decision.kind === "approval" && decision.serverId && decision.agentId ? (
+                        <>
+                          <ActionBtn
+                            label="批准并继续"
+                            size="xs"
+                            variant="amber"
+                            colors={colors}
+                            palette={palette}
+                            onPress={() =>
+                              void handleAction(() => approvePermission(g.id, decision.serverId!, decision.agentId!, decision.requestId ?? undefined), "已放行权限")
+                            }
+                          />
+                        </>
+                      ) : decision.kind === "review" ? (
+                        <>
+                          <ActionBtn
+                            label="验收完成"
+                            size="xs"
+                            variant="primary"
+                            colors={colors}
+                            palette={palette}
+                            onPress={() => void handleAction(() => patchGoal({ id: g.id, status: "done" }), "已验收完成")}
+                          />
+                          {decision.serverId && decision.agentId ? (
+                            <ActionBtn
+                              label="打回继续"
+                              size="xs"
+                              colors={colors}
+                              palette={palette}
+                              onPress={() => void handleAction(() => resumeSession(g.id, decision.serverId!, decision.agentId!), "已打回继续推进")}
+                            />
+                          ) : null}
+                        </>
+                      ) : decision.kind === "overdue" ? (
+                        <>
+                          <ActionBtn
+                            label="顺延 2 天"
+                            size="xs"
+                            variant="primary"
+                            colors={colors}
+                            palette={palette}
+                            onPress={() => void handleAction(() => patchGoal({ id: g.id, dueAt: addDaysDeadline(2, nowMs, g.dueAt) }), "已顺延 2 天")}
+                          />
+                          <ActionBtn
+                            label="标记完成"
+                            size="xs"
+                            colors={colors}
+                            palette={palette}
+                            onPress={() => void handleAction(() => patchGoal({ id: g.id, status: "done" }), "已标记完成")}
+                          />
+                        </>
+                      ) : decision.kind === "session_stopped" ? (
+                        <>
+                          {decision.serverId && decision.agentId ? (
+                            <ActionBtn
+                              label="继续推进"
+                              size="xs"
+                              variant="primary"
+                              colors={colors}
+                              palette={palette}
+                              onPress={() => void handleAction(() => resumeSession(g.id, decision.serverId!, decision.agentId!), "已发送恢复推进指令")}
+                            />
+                          ) : (
+                            <ActionBtn
+                              label="派新会话"
+                              size="xs"
+                              variant="primary"
+                              colors={colors}
+                              palette={palette}
+                              onPress={() => void handleAction(() => dispatchSession({ goalId: g.id }), "已派发新会话")}
+                            />
+                          )}
+                          <ActionBtn
+                            label="送人审"
+                            size="xs"
+                            colors={colors}
+                            palette={palette}
+                            onPress={() => void handleAction(() => patchGoal({ id: g.id, status: "in_review" }), "已转为待人审")}
+                          />
+                        </>
+                      ) : (
+                        <>
+                          <ActionBtn
+                            label="⚡ 派会话推进"
+                            size="xs"
+                            variant="primary"
+                            colors={colors}
+                            palette={palette}
+                            onPress={() => void handleAction(() => dispatchSession({ goalId: g.id }), "已派发新会话推进")}
+                          />
+                          <ActionBtn
+                            label="暂缓顺延"
+                            size="xs"
+                            colors={colors}
+                            palette={palette}
+                            onPress={() => void handleAction(() => patchGoal({ id: g.id, status: "todo", dueAt: addDaysDeadline(7, nowMs, g.dueAt) }), "已暂缓顺延 7 天")}
+                          />
+                        </>
+                      )}
+                    </View>
+                    {navigation ? g.sessions.map((session) => (
+                      <Pressable
+                        key={boundSessionKey(session)}
+                        accessibilityRole="link"
+                        accessibilityLabel={`查看会话：${liveSessions[boundSessionKey(session)]?.title || session.title || session.agentId}（${session.hostLabel || session.serverId}）`}
+                        onPress={(event) => {
+                          event.stopPropagation();
+                          openSession(session.serverId, session.agentId);
+                        }}
+                        style={({ pressed }) => ({ flexDirection: "row", alignItems: "center", gap: 6, paddingVertical: 5, opacity: pressed ? 0.65 : 1 })}
+                      >
+                        <Text numberOfLines={1} style={{ flex: 1, minWidth: 0, fontSize: 11.5, color: colors.foregroundMuted }}>
+                          {liveSessions[boundSessionKey(session)]?.title || session.title || session.agentId.slice(0, 8)}
+                        </Text>
+                        <Text style={{ fontSize: 11, color: colors.accent }}>查看会话 →</Text>
+                      </Pressable>
+                    )) : null}
+                  </Pressable>
+                );
+              })}
+            </ScrollView>
+          </View>
+        ) : null}
+
+        {!isCompact ? (
+          <PaneResizeHandle
+            label={inspectorOpen ? "调整 Inbox 与 Goal 详情宽度" : "调整 Inbox 与 Goal 列表宽度"}
+            value={paneWidths.inbox}
+            min={MIN_PANE_WIDTHS.inbox}
+            max={Math.min(MAX_INBOX_WIDTH, paneContentWidth - (inspectorOpen ? paneWidths.list + MIN_PANE_WIDTHS.detail : MIN_PANE_WIDTHS.list))}
+            color={palette.borderStrong}
+            activeColor={palette.accentSoft}
+            onResize={(delta) => resizePane("inbox", delta)}
+            onReset={() => setPaneSizes({ ...DEFAULT_PANE_SIZES })}
+          />
+        ) : null}
+
+        {/* Goal diagnosis and decisions occupy the middle column on desktop. */}
+        {!isCompact && inspectorOpen && selectedGoal ? (
+          <GoalDetail
+            goal={selectedGoal}
+            allGoals={selectedHostGoals}
+            radar={radar}
+            liveSessions={selectedHostSnapshot?.liveSessions ?? {}}
+            hosts={selectedHostSnapshot?.hosts ?? []}
+            selfHostId={selectedHostId}
+            nowMs={nowMs}
+            busy={busy}
+            compact={false}
+            width={paneWidths.detail}
+            colors={colors}
+            palette={palette}
+            onSelectGoal={selectGoal}
+            onFocusSubtree={(id) => setFocusRootId(id)}
+            onPatchGoal={(p) => handleAction(() => patchGoal(p))}
+            onArchiveGoal={(id, arch) => handleAction(() => archiveGoal(id, arch), arch ? "已归档目标" : "已恢复目标")}
+            onRemoveGoal={(id, cascade) => handleAction(() => removeGoal(id, cascade), "已删除目标")}
+            onAddSubGoal={(pid, title) => handleAction(() => saveGoal({ title, description: "", parentId: pid }), "已拆解子目标")}
+            onBindSession={(inp) => handleAction(() => bindSession(inp), "已绑定会话")}
+            onUnbindSession={(gid, aid, sid) => handleAction(() => unbindSession(gid, aid, sid), "已解绑会话")}
+            onApprovePermission={(sid, aid, reqId) => handleAction(() => approvePermission(selectedGoal.id, sid, aid, reqId), "已批准权限")}
+            onResumeSession={(gid, sid, aid, prompt) => handleAction(() => resumeSession(gid, sid, aid, prompt), "已发送恢复推进指令")}
+            onDispatchSession={(gid, sid) => handleAction(() => dispatchSession({ goalId: gid, serverId: sid }), "已派发新会话")}
+            onOpenSession={navigation ? openSession : undefined}
+          />
+        ) : !isCompact && inspectorOpen ? (
+          <View accessibilityLabel="Goal 详情" style={{ width: paneWidths.detail, minWidth: 0, flexShrink: 0, backgroundColor: palette.surface, alignItems: "center", justifyContent: "center", padding: 24, gap: 8 }}>
+            <Icon name="Target" size={24} color={colors.foregroundMuted} />
+            <Text style={{ fontSize: 13, color: colors.foregroundMuted }}>选择一个 Goal 查看详情</Text>
+          </View>
+        ) : null}
+        {!isCompact && inspectorOpen ? (
+          <PaneResizeHandle
+            label="调整 Goal 详情与列表宽度"
+            value={paneContentWidth - paneWidths.list}
+            min={paneWidths.inbox + MIN_PANE_WIDTHS.detail}
+            max={paneContentWidth - MIN_PANE_WIDTHS.list}
+            color={palette.borderStrong}
+            activeColor={palette.accentSoft}
+            onResize={(delta) => resizePane("list", delta)}
+            onReset={() => setPaneSizes({ ...DEFAULT_PANE_SIZES })}
+          />
+        ) : null}
+
         {!isCompact || compactPane === "goals" ? (
         <View accessibilityLabel="Goal 列表" style={{ flex: isCompact ? 1 : undefined, width: isCompact ? undefined : paneWidths.list, flexShrink: 0, minWidth: 0, minHeight: 0 }}>
           {/* Focus Subtree Breadcrumb Bar */}
@@ -1354,262 +1611,6 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
         </View>
         ) : null}
 
-        {!isCompact && inspectorOpen ? (
-          <PaneResizeHandle
-            label="调整 Goal 列表与详情宽度"
-            value={paneWidths.list}
-            min={MIN_PANE_WIDTHS.list}
-            max={paneContentWidth - paneWidths.inbox - MIN_PANE_WIDTHS.detail}
-            color={palette.borderStrong}
-            activeColor={palette.accentSoft}
-            onResize={(delta) => resizePane("list", delta)}
-            onReset={() => setPaneSizes({ ...DEFAULT_PANE_SIZES })}
-          />
-        ) : null}
-
-        {/* Goal diagnosis and decisions occupy the middle column on desktop. */}
-        {!isCompact && inspectorOpen && selectedGoal ? (
-          <GoalDetail
-            goal={selectedGoal}
-            allGoals={selectedHostGoals}
-            radar={radar}
-            liveSessions={selectedHostSnapshot?.liveSessions ?? {}}
-            hosts={selectedHostSnapshot?.hosts ?? []}
-            selfHostId={selectedHostId}
-            nowMs={nowMs}
-            busy={busy}
-            compact={false}
-            width={paneWidths.detail}
-            colors={colors}
-            palette={palette}
-            onSelectGoal={selectGoal}
-            onFocusSubtree={(id) => setFocusRootId(id)}
-            onPatchGoal={(p) => handleAction(() => patchGoal(p))}
-            onArchiveGoal={(id, arch) => handleAction(() => archiveGoal(id, arch), arch ? "已归档目标" : "已恢复目标")}
-            onRemoveGoal={(id, cascade) => handleAction(() => removeGoal(id, cascade), "已删除目标")}
-            onAddSubGoal={(pid, title) => handleAction(() => saveGoal({ title, description: "", parentId: pid }), "已拆解子目标")}
-            onBindSession={(inp) => handleAction(() => bindSession(inp), "已绑定会话")}
-            onUnbindSession={(gid, aid, sid) => handleAction(() => unbindSession(gid, aid, sid), "已解绑会话")}
-            onApprovePermission={(sid, aid, reqId) => handleAction(() => approvePermission(selectedGoal.id, sid, aid, reqId), "已批准权限")}
-            onResumeSession={(gid, sid, aid, prompt) => handleAction(() => resumeSession(gid, sid, aid, prompt), "已发送恢复推进指令")}
-            onDispatchSession={(gid, sid) => handleAction(() => dispatchSession({ goalId: gid, serverId: sid }), "已派发新会话")}
-            onOpenSession={navigation ? openSession : undefined}
-          />
-        ) : !isCompact && inspectorOpen ? (
-          <View accessibilityLabel="Goal 详情" style={{ width: paneWidths.detail, minWidth: 0, flexShrink: 0, backgroundColor: palette.surface, alignItems: "center", justifyContent: "center", padding: 24, gap: 8 }}>
-            <Icon name="Target" size={24} color={colors.foregroundMuted} />
-            <Text style={{ fontSize: 13, color: colors.foregroundMuted }}>选择一个 Goal 查看详情</Text>
-          </View>
-        ) : null}
-        {!isCompact ? (
-          <PaneResizeHandle
-            label={inspectorOpen ? "调整 Goal 详情与 Inbox 宽度" : "调整 Goal 列表与 Inbox 宽度"}
-            value={paneContentWidth - paneWidths.inbox}
-            min={paneContentWidth - Math.min(MAX_INBOX_WIDTH, paneContentWidth - (inspectorOpen ? paneWidths.list + MIN_PANE_WIDTHS.detail : MIN_PANE_WIDTHS.list))}
-            max={paneContentWidth - MIN_PANE_WIDTHS.inbox}
-            color={palette.borderStrong}
-            activeColor={palette.accentSoft}
-            onResize={(delta) => resizePane("inbox", delta)}
-            onReset={() => setPaneSizes({ ...DEFAULT_PANE_SIZES })}
-          />
-        ) : null}
-
-        {!isCompact || compactPane === "inbox" ? (
-          <View accessibilityLabel="Inbox" style={{ flex: isCompact ? 1 : undefined, width: isCompact ? undefined : paneWidths.inbox, minWidth: 0, flexShrink: 0, minHeight: 0, backgroundColor: palette.surface }}>
-            <View style={{ paddingHorizontal: 14, paddingVertical: 12, gap: 5, borderBottomWidth: hairline(), borderBottomColor: palette.border }}>
-              <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                <Text accessibilityRole="header" style={{ fontSize: 13, fontWeight: "700", color: colors.foreground }}>Inbox</Text>
-                <Text accessibilityLiveRegion="polite" style={{ fontSize: 11, fontFamily: MONO_FONT, color: decisions.length > 0 ? colors.statusDanger : colors.statusSuccess }}>{decisions.length}</Text>
-              </View>
-              <Text style={{ fontSize: 11, color: colors.foregroundMuted }}>
-                {runningSessionCount > 0 ? `${runningSessionCount} 个活跃会话正在推进` : "需要你介入的目标会集中在这里"}
-              </Text>
-            </View>
-            <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: 12, gap: 10, paddingBottom: 24 }}>
-              {decisions.length === 0 ? (
-                <View style={{ paddingHorizontal: 8, paddingVertical: 24, alignItems: "center", gap: 8 }}>
-                  <Icon name="Check" size={20} color={colors.statusSuccess} />
-                  <Text style={{ fontSize: 12.5, fontWeight: "600", color: colors.statusSuccess }}>当前无待决策卡点</Text>
-                  <Text style={{ fontSize: 11.5, lineHeight: 17, textAlign: "center", color: colors.foregroundMuted }}>所有活跃目标状态清晰</Text>
-                </View>
-              ) : null}
-              {decisions.map(({ goal: g, decision }) => {
-                const ancs = getAncestors(goals, g.id);
-                const down = getDownstream(goals, g.id, false).filter((d) => d.status !== "done");
-                const sevCol = decision.severity === "high" ? colors.statusDanger : colors.statusWarning;
-                return (
-                  <Pressable
-                    key={`${g.id}-${decision.kind}`}
-                    accessibilityRole="button"
-                    accessibilityLabel={`${decision.tag}：${g.title}`}
-                    accessibilityState={{ selected: selectedId === g.id }}
-                    onPress={() => {
-                      setFilter("all");
-                      setFocusRootId(null);
-                      selectGoal(g.id);
-                    }}
-                    style={{
-                      padding: 10,
-                      borderRadius: 10,
-                      backgroundColor: selectedId === g.id ? palette.selected : palette.canvas,
-                      borderWidth: hairline(),
-                      borderColor: selectedId === g.id ? colors.accent : palette.borderStrong,
-                      borderLeftWidth: 3,
-                      borderLeftColor: sevCol,
-                      gap: 5,
-                    }}
-                  >
-                    <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
-                      <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
-                        <LiveDot color={sevCol} size={6} />
-                        <Text style={{ fontSize: 11, fontWeight: "700", color: sevCol }}>{decision.tag}</Text>
-                      </View>
-                      {down.length > 0 ? (
-                        <Text numberOfLines={1} style={{ fontSize: 10.5, color: colors.foregroundMuted, flexShrink: 1 }}>
-                          影响：{down[0].title}
-                        </Text>
-                      ) : ancs.length > 0 ? (
-                        <Text style={{ fontSize: 10.5, color: colors.foregroundMuted, fontFamily: MONO_FONT }}>L{ancs.length + 1}</Text>
-                      ) : null}
-                    </View>
-
-                    {ancs.length > 0 ? (
-                      <Text numberOfLines={1} style={{ fontSize: 10.5, color: colors.foregroundMuted }}>
-                        {ancs.map((a) => a.title).join(" › ")}
-                      </Text>
-                    ) : null}
-
-                    <Text numberOfLines={1} style={{ fontSize: 13, fontWeight: "700", color: colors.foreground }}>
-                      {g.title}
-                    </Text>
-                    <Text numberOfLines={2} style={{ fontSize: 11.5, color: colors.foregroundMuted, lineHeight: 16 }}>
-                      {decision.why}
-                    </Text>
-
-                    <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 5, marginTop: 2 }}>
-                      {decision.kind === "approval" && decision.serverId && decision.agentId ? (
-                        <>
-                          <ActionBtn
-                            label="批准并继续"
-                            size="xs"
-                            variant="amber"
-                            colors={colors}
-                            palette={palette}
-                            onPress={() =>
-                              void handleAction(() => approvePermission(g.id, decision.serverId!, decision.agentId!, decision.requestId ?? undefined), "已放行权限")
-                            }
-                          />
-                        </>
-                      ) : decision.kind === "review" ? (
-                        <>
-                          <ActionBtn
-                            label="验收完成"
-                            size="xs"
-                            variant="primary"
-                            colors={colors}
-                            palette={palette}
-                            onPress={() => void handleAction(() => patchGoal({ id: g.id, status: "done" }), "已验收完成")}
-                          />
-                          {decision.serverId && decision.agentId ? (
-                            <ActionBtn
-                              label="打回继续"
-                              size="xs"
-                              colors={colors}
-                              palette={palette}
-                              onPress={() => void handleAction(() => resumeSession(g.id, decision.serverId!, decision.agentId!), "已打回继续推进")}
-                            />
-                          ) : null}
-                        </>
-                      ) : decision.kind === "overdue" ? (
-                        <>
-                          <ActionBtn
-                            label="顺延 2 天"
-                            size="xs"
-                            variant="primary"
-                            colors={colors}
-                            palette={palette}
-                            onPress={() => void handleAction(() => patchGoal({ id: g.id, dueAt: addDaysDeadline(2, nowMs, g.dueAt) }), "已顺延 2 天")}
-                          />
-                          <ActionBtn
-                            label="标记完成"
-                            size="xs"
-                            colors={colors}
-                            palette={palette}
-                            onPress={() => void handleAction(() => patchGoal({ id: g.id, status: "done" }), "已标记完成")}
-                          />
-                        </>
-                      ) : decision.kind === "session_stopped" ? (
-                        <>
-                          {decision.serverId && decision.agentId ? (
-                            <ActionBtn
-                              label="继续推进"
-                              size="xs"
-                              variant="primary"
-                              colors={colors}
-                              palette={palette}
-                              onPress={() => void handleAction(() => resumeSession(g.id, decision.serverId!, decision.agentId!), "已发送恢复推进指令")}
-                            />
-                          ) : (
-                            <ActionBtn
-                              label="派新会话"
-                              size="xs"
-                              variant="primary"
-                              colors={colors}
-                              palette={palette}
-                              onPress={() => void handleAction(() => dispatchSession({ goalId: g.id }), "已派发新会话")}
-                            />
-                          )}
-                          <ActionBtn
-                            label="送人审"
-                            size="xs"
-                            colors={colors}
-                            palette={palette}
-                            onPress={() => void handleAction(() => patchGoal({ id: g.id, status: "in_review" }), "已转为待人审")}
-                          />
-                        </>
-                      ) : (
-                        <>
-                          <ActionBtn
-                            label="⚡ 派会话推进"
-                            size="xs"
-                            variant="primary"
-                            colors={colors}
-                            palette={palette}
-                            onPress={() => void handleAction(() => dispatchSession({ goalId: g.id }), "已派发新会话推进")}
-                          />
-                          <ActionBtn
-                            label="暂缓顺延"
-                            size="xs"
-                            colors={colors}
-                            palette={palette}
-                            onPress={() => void handleAction(() => patchGoal({ id: g.id, status: "todo", dueAt: addDaysDeadline(7, nowMs, g.dueAt) }), "已暂缓顺延 7 天")}
-                          />
-                        </>
-                      )}
-                    </View>
-                    {navigation ? g.sessions.map((session) => (
-                      <Pressable
-                        key={boundSessionKey(session)}
-                        accessibilityRole="link"
-                        accessibilityLabel={`查看会话：${liveSessions[boundSessionKey(session)]?.title || session.title || session.agentId}（${session.hostLabel || session.serverId}）`}
-                        onPress={(event) => {
-                          event.stopPropagation();
-                          openSession(session.serverId, session.agentId);
-                        }}
-                        style={({ pressed }) => ({ flexDirection: "row", alignItems: "center", gap: 6, paddingVertical: 5, opacity: pressed ? 0.65 : 1 })}
-                      >
-                        <Text numberOfLines={1} style={{ flex: 1, minWidth: 0, fontSize: 11.5, color: colors.foregroundMuted }}>
-                          {liveSessions[boundSessionKey(session)]?.title || session.title || session.agentId.slice(0, 8)}
-                        </Text>
-                        <Text style={{ fontSize: 11, color: colors.accent }}>查看会话 →</Text>
-                      </Pressable>
-                    )) : null}
-                  </Pressable>
-                );
-              })}
-            </ScrollView>
-          </View>
-        ) : null}
 
       </View>
     </View>

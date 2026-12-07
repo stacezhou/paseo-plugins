@@ -3,6 +3,7 @@ export const MIN_PANE_WIDTHS = { list: 360, detail: 360, inbox: 240 };
 export const MAX_INBOX_WIDTH = 420;
 export const DEFAULT_PANE_SIZES = { list: 0.44, detail: 0.34, inbox: 0.22 };
 export type PaneSizes = typeof DEFAULT_PANE_SIZES;
+// Boundaries are named for their outer pane: Inbox on the left, list on the right.
 export type PaneBoundary = "list" | "inbox";
 const STORAGE_KEY = "paseo-goal:pane-sizes:v1";
 const clamp = (value: number, min: number, max: number) => Math.max(min, Math.min(max, value));
@@ -40,13 +41,13 @@ export function resolvePaneWidths(total: number, sizes: PaneSizes, showDetail: b
 export function resizePanes(total: number, sizes: PaneSizes, showDetail: boolean, boundary: PaneBoundary, delta: number): PaneSizes {
   const widths = resolvePaneWidths(total, sizes, showDetail);
   if (boundary === "list" && showDetail) {
-    const list = clamp(widths.list + delta, MIN_PANE_WIDTHS.list, total - widths.inbox - MIN_PANE_WIDTHS.detail);
+    const list = clamp(widths.list - delta, MIN_PANE_WIDTHS.list, total - widths.inbox - MIN_PANE_WIDTHS.detail);
     return { list: list / total, detail: (total - widths.inbox - list) / total, inbox: widths.inbox / total };
   }
-  const inbox = clamp(widths.inbox - delta, MIN_PANE_WIDTHS.inbox, Math.min(MAX_INBOX_WIDTH, total - widths.list - MIN_PANE_WIDTHS.detail));
+  const inbox = clamp(widths.inbox + delta, MIN_PANE_WIDTHS.inbox, Math.min(MAX_INBOX_WIDTH, total - widths.list - MIN_PANE_WIDTHS.detail));
   if (showDetail) return { list: widths.list / total, detail: (total - widths.list - inbox) / total, inbox: inbox / total };
   // Preserve the list/detail split while the detail column is hidden.
-  const hiddenInbox = clamp(widths.inbox - delta, MIN_PANE_WIDTHS.inbox, Math.min(MAX_INBOX_WIDTH, total - MIN_PANE_WIDTHS.list));
+  const hiddenInbox = clamp(widths.inbox + delta, MIN_PANE_WIDTHS.inbox, Math.min(MAX_INBOX_WIDTH, total - MIN_PANE_WIDTHS.list));
   const remaining = 1 - hiddenInbox / total;
   return { list: remaining * sizes.list / (sizes.list + sizes.detail), detail: remaining * sizes.detail / (sizes.list + sizes.detail), inbox: hiddenInbox / total };
 }

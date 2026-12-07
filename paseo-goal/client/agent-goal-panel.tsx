@@ -3,6 +3,7 @@ import { Pressable, Text, View } from "react-native";
 import type { PluginAgentPanelProps } from "@getpaseo/plugin/client";
 import { Icon, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import { boundSessionKey, evaluateGoalRadar, formatDuration, makeSessionKey } from "../shared/health";
+import { computationSummary, isSessionActive } from "../shared/computation";
 import { useGoalTracker, useLiveClock } from "./goal-store";
 import { ActionBtn, LiveDot, MONO_FONT, PaceBar, StatusRing } from "./primitives";
 import { buildPalette, hairline, healthColor, STATUS_META } from "./theme";
@@ -23,7 +24,9 @@ export function AgentGoalPanel({ agentId, host, theme, onOpenGoal }: AgentGoalPa
   const hostLabel = host?.label || snapshot?.selfHostLabel || "本机";
   const myKey = makeSessionKey(serverId, agentId);
   const myLive = liveSessions[myKey];
-  const nowMs = useLiveClock(myLive?.status === "running" || myLive?.status === "initializing" || goals.some((g) => !g.archivedAt && (g.status !== "done" || g.keyResults?.some((result) => !result.completed && result.dueAt))));
+  const nowMs = useLiveClock(isSessionActive(myLive) || goals.some((g) => !g.archivedAt && (
+    g.status !== "done" || g.tasks.length > 0 || g.keyResults?.some((result) => !result.completed && result.dueAt)
+  )));
 
   const [search, setSearch] = useState("");
   const [newTitle, setNewTitle] = useState("");
@@ -125,6 +128,7 @@ export function AgentGoalPanel({ agentId, host, theme, onOpenGoal }: AgentGoalPa
                   {info ? (
                     <>
                       <PaceBar progress={info.progress} timePct={info.timePct} level={info.level} done={g.status === "done"} colors={colors} palette={palette} />
+                      {g.tasks.length > 0 ? <Text style={{ fontSize: 11, color: colors.foregroundMuted }}>{computationSummary(g.tasks)}</Text> : null}
                       <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
                         <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
                           <LiveDot color={hc} size={6} />

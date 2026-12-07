@@ -49,6 +49,45 @@ export const keyResultsInputSchema = z.array(keyResultInputSchema).max(100).refi
 
 export const recoveryModeSchema = z.enum(["notify_only", "retry_errors", "auto_continue"]);
 
+export const computationStatusSchema = z.enum(["running", "stalled", "completed", "failed", "canceled"]);
+
+// Written atomically by an external observer or the computation itself.
+export const computationReportSchema = z.object({
+  taskId: z.string().trim().min(1).max(80).optional(),
+  status: z.enum(["running", "stalled", "completed", "failed", "canceled"]),
+  progress: z.number().finite().min(0).max(100).nullable().default(null),
+  message: z.string().max(2000).default(""),
+});
+
+export const computationRegistrationSchema = z.object({
+  goalId: z.string().trim().min(1),
+  id: z.string().trim().min(1).max(80),
+  title: z.string().trim().min(1).max(200),
+  progressPath: z.string().trim().min(1).max(4096),
+  pid: z.number().int().positive().nullable().default(null),
+  staleAfterMs: z.number().int().min(30_000).max(604_800_000).default(600_000),
+});
+
+export const computationTaskSchema = z.object({
+  id: z.string(),
+  serverId: z.string(),
+  agentId: z.string(),
+  title: z.string(),
+  progressPath: z.string(),
+  pid: z.number().int().positive().nullable(),
+  staleAfterMs: z.number().int().positive(),
+  status: computationStatusSchema,
+  progress: z.number().min(0).max(100).nullable(),
+  message: z.string(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+  lastHeartbeatAt: z.string().nullable(),
+  attentionAt: z.string().nullable(),
+  handledAt: z.string().nullable(),
+  acknowledgedAt: z.string().nullable(),
+  lastAgentTurnAt: z.string().nullable().default(null),
+});
+
 export const boundSessionRoleSchema = z.enum(["primary", "handoff", "helper"]);
 
 export const boundSessionSchema = z.object({
@@ -103,6 +142,9 @@ export const goalSchema = z.object({
 
   // Cross-host bound Paseo Agent sessions
   sessions: z.array(boundSessionSchema).default([]),
+  tasks: z.array(computationTaskSchema).default([]),
+  // Separate user consent; intentionally absent from Agent goal_save input.
+  taskAutoNudge: z.boolean().default(false),
 
   // Schedule & duration ledger
   startAt: z.string().nullable().default(null),
@@ -156,6 +198,9 @@ export const goalPatchSchema = z.object({
   dueAt: dueAtInputSchema.optional(),
   recoveryMode: recoveryModeSchema.optional(),
   clearPendingCheck: z.boolean().optional(),
+  taskAutoNudge: z.boolean().optional(),
+  removeTaskId: z.string().trim().min(1).optional(),
+  dismissTaskId: z.string().trim().min(1).optional(),
 });
 
 // ============================================================================
@@ -191,6 +236,7 @@ export const liveSessionSchema = z.object({
   lastSummary: z.string().nullable().default(null),
   parentSessionKey: z.string().nullable().default(null),
   background: z.boolean().default(false),
+  computationActive: z.boolean().optional(),
 });
 
 export const trackerSnapshotSchema = z.object({
@@ -203,6 +249,8 @@ export const trackerSnapshotSchema = z.object({
 });
 
 export type GoalStatus = z.infer<typeof goalStatusSchema>;
+export type ComputationTask = z.infer<typeof computationTaskSchema>;
+export type ComputationRegistration = z.infer<typeof computationRegistrationSchema>;
 export type GoalPriority = z.infer<typeof goalPrioritySchema>;
 export type KeyResult = z.infer<typeof keyResultSchema>;
 export type KeyResultInput = z.infer<typeof keyResultInputSchema>;

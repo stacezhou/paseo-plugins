@@ -36,6 +36,7 @@ export function scopeSnapshot(hostId: string, snapshot: TrackerSnapshot): Tracke
       parentId: g.parentId ? goalKey(hostId, g.parentId) : null,
       dependencies: g.dependencies.map((id) => goalKey(hostId, id)),
       sessions: g.sessions.map((s) => ({ ...s, serverId: sessionHost(s.serverId) })),
+      tasks: g.tasks.map((task) => ({ ...task, serverId: sessionHost(task.serverId) })),
       origin: {
         ...g.origin,
         ...(g.origin.sourceSessionKey ? { sourceSessionKey: sessionKey(g.origin.sourceSessionKey) } : {}),

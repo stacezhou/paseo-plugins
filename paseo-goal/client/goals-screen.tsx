@@ -3,6 +3,7 @@ import { Platform, Pressable, Text, View, useWindowDimensions } from "react-nati
 import type { PluginScreenProps } from "@getpaseo/plugin/client";
 import { Icon, Loading, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import type { Goal, GoalPriority } from "../shared/contracts";
+import { computationSummary, isSessionActive } from "../shared/computation";
 import {
   boundSessionKey,
   evaluateGoalRadar,
@@ -78,10 +79,12 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
   const selfHostId = hostFilter ?? host.id;
 
   const hasAnyRunning = useMemo(
-    () => Object.values(liveSessions).some((s) => s.hostOnline && (s.status === "running" || s.status === "initializing")),
+    () => Object.values(liveSessions).some(isSessionActive),
     [liveSessions],
   );
-  const nowMs = useLiveClock(hasAnyRunning || goals.some((g) => !g.archivedAt && (g.status !== "done" || g.keyResults?.some((result) => !result.completed && result.dueAt))));
+  const nowMs = useLiveClock(hasAnyRunning || goals.some((g) => !g.archivedAt && (
+    g.status !== "done" || g.tasks.length > 0 || g.keyResults?.some((result) => !result.completed && result.dueAt)
+  )));
 
   const [filter, setFilter] = useState<FilterTab>("all");
   const [view, setView] = useState<MainView>("tree");
@@ -201,7 +204,7 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
             acc +
             g.sessions.filter((bs) => {
               const live = liveSessions[boundSessionKey(bs)];
-              return live && live.hostOnline && (live.status === "running" || live.status === "initializing");
+              return isSessionActive(live);
             }).length,
           0,
         ),
@@ -488,8 +491,7 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
     const firstSess =
       g.sessions.find((bs) => liveSessions[boundSessionKey(bs)]?.attentionReason === "permission") ??
       g.sessions.find((bs) => {
-        const st = liveSessions[boundSessionKey(bs)]?.status;
-        return st === "running" || st === "initializing";
+        return isSessionActive(liveSessions[boundSessionKey(bs)]);
       }) ??
       g.sessions[0];
 
@@ -503,8 +505,11 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
 
     if (colId === "progress") {
       return (
-        <View key={colId} style={{ width: 112 }}>
+        <View key={colId} style={{ width: 112, gap: 3 }}>
           <PaceBar progress={info.progress} timePct={info.timePct} level={info.level} done={g.status === "done"} colors={colors} palette={palette} />
+          {g.tasks.length > 0 ? (
+            <Text numberOfLines={1} style={{ fontSize: 10, color: colors.foregroundMuted }}>{computationSummary(g.tasks)}</Text>
+          ) : null}
         </View>
       );
     }
@@ -522,7 +527,7 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
             </View>
           );
         }
-        if (live?.hostOnline && (live.status === "running" || live.status === "initializing")) {
+        if (isSessionActive(live) && live) {
           const turnMs =
             live.turnStartedAt && !Number.isNaN(Date.parse(live.turnStartedAt))
               ? Math.max(0, nowMs - Date.parse(live.turnStartedAt))
@@ -531,7 +536,7 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
             <View key={colId} style={{ width: 108, flexDirection: "row", alignItems: "center", gap: 6 }}>
               <LiveDot color={colors.statusSuccess} size={6} />
               <Text style={{ fontSize: 12, fontWeight: "600", color: colors.statusSuccess, fontFamily: MONO_FONT }}>
-                {formatClock(turnMs)}
+                {live.computationActive && live.status === "idle" ? "后台计算中" : formatClock(turnMs)}
               </Text>
               {firstSess.serverId !== selfHostId ? (
                 <Text numberOfLines={1} style={{ fontSize: 10, color: colors.accent, flexShrink: 1 }}>

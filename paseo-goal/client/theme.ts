@@ -114,6 +114,9 @@ export function sessionVisual(
   if (live.status === "running" || live.status === "initializing") {
     return { label: "推进中", color: colors.statusSuccess, running: true, permission: false, offline: false };
   }
+  if (live.computationActive) {
+    return { label: "后台计算中", color: colors.statusSuccess, running: true, permission: false, offline: false };
+  }
   if (live.status === "error" || live.attentionReason === "error") {
     return { label: "异常", color: colors.statusDanger, running: false, permission: false, offline: false };
   }

@@ -2,6 +2,8 @@ import { useEffect, useMemo, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import { copyText, Icon, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import type { Goal, GoalPatch, GoalStatus, HostInfo, LiveSession, RecoveryMode } from "../shared/contracts";
+import { isSessionActive } from "../shared/computation";
+import { ComputationTasks } from "./computation-tasks";
 import {
   boundSessionKey,
   formatClock,
@@ -204,7 +206,7 @@ export function GoalDetail({
         );
       })
       .sort((a, b) => {
-        const rank = (s: LiveSession) => (s.attentionReason === "permission" ? 0 : s.status === "running" ? 1 : s.status === "idle" ? 2 : 3);
+        const rank = (s: LiveSession) => (s.attentionReason === "permission" ? 0 : isSessionActive(s) ? 1 : s.status === "idle" ? 2 : 3);
         return rank(a) - rank(b);
       });
   }, [liveSessions, goal.sessions, sessionSearch]);
@@ -719,7 +721,7 @@ export function GoalDetail({
                     <ActionBtn label="派新会话恢复" variant="primary" size="xs" colors={colors} palette={palette} onPress={() => void onDispatchSession(goal.id)} />
                   )}
                   <ActionBtn label="送人审" size="xs" colors={colors} palette={palette} onPress={() => void onPatchGoal({ id: goal.id, status: "in_review" })} />
-                  <ActionBtn label="忽略提醒" size="xs" variant="ghost" colors={colors} palette={palette} onPress={() => void onPatchGoal({ id: goal.id, clearPendingCheck: true })} />
+                  <ActionBtn label="忽略本次提醒" size="xs" variant="ghost" colors={colors} palette={palette} onPress={() => void onPatchGoal({ id: goal.id, ...(info.decision?.taskId ? { dismissTaskId: info.decision.taskId } : { clearPendingCheck: true }) })} />
                 </>
               ) : (
                 <>
@@ -872,6 +874,13 @@ export function GoalDetail({
             </View>
           </View>
         ) : null}
+
+        <ComputationTasks
+          goal={goal} liveSessions={liveSessions} nowMs={nowMs} busy={busy} colors={colors} palette={palette}
+          onSetAutoNudge={(enabled) => void onPatchGoal({ id: goal.id, taskAutoNudge: enabled })}
+          onRemove={(id) => void onPatchGoal({ id: goal.id, removeTaskId: id })}
+          onFollowup={(sid, aid, prompt) => void onResumeSession(goal.id, sid, aid, prompt)}
+        />
 
         {/* Section 1: Cross-Host Bound Sessions */}
         <View style={{ gap: 8 }}>

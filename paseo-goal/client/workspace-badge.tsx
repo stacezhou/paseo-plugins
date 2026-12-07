@@ -1,6 +1,7 @@
 import type { PluginWorkspaceRowBadgeItemProps } from "@getpaseo/plugin/client";
 import { WorkspaceRowBadge } from "@getpaseo/plugin/client/ui";
 import { boundSessionKey } from "../shared/health";
+import { getTaskAttention, isSessionActive } from "../shared/computation";
 import { useSharedTrackerSnapshot } from "./goal-store";
 
 export function GoalWorkspaceBadge({ workspaceId, host }: PluginWorkspaceRowBadgeItemProps) {
@@ -27,7 +28,7 @@ export function GoalWorkspaceBadge({ workspaceId, host }: PluginWorkspaceRowBadg
     return <WorkspaceRowBadge icon="AlertTriangle" accessibilityLabel="目标待审批" tone="warning" />;
   }
 
-  const hasReview = matched.some((g) => g.status === "in_review" || Boolean(g.recovery.pendingCheck));
+  const hasReview = matched.some((g) => g.status === "in_review" || Boolean(g.recovery.pendingCheck) || Boolean(getTaskAttention(g)));
   if (hasReview) {
     return <WorkspaceRowBadge icon="AlertCircle" accessibilityLabel="目标待决策" tone="warning" />;
   }
@@ -35,7 +36,7 @@ export function GoalWorkspaceBadge({ workspaceId, host }: PluginWorkspaceRowBadg
   const hasRunning = matched.some((g) =>
     g.sessions.some((s) => {
       const live = snapshot.liveSessions[boundSessionKey(s)];
-      return live?.hostOnline && (live.status === "running" || live.status === "initializing");
+      return isSessionActive(live);
     }),
   );
   if (hasRunning) {

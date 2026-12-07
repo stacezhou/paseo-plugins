@@ -1,5 +1,6 @@
 import type { BoundSession, Goal, LiveSession } from "./contracts.ts";
 import { deadlineEndMs, formatDeadlineInput } from "./deadline.ts";
+import { COMPUTATION_STATUS_LABEL, getTaskAttention, isSessionActive } from "./computation.ts";
 
 // ============================================================================
 // 1. Session Key & Date / Duration Formatters
@@ -188,6 +189,7 @@ export interface GoalDecision {
   serverId?: string;
   agentId?: string;
   requestId?: string | null;
+  taskId?: string;
   why: string;
 }
 
@@ -312,11 +314,13 @@ export function evaluateGoalRadar(
         continue;
       }
       if (live.attentionReason === "permission") ownPerm += 1;
-      if (live.status === "running" || live.status === "initializing") {
+      if (isSessionActive(live)) {
         ownRunning += 1;
-        const tMs = liveSessionTurnMs(live, nowMs);
-        ownLiveMs += tMs;
-        if (firstRunningTurnMs === null) firstRunningTurnMs = tMs;
+        if (live.status === "running" || live.status === "initializing") {
+          const tMs = liveSessionTurnMs(live, nowMs);
+          ownLiveMs += tMs;
+          if (firstRunningTurnMs === null) firstRunningTurnMs = tMs;
+        }
       }
     }
 
@@ -333,9 +337,9 @@ export function evaluateGoalRadar(
         const live = liveSessions[boundSessionKey(bs)];
         if (!live || !live.hostOnline) continue;
         if (live.attentionReason === "permission") subtreePerm += 1;
-        if (live.status === "running" || live.status === "initializing") {
+        if (isSessionActive(live)) {
           subtreeRunning += 1;
-          cLive += liveSessionTurnMs(live, nowMs);
+          if (live.status === "running" || live.status === "initializing") cLive += liveSessionTurnMs(live, nowMs);
         }
       }
       subtreeActiveMs += c.activeMs + cLive;
@@ -404,6 +408,7 @@ export function evaluateGoalRadar(
     }
 
     const noMomentumWhileActive = g.status === "in_progress" && info.subtreeRunning === 0 && info.subtreePerm === 0;
+    const taskAttention = getTaskAttention(g);
 
     if (info.ownPerm > 0) {
       const permBound = g.sessions.find((bs) => liveSessions[boundSessionKey(bs)]?.attentionReason === "permission");
@@ -435,6 +440,22 @@ export function evaluateGoalRadar(
         goalId: g.id,
         serverId: primary?.serverId,
         agentId: primary?.agentId,
+        why,
+      };
+    } else if (taskAttention) {
+      const tag = COMPUTATION_STATUS_LABEL[taskAttention.status];
+      const why = `「${taskAttention.title}」${tag}，等待 Agent 跟进。${taskAttention.message}`;
+      info.level = "blocker";
+      info.verdictText = `需跟进 · ${tag}`;
+      info.reasons.push(why);
+      info.decision = {
+        kind: "session_stopped",
+        severity: taskAttention.status === "completed" ? "medium" : "high",
+        tag,
+        goalId: g.id,
+        serverId: taskAttention.serverId,
+        agentId: taskAttention.agentId,
+        taskId: taskAttention.id,
         why,
       };
     } else if (info.overdue) {

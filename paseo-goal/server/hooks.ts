@@ -1,6 +1,6 @@
 import { defineAgentTool, type PluginServerContext } from "@getpaseo/plugin/server";
 import { z } from "zod";
-import { goalInputSchema } from "../shared/contracts.ts";
+import { computationRegistrationSchema, goalInputSchema } from "../shared/contracts.ts";
 import { isAllowlistedGoalToolPermission } from "./allowlist.ts";
 import { extractParentSessionKey, type FleetBridge, type PaseoApi } from "./fleet.ts";
 import { formatKeyResults, type GoalTrackerEngine } from "./tracker.ts";
@@ -32,6 +32,20 @@ export function registerTrackerHooks(
                 `- [${g.status}${typeof g.progress === "number" ? ` ${g.progress}%` : ""}] ${g.title} (id: ${g.id}${g.dueAt ? `, due: ${g.dueAt}` : ""})${formatKeyResults(g).map((line) => `\n  ${line}`).join("")}`,
             )
             .join("\n")}\nUse \`goal_list\` / \`goal_save\` to update \`progress\` (0-100), add nested sub-goals (\`parentId\`) or dependencies (\`dependencies\`), set \`status: "in_review"\` when ready for human approval/review, or \`status: "done"\` when complete. Key results measure verified outcomes separately from task progress. Update metric KR currentValue after measurement, or boolean KR completed only after verification. Supplying keyResults replaces the list: retain the other entries and existing IDs; omit keyResults to preserve it. KRs do not automatically complete the goal.`,
+        );
+        nextSystemPrompt.push(
+          `## Long-running computations
+You own task-specific progress collection. Inspect the actual existing logs, APIs, queue state, metrics, or artifacts, then write and run an independent observer suited to that source. Choose its language, location, and launch command for the task environment. The plugin only validates and consumes task JSON; it does not supply a collector or prescribe a log format, CLI, or stdout protocol.
+Do not modify business/training code, restart an existing task, or signal the business process to enable monitoring. The observer reads existing signals and writes a separate report file; stopping the observer must not stop the business process.
+Before ending a turn that waits for a long-running computation:
+1. Bind this session to its goal if needed.
+2. Inspect the real progress signal and implement the independent observer in the task workspace. Keep source paths separate from the report output.
+3. Start it independently of this Agent turn and verify that it produces valid observations without altering the business process or its source data.
+4. Call goal_track_computation with a new unique run id, title, goalId, and absolute progressPath on this host. If supplied, pid must identify the BUSINESS process on this host, not the observer; omit it for remote or non-process sources.
+Report protocol: atomically replace a UTF-8 regular file of at most 64 KiB, using a same-directory temporary file and rename. Example: {"taskId":"<registered id>","status":"running","progress":null,"message":"observed evidence"}. taskId must match the registered run. status is running|stalled|completed|failed|canceled; progress is a finite number 0-100 or null; message is at most 2000 characters. The file modification time is the heartbeat; refresh valid observations more often than staleAfterMs (default 10 minutes), even when progress is unchanged.
+Derive values from evidence, including the actual scope of counters; keep unknown progress null and identify estimates in message. Report stalled for an observed recoverable anomaly, and running when it recovers. Process exit or 100% alone does not establish success. Report completed, failed, or canceled only when the source supports that outcome; these terminal states are final for a run, so use a new id for another run.
+If collection fails, retry without advancing the last valid heartbeat; a monitor outage is not proof of business failure. Describe unavailable signals or blockers instead of fabricating observations.
+The tracker consumes reports while this session is idle. Task completion does not complete its goal. Automatic nudging requires separate user authorization in goal settings and cannot be authorized through goal_save.`,
         );
       }
 
@@ -93,6 +107,20 @@ export function registerTrackerHooks(
               provider: request.provider,
             });
             return { text: `Bound session ${targetServerId}:${targetAgentId} to goal ${input.goalId}.` };
+          },
+        }),
+        defineAgentTool({
+          name: "goal_track_computation",
+          title: "Monitor Background Computation",
+          description:
+            "Register progress from an independent observer you write for the task's actual existing signals; no business code changes are required. Start the observer and verify its atomic JSON output before registration: taskId matching the unique run id, status running|stalled|completed|failed|canceled, progress 0-100 or null, and optional message. progressPath is a local absolute path; optional pid is the local business process, not the observer. Unknown progress stays null; collection failure must not fabricate business failure. Cannot authorize automatic nudging.",
+          input: computationRegistrationSchema,
+          async execute(input) {
+            const t = await options.getTracker();
+            if (!t) return { isError: true, text: "Goal tracker not ready." };
+            const snap = await t.registerComputation(input, request.agentId);
+            const task = snap.goals.find((goal) => goal.id === input.goalId)?.tasks.find((item) => item.id === input.id);
+            return { text: `Monitoring computation ${input.id}: ${task?.status ?? "registered"}, progress ${task?.progress ?? "unknown"}%. Auto-nudge follows the user's separate goal setting.` };
           },
         }),
         defineAgentTool({

@@ -19,6 +19,7 @@ import { FleetBridge, type PaseoApi } from "./server/fleet.ts";
 import { registerTrackerHooks } from "./server/hooks.ts";
 import { openGoalStore, type GoalStore } from "./server/store.ts";
 import { GoalTrackerEngine } from "./server/tracker.ts";
+import { createPollingTask } from "./server/computation-monitor.ts";
 
 const SYNC_INTERVAL_MS = 12_000;
 
@@ -67,9 +68,18 @@ export default function contribute(server: PluginServerContext) {
     return inst;
   };
 
+  const logPollingError = (error: unknown) => {
+    console.error(`Goal tracker polling failed: ${error instanceof Error ? error.message : String(error)}`);
+  };
+  const syncFleet = createPollingTask(async () => {
+    if (!disposed && tracker && cachedPaseo) await tracker.syncFleet(cachedPaseo);
+  }, logPollingError);
+  const pollComputations = createPollingTask(async () => {
+    if (!disposed && tracker) await tracker.pollComputations();
+  }, logPollingError);
   const timer = setInterval(() => {
-    if (disposed || !cachedPaseo || !tracker) return;
-    void tracker.syncFleet(cachedPaseo).catch(() => undefined);
+    syncFleet();
+    pollComputations();
   }, SYNC_INTERVAL_MS);
 
   const unregisterHooks = registerTrackerHooks(server, {

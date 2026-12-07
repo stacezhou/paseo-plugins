@@ -26,6 +26,8 @@ describe("GoalStore", () => {
           keyResults: [],
           parentId: null,
           dependencies: [],
+          tasks: [],
+          taskAutoNudge: false,
           sessions: [
             {
               serverId: "srv-mac",
@@ -102,6 +104,8 @@ describe("GoalStore", () => {
         assert.equal(goals.length, 1);
         assert.equal(goals[0].priority, "P2");
         assert.equal(goals[0].title, "Existing goal");
+        assert.deepEqual(goals[0].tasks, []);
+        assert.equal(goals[0].taskAutoNudge, false);
         await store.write(goals);
         assert.equal((await store.read())[0].priority, "P2");
         assert.equal((await readdir(dir)).some((f) => f.startsWith("goals.json.old.")), false);

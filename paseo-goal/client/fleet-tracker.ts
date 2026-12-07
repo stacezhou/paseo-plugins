@@ -1,0 +1,87 @@
+import { useMemo, useState, useSyncExternalStore } from "react";
+import type { z } from "zod";
+import {
+  approveSessionPermission, archiveGoal, bindSession, dispatchGoalSession, patchGoal,
+  refreshSessions, removeGoal, resumeGoalSession, saveGoal, unbindSession,
+  type GoalInput, type GoalPatch, type TrackerSnapshot,
+} from "../shared/contracts.ts";
+import { fleetStore, goalOwner, localGoalInput, mergeFleet, type FleetStore } from "./fleet-store.ts";
+
+export function createFleetGoalActions(store: FleetStore, defaultHostId: string, hostFilter: string | null, track: (work: () => Promise<TrackerSnapshot>) => Promise<TrackerSnapshot> = (work) => work()) {
+  const hosts = store.read();
+  const createHostId = hostFilter ?? defaultHostId;
+
+  const run = async (hostId: string, work: (client: ReturnType<FleetStore["requireHost"]>["client"]) => Promise<TrackerSnapshot>) => {
+    const { client } = store.requireHost(hostId);
+    return track(async () => {
+      const next = await work(client);
+      store.apply(hostId, client, next);
+      return next;
+    });
+  };
+
+  const ownerHost = (key: string) => goalOwner(key).hostId;
+  return {
+    createHostId,
+    saveGoal: (input: GoalInput) => {
+      const hostId = input.id ? ownerHost(input.id) : input.parentId ? ownerHost(input.parentId) : createHostId;
+      return run(hostId, (client) => client.rpc(saveGoal, localGoalInput(input, hostId)));
+    },
+    patchGoal: (input: GoalPatch) => run(ownerHost(input.id), (client) => client.rpc(patchGoal, localGoalInput(input, ownerHost(input.id)))),
+    archiveGoal: (key: string, archived: boolean) => {
+      const { hostId, id } = goalOwner(key);
+      return run(hostId, (client) => client.rpc(archiveGoal, { id, archived }));
+    },
+    removeGoal: (key: string, cascade = false) => {
+      const { hostId, id } = goalOwner(key);
+      return run(hostId, (client) => client.rpc(removeGoal, { id, cascade }));
+    },
+    bindSession: (input: z.input<typeof bindSession.input>) => {
+      const { hostId, id } = goalOwner(input.goalId);
+      return run(hostId, (client) => client.rpc(bindSession, { ...input, goalId: id }));
+    },
+    unbindSession: (key: string, agentId: string, serverId?: string) => {
+      const { hostId, id } = goalOwner(key);
+      return run(hostId, (client) => client.rpc(unbindSession, { goalId: id, agentId, serverId }));
+    },
+    approvePermission: (key: string, serverId: string, agentId: string, requestId?: string) => {
+      return run(ownerHost(key), (client) => client.rpc(approveSessionPermission, { serverId, agentId, requestId }));
+    },
+    resumeSession: (key: string, serverId: string, agentId: string, prompt?: string) => {
+      const { hostId, id } = goalOwner(key);
+      return run(hostId, (client) => client.rpc(resumeGoalSession, { goalId: id, serverId, agentId, prompt }));
+    },
+    dispatchSession: (input: { goalId: string; serverId?: string }) => {
+      const { hostId, id } = goalOwner(input.goalId);
+      return run(hostId, (client) => client.rpc(dispatchGoalSession, { ...input, goalId: id }));
+    },
+    refreshSessions: async () => {
+      const results = await Promise.allSettled(hosts.filter((h) => h.client && (!hostFilter || h.hostId === hostFilter))
+        .map((h) => run(h.hostId, (client) => client.rpc(refreshSessions, {}))));
+      const failed = results.find((r) => r.status === "rejected");
+      if (failed?.status === "rejected") throw failed.reason;
+    },
+  };
+}
+
+export function useFleetGoalTracker(defaultHostId: string, hostFilter: string | null) {
+  const hosts = useSyncExternalStore(fleetStore.subscribe, fleetStore.read, fleetStore.read);
+  const snapshot = useMemo(() => mergeFleet(hosts, hostFilter), [hosts, hostFilter]);
+  const [pending, setPending] = useState(0);
+  const track = async (work: () => Promise<TrackerSnapshot>) => {
+    setPending((n) => n + 1);
+    try {
+      return await work();
+    } finally {
+      setPending((n) => n - 1);
+    }
+  };
+  return {
+    ...createFleetGoalActions(fleetStore, defaultHostId, hostFilter, track),
+    hosts,
+    snapshot,
+    busy: pending > 0,
+    loading: !snapshot && !hosts.some((h) => h.error && (!hostFilter || h.hostId === hostFilter)),
+    error: snapshot?.error ?? hosts.filter((h) => h.error && (!hostFilter || h.hostId === hostFilter)).map((h) => `${h.label}: ${h.error}`).join("；"),
+  };
+}

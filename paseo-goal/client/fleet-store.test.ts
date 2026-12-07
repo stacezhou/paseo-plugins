@@ -1,0 +1,154 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import { goalSchema, liveSessionSchema, trackerSnapshotSchema } from "../shared/contracts.ts";
+import { evaluateGoalRadar } from "../shared/health.ts";
+import { FleetStore, goalKey, goalOwner, localGoalInput, mergeFleet, scopeSnapshot, type TrackerHost } from "./fleet-store.ts";
+import { openGoalSession } from "./session-navigation.ts";
+import { createFleetGoalActions } from "./fleet-tracker.ts";
+
+const client = () => ({ rpc: async () => { throw new Error("unexpected RPC"); } }) satisfies NonNullable<TrackerHost["client"]>;
+const snapshot = (title = "Root") => trackerSnapshotSchema.parse({
+  selfHostId: "local",
+  selfHostLabel: "Local",
+  hosts: [{ serverId: "local", label: "Local", self: true }],
+  goals: [
+    goalSchema.parse({ id: "root", title, createdAt: "2026-12-07", updatedAt: "2026-12-07" }),
+    goalSchema.parse({ id: "child", title: "Child", parentId: "root", dependencies: ["root"], createdAt: "2026-12-07", updatedAt: "2026-12-07" }),
+  ],
+  liveSessions: {},
+});
+
+describe("multi-host goals", () => {
+  it("shows every host by default and isolates colliding goal IDs, trees and dependencies", () => {
+    const store = new FleetStore();
+    store.register("A", "Host A", client()).update(snapshot("A root"));
+    store.register("B", "Host B", client()).update(snapshot("B root"));
+    const all = mergeFleet(store.read(), null)!;
+    assert.equal(all.goals.length, 4);
+    assert.equal(new Set(all.goals.map((g) => g.id)).size, 4);
+    assert.equal(all.goals[3].parentId, goalKey("B", "root"));
+    assert.deepEqual(all.goals[3].dependencies, [goalKey("B", "root")]);
+    const filtered = mergeFleet(store.read(), "B")!;
+    assert.equal(filtered.goals.length, 2);
+    assert.ok(filtered.goals.every((g) => goalOwner(g.id).hostId === "B"));
+    assert.equal(mergeFleet(store.read(), null)?.goals.length, 4);
+  });
+
+  it("converts editing and creation relationships back to owner-local IDs", () => {
+    const input = { id: goalKey("B", "child"), parentId: goalKey("B", "root"), dependencies: [goalKey("B", "root")], title: "Edit" };
+    assert.deepEqual(localGoalInput(input, "B"), { id: "child", parentId: "root", dependencies: ["root"], title: "Edit" });
+    assert.deepEqual(localGoalInput({ id: goalKey("B", "child"), parentId: null, dependencies: [] }, "B"), { id: "child", parentId: null, dependencies: [] });
+    assert.deepEqual(localGoalInput({ title: "New", description: "", parentId: goalKey("B", "root") }, "B"), { title: "New", description: "", parentId: "root" });
+    assert.throws(() => localGoalInput({ ...input, parentId: goalKey("A", "root") }, "B"), /同一主机/);
+    assert.throws(() => localGoalInput({ ...input, dependencies: [goalKey("A", "root")] }, "B"), /同一主机/);
+  });
+
+  it("normalizes local session references including recovery actions on remote owners", () => {
+    const raw = snapshot();
+    raw.goals[0].sessions = [{ serverId: "local", hostLabel: "B", agentId: "agent", workspaceId: null, workspaceName: null, title: "Agent", provider: "codex", role: "primary", boundAt: "2026-12-07" }];
+    raw.goals[0].recovery.pendingCheck = { reason: "session_failed", sessionKey: "local:agent", sessionTitle: "Agent", summary: "Failed", at: "2026-12-07" };
+    raw.liveSessions["local:agent"] = liveSessionSchema.parse({ key: "local:agent", serverId: "local", agentId: "agent", status: "idle", parentSessionKey: "local:parent" });
+    const scoped = scopeSnapshot("B", raw);
+    assert.equal(scoped.goals[0].sessions[0].serverId, "B");
+    assert.equal(scoped.liveSessions["B:agent"].parentSessionKey, "B:parent");
+    const radar = evaluateGoalRadar(scoped.goals, scoped.liveSessions, Date.parse("2026-12-07"));
+    assert.equal(radar.get(goalKey("B", "root"))?.decision?.serverId, "B");
+    assert.equal(raw.goals[0].sessions[0].serverId, "local", "source snapshot stays local");
+  });
+
+  it("keeps mutation results after errors, retires old registrations, and rejects offline writes", () => {
+    const store = new FleetStore();
+    const firstClient = client();
+    const first = store.register("B", "Host B", firstClient);
+    first.update(snapshot("Old"));
+    store.apply("B", firstClient, snapshot("Edited"));
+    first.fail(new Error("Transient"));
+    assert.equal(store.read()[0].snapshot?.goals[0].title, "Edited");
+    first.dispose();
+    assert.equal(store.read()[0].snapshot?.goals[0].title, "Edited");
+    assert.throws(() => store.requireHost("B"), /离线/);
+    const nextClient = client();
+    const replacement = store.register("B", "Host B", nextClient);
+    replacement.update(snapshot("Reconnected"));
+    first.update(snapshot("Stale subscription"));
+    first.dispose();
+    store.apply("B", firstClient, snapshot("Stale RPC"));
+    assert.equal(store.requireHost("B").client, nextClient);
+    assert.equal(store.read()[0].snapshot?.goals[0].title, "Reconnected");
+  });
+
+  it("retains other hosts when one host fails and marks disconnected telemetry offline", () => {
+    const store = new FleetStore();
+    store.register("A", "Host A", client()).update(snapshot());
+    const b = store.register("B", "Host B", client());
+    const raw = snapshot();
+    raw.liveSessions["local:agent"] = liveSessionSchema.parse({ key: "local:agent", serverId: "local", agentId: "agent", status: "running" });
+    b.update(raw);
+    b.dispose();
+    const all = mergeFleet(store.read(), null)!;
+    assert.equal(all.goals.length, 4);
+    assert.equal(all.liveSessions["B:agent"].hostOnline, false);
+    assert.match(all.error!, /Host B.*离线/);
+    assert.equal(mergeFleet(store.read(), "A")?.error, null);
+  });
+
+  it("does not change row ordering when a host publishes a new snapshot", () => {
+    const store = new FleetStore();
+    const a = store.register("A", "A", client());
+    store.register("B", "B", client()).update(snapshot());
+    a.update(snapshot());
+    assert.deepEqual(store.read().map((h) => h.hostId), ["A", "B"]);
+  });
+
+  it("routes all goal actions to their owner and sends only local IDs over RPC", async () => {
+    const store = new FleetStore();
+    const calls: Array<{ hostId: string; method: string; input: unknown }> = [];
+    for (const hostId of ["A", "B"]) {
+      const hostClient = {
+        rpc: (async (contract: { name: string }, input: unknown) => {
+          calls.push({ hostId, method: contract.name, input });
+          return snapshot();
+        }) as NonNullable<TrackerHost["client"]>["rpc"],
+      };
+      store.register(hostId, hostId, hostClient).update(snapshot());
+    }
+    const actions = createFleetGoalActions(store, "A", null);
+    const key = goalKey("B", "child");
+    await actions.saveGoal({ title: "New root", description: "" });
+    await createFleetGoalActions(store, "A", "B").saveGoal({ title: "Filtered root", description: "" });
+    await actions.saveGoal({ title: "Subgoal", description: "", parentId: key });
+    await actions.patchGoal({ id: key, title: "Edited", dependencies: [goalKey("B", "root")] });
+    await actions.archiveGoal(key, true);
+    await actions.removeGoal(key, true);
+    await actions.bindSession({ goalId: key, serverId: "C", agentId: "session" });
+    await actions.unbindSession(key, "session", "C");
+    await actions.approvePermission(key, "C", "session", "permission");
+    await actions.resumeSession(key, "C", "session", "Continue");
+    await actions.dispatchSession({ goalId: key, serverId: "C" });
+    assert.equal(calls[0].hostId, "A");
+    assert.ok(calls.slice(1).every((call) => call.hostId === "B"));
+    assert.deepEqual(calls[2].input, { title: "Subgoal", description: "", parentId: "child" });
+    assert.deepEqual(calls[3].input, { id: "child", title: "Edited", dependencies: ["root"] });
+    assert.deepEqual(calls[8].input, { serverId: "C", agentId: "session", requestId: "permission" });
+    assert.deepEqual(calls[10].input, { goalId: "child", serverId: "C" });
+    assert.equal(store.read()[1].snapshot?.goals[0].id, goalKey("B", "root"));
+    await actions.refreshSessions();
+    assert.deepEqual(calls.slice(-2).map((call) => call.hostId), ["A", "B"]);
+    await createFleetGoalActions(store, "A", "B").refreshSessions();
+    assert.equal(calls.at(-1)?.hostId, "B");
+  });
+});
+
+describe("goal session navigation", () => {
+  it("preserves sidebar filters while retaining the destination host", () => {
+    const calls: unknown[] = [];
+    const navigation = { openAgent: (input: unknown) => calls.push(input), openWorkspace: () => {} };
+    openGoalSession(navigation, "remote-B", "agent");
+    openGoalSession(navigation, "local", "local-agent");
+    openGoalSession(undefined, "remote-B", "agent");
+    assert.deepEqual(calls, [
+      { agentId: "agent", serverId: "remote-B" },
+      { agentId: "local-agent", serverId: undefined },
+    ]);
+  });
+});

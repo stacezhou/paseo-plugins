@@ -1,12 +1,13 @@
 import { Text, View } from "react-native";
 import type { PluginAgentPanelProps, PluginClientContext, PluginSidebarItemProps } from "@getpaseo/plugin/client";
 import { SidebarRow } from "@getpaseo/plugin/client/ui";
-import { subscribeTracker } from "./shared/contracts";
+import { getSnapshot, subscribeTracker } from "./shared/contracts";
 import { evaluateGoalRadar } from "./shared/health";
 import { AgentGoalPanel } from "./client/agent-goal-panel";
 import { clearTrackerSnapshot, setTrackerSnapshot, useSharedTrackerSnapshot } from "./client/goal-store";
 import { GoalsScreen } from "./client/goals-screen";
 import { GoalWorkspaceBadge } from "./client/workspace-badge";
+import { fleetStore } from "./client/fleet-store";
 
 function CountTag({ count, color, bg }: { count: number; color: string; bg: string }) {
   if (count <= 0) return null;
@@ -48,8 +49,38 @@ function GoalsSidebarItem({ currentScreen, openScreen, theme }: PluginSidebarIte
 }
 
 export default function contribute(client: PluginClientContext) {
+  let stopped = false;
+  let fleetHost: ReturnType<typeof fleetStore.register> | undefined;
+  let discoveryFailed = false;
+  let snapshotRevision = 0;
+  let latestSnapshot: Parameters<typeof setTrackerSnapshot>[0] = null;
+  void client.paseo.hosts.list().then(({ self }) => {
+    if (stopped) return;
+    fleetHost = fleetStore.register(self.serverId, self.label, client);
+    if (latestSnapshot) fleetHost.update(latestSnapshot);
+    const requestRevision = snapshotRevision;
+    void client.rpc(getSnapshot, {}).then((snapshot) => {
+      if (stopped || requestRevision !== snapshotRevision) return;
+      setTrackerSnapshot(snapshot);
+      fleetHost?.update(snapshot);
+    }).catch((error) => fleetHost?.fail(error));
+  }).catch(() => {
+    discoveryFailed = true;
+    // A subscription can still identify its installation if host discovery fails.
+    if (!stopped && latestSnapshot && !fleetHost) {
+      fleetHost = fleetStore.register(latestSnapshot.selfHostId, latestSnapshot.selfHostLabel, client);
+      fleetHost.update(latestSnapshot);
+    }
+  });
   const subscription = client.subscribe(subscribeTracker, {}, (snapshot) => {
+    if (stopped) return;
+    snapshotRevision += 1;
+    latestSnapshot = snapshot;
     setTrackerSnapshot(snapshot);
+    if (discoveryFailed && !fleetHost) {
+      fleetHost = fleetStore.register(snapshot.selfHostId, snapshot.selfHostLabel, client);
+    }
+    fleetHost?.update(snapshot);
   });
 
   const BoundAgentPanel = (props: PluginAgentPanelProps) => (
@@ -75,6 +106,8 @@ export default function contribute(client: PluginClientContext) {
   });
 
   return () => {
+    stopped = true;
+    fleetHost?.dispose();
     removeBadge();
     removeAgentPanel();
     removeSidebar();

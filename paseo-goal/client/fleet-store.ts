@@ -1,0 +1,156 @@
+import type { PluginClientContext } from "@getpaseo/plugin/client";
+import type { Goal, GoalInput, GoalPatch, TrackerSnapshot } from "../shared/contracts.ts";
+
+export const goalKey = (hostId: string, id: string): string => JSON.stringify([hostId, id]);
+
+export function goalOwner(key: string): { hostId: string; id: string } {
+  const [hostId, id] = JSON.parse(key) as [string, string];
+  return { hostId, id };
+}
+
+function localGoalId(key: string, hostId: string): string {
+  const owner = goalOwner(key);
+  if (owner.hostId !== hostId) throw new Error("父目标和依赖必须属于同一主机。");
+  return owner.id;
+}
+
+export function localGoalInput<T extends GoalInput | GoalPatch>(input: T, hostId: string): T {
+  return {
+    ...input,
+    ...(input.id ? { id: localGoalId(input.id, hostId) } : {}),
+    ...(input.parentId ? { parentId: localGoalId(input.parentId, hostId) } : {}),
+    ...(input.dependencies ? { dependencies: input.dependencies.map((id) => localGoalId(id, hostId)) } : {}),
+  };
+}
+
+export function scopeSnapshot(hostId: string, snapshot: TrackerSnapshot): TrackerSnapshot {
+  const sessionHost = (id: string) => id === "local" ? hostId : id;
+  const sessionKey = (key: string) => key.startsWith("local:") ? `${hostId}:${key.slice(6)}` : key;
+  return {
+    ...snapshot,
+    selfHostId: hostId,
+    hosts: snapshot.hosts.map((h) => ({ ...h, serverId: sessionHost(h.serverId) })),
+    goals: snapshot.goals.map((g): Goal => ({
+      ...g,
+      id: goalKey(hostId, g.id),
+      parentId: g.parentId ? goalKey(hostId, g.parentId) : null,
+      dependencies: g.dependencies.map((id) => goalKey(hostId, id)),
+      sessions: g.sessions.map((s) => ({ ...s, serverId: sessionHost(s.serverId) })),
+      origin: {
+        ...g.origin,
+        ...(g.origin.sourceSessionKey ? { sourceSessionKey: sessionKey(g.origin.sourceSessionKey) } : {}),
+        ...(g.origin.createdBySessionKey ? { createdBySessionKey: sessionKey(g.origin.createdBySessionKey) } : {}),
+      },
+      recovery: {
+        ...g.recovery,
+        pendingCheck: g.recovery.pendingCheck ? { ...g.recovery.pendingCheck, sessionKey: sessionKey(g.recovery.pendingCheck.sessionKey) } : null,
+      },
+    })),
+    liveSessions: Object.fromEntries(Object.values(snapshot.liveSessions).map((s) => {
+      const serverId = sessionHost(s.serverId);
+      const key = `${serverId}:${s.agentId}`;
+      return [key, { ...s, key, serverId, parentSessionKey: s.parentSessionKey ? sessionKey(s.parentSessionKey) : null }];
+    })),
+  };
+}
+
+export interface TrackerHost {
+  hostId: string;
+  label: string;
+  client: Pick<PluginClientContext, "rpc"> | null;
+  snapshot: TrackerSnapshot | null;
+  error: string | null;
+}
+
+export class FleetStore {
+  private hosts: readonly TrackerHost[] = [];
+  private listeners = new Set<() => void>();
+  private registrations = new Map<string, symbol>();
+
+  read = (): readonly TrackerHost[] => this.hosts;
+  subscribe = (listener: () => void): (() => void) => {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  };
+
+  register(hostId: string, label: string, client: TrackerHost["client"]) {
+    const token = Symbol();
+    this.registrations.set(hostId, token);
+    const previous = this.hosts.find((h) => h.hostId === hostId);
+    let current: TrackerHost = { hostId, label, client, snapshot: previous?.snapshot ?? null, error: null };
+    const publish = () => {
+      this.hosts = this.hosts.some((h) => h.hostId === hostId)
+        ? this.hosts.map((h) => h.hostId === hostId ? current : h)
+        : [...this.hosts, current];
+      for (const listener of this.listeners) listener();
+    };
+    const active = () => this.registrations.get(hostId) === token;
+    publish();
+    return {
+      update: (snapshot: TrackerSnapshot) => {
+        if (!active()) return;
+        current = { ...current, snapshot: scopeSnapshot(hostId, snapshot), error: snapshot.error };
+        publish();
+      },
+      fail: (error: unknown) => {
+        if (!active()) return;
+        current = { ...this.hosts.find((h) => h.hostId === hostId)!, error: error instanceof Error ? error.message : String(error) };
+        publish();
+      },
+      dispose: () => {
+        if (!active()) return;
+        this.registrations.delete(hostId);
+        current = { ...this.hosts.find((h) => h.hostId === hostId)!, client: null, error: "主机离线" };
+        publish();
+      },
+    };
+  }
+
+  requireHost(hostId: string): TrackerHost & { client: NonNullable<TrackerHost["client"]> } {
+    const host = this.hosts.find((h) => h.hostId === hostId);
+    if (!host?.client) throw new Error(`目标主机 ${host?.label ?? hostId} 当前离线。`);
+    return host as TrackerHost & { client: NonNullable<TrackerHost["client"]> };
+  }
+
+  apply(hostId: string, client: TrackerHost["client"], snapshot: TrackerSnapshot): void {
+    const host = this.hosts.find((h) => h.hostId === hostId);
+    if (host?.client !== client) return;
+    this.hosts = this.hosts.map((h) => h === host ? { ...h, snapshot: scopeSnapshot(hostId, snapshot), error: snapshot.error } : h);
+    for (const listener of this.listeners) listener();
+  }
+}
+
+// Paseo evaluates one client bundle per installation. Share only the fleet directory;
+// each entry retains its own installation's RPC capability and lifetime.
+const FLEET = Symbol.for("paseo-goal.fleet.v1");
+const globalFleet = globalThis as unknown as Record<symbol, FleetStore | undefined>;
+export const fleetStore = globalFleet[FLEET] ?? (globalFleet[FLEET] = new FleetStore());
+
+export function mergeFleet(hosts: readonly TrackerHost[], hostId: string | null): TrackerSnapshot | null {
+  const selected = hosts.filter((h) => !hostId || h.hostId === hostId);
+  const snapshots = selected.flatMap((h) => h.snapshot ? [{ host: h, snapshot: h.snapshot }] : []);
+  if (snapshots.length === 0) return null;
+  const liveSessions: TrackerSnapshot["liveSessions"] = {};
+  const directory = new Map<string, TrackerSnapshot["hosts"][number]>();
+  for (const { host, snapshot } of snapshots) {
+    for (const h of snapshot.hosts) directory.set(h.serverId, { ...h, self: false });
+    for (const [key, live] of Object.entries(snapshot.liveSessions)) {
+      // Prefer an online session and its own host's telemetry over another hub's copy.
+      const next = { ...live, hostOnline: Boolean(host.client) && live.hostOnline };
+      if (!liveSessions[key] || (!liveSessions[key].hostOnline && next.hostOnline) || (next.hostOnline && live.serverId === host.hostId)) {
+        liveSessions[key] = next;
+      }
+    }
+  }
+  for (const host of hosts) {
+    directory.set(host.hostId, { serverId: host.hostId, label: host.label, self: false, status: host.client ? "online" : "offline" });
+  }
+  return {
+    selfHostId: hostId ?? snapshots[0].host.hostId,
+    selfHostLabel: selected[0]?.label ?? "",
+    hosts: [...directory.values()],
+    goals: snapshots.flatMap(({ snapshot }) => snapshot.goals),
+    liveSessions,
+    error: selected.filter((h) => h.error).map((h) => `${h.label}: ${h.error}`).join("；") || null,
+  };
+}

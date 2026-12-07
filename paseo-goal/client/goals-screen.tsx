@@ -19,7 +19,10 @@ import {
   type GoalHealth,
 } from "../shared/health";
 import { GoalDetail } from "./goal-detail";
-import { useGoalTracker, useLiveClock } from "./goal-store";
+import { useLiveClock } from "./goal-store";
+import { useFleetGoalTracker } from "./fleet-tracker";
+import { goalKey, goalOwner } from "./fleet-store";
+import { openGoalSession } from "./session-navigation";
 import { ActionBtn, LiveDot, MONO_FONT, PaceBar, StatusRing, TreeGuides } from "./primitives";
 import {
   buildPalette,
@@ -36,12 +39,13 @@ import {
 type FilterTab = "all" | "blocker" | "risk" | "on_track" | "todo" | "archived";
 type MainView = "tree" | "timeline";
 
-export function GoalsScreen({ theme, layout, navigation, params }: PluginScreenProps) {
+export function GoalsScreen({ theme, layout, navigation, params, host }: PluginScreenProps) {
   const colors = theme.colors;
   const palette = useMemo(() => buildPalette(colors), [colors]);
   const toast = useToast();
   const { width } = useWindowDimensions();
   const isCompact = layout.compact || width < 920;
+  const [hostFilter, setHostFilter] = useState<string | null>(null);
 
   const {
     snapshot,
@@ -58,12 +62,14 @@ export function GoalsScreen({ theme, layout, navigation, params }: PluginScreenP
     resumeSession,
     dispatchSession,
     refreshSessions,
-  } = useGoalTracker();
+    hosts: trackerHosts,
+    createHostId,
+  } = useFleetGoalTracker(host.id, hostFilter);
 
   const goals = snapshot?.goals ?? [];
   const liveSessions = snapshot?.liveSessions ?? {};
   const hosts = snapshot?.hosts ?? [];
-  const selfHostId = snapshot?.selfHostId ?? "local";
+  const selfHostId = hostFilter ?? host.id;
 
   const hasAnyRunning = useMemo(
     () => Object.values(liveSessions).some((s) => s.hostOnline && (s.status === "running" || s.status === "initializing")),
@@ -73,7 +79,7 @@ export function GoalsScreen({ theme, layout, navigation, params }: PluginScreenP
 
   const [filter, setFilter] = useState<FilterTab>("all");
   const [view, setView] = useState<MainView>("tree");
-  const [selectedId, setSelectedId] = useState<string | null>(params?.goalId ?? null);
+  const [selectedId, setSelectedId] = useState<string | null>(params?.goalId ? goalKey(host.id, params.goalId) : null);
   const [focusRootId, setFocusRootId] = useState<string | null>(null);
   const [inspectorOpen, setInspectorOpen] = useState(true);
   const [deckExpanded, setDeckExpanded] = useState(true);
@@ -84,15 +90,20 @@ export function GoalsScreen({ theme, layout, navigation, params }: PluginScreenP
 
   useEffect(() => {
     if (params?.goalId) {
-      setSelectedId(params.goalId);
+      setSelectedId(goalKey(host.id, params.goalId));
       setInspectorOpen(true);
     }
-  }, [params?.goalId]);
+  }, [params?.goalId, host.id]);
 
   const radar = useMemo(() => evaluateGoalRadar(goals, liveSessions, nowMs), [goals, liveSessions, nowMs]);
 
   // Auto-select first visible goal on desktop when selection becomes invalid
   useEffect(() => {
+    if (loading) return;
+    if (selectedId) {
+      const targetHost = trackerHosts.find((h) => h.hostId === goalOwner(selectedId).hostId);
+      if (!targetHost || (!targetHost.snapshot && !targetHost.error)) return;
+    }
     if (selectedId && goals.some((g) => g.id === selectedId)) return;
     if (!isCompact) {
       const first = goals.find((g) => !g.archivedAt) ?? goals[0] ?? null;
@@ -100,9 +111,14 @@ export function GoalsScreen({ theme, layout, navigation, params }: PluginScreenP
     } else {
       setSelectedId(null);
     }
-  }, [goals, selectedId, isCompact]);
+  }, [goals, selectedId, isCompact, loading, trackerHosts]);
 
   const selectedGoal = useMemo(() => goals.find((g) => g.id === selectedId) ?? null, [goals, selectedId]);
+  const selectedHostId = selectedGoal ? goalOwner(selectedGoal.id).hostId : selfHostId;
+  const selectedHostSnapshot = trackerHosts.find((h) => h.hostId === selectedHostId)?.snapshot;
+  const selectedHostGoals = useMemo(() => goals.filter((g) => goalOwner(g.id).hostId === selectedHostId), [goals, selectedHostId]);
+  const goalHostLabel = (g: Goal) => trackerHosts.find((h) => h.hostId === goalOwner(g.id).hostId)?.label ?? goalOwner(g.id).hostId;
+  const createHostLabel = trackerHosts.find((h) => h.hostId === (focusRootId ? goalOwner(focusRootId).hostId : createHostId))?.label ?? host.label;
 
   // Highlight selected goal's direct prerequisites (amber) and downstream unlocked goals (accent)
   const selectedUpSet = useMemo(() => new Set(selectedGoal?.dependencies ?? []), [selectedGoal]);
@@ -193,11 +209,7 @@ export function GoalsScreen({ theme, layout, navigation, params }: PluginScreenP
   };
 
   const openSession = (serverId: string, agentId: string) => {
-    navigation?.openAgent({
-      agentId,
-      serverId: serverId && serverId !== "local" ? serverId : undefined,
-      focusHost: true,
-    });
+    openGoalSession(navigation, serverId, agentId);
   };
 
   const selectGoal = (id: string) => {
@@ -347,11 +359,11 @@ export function GoalsScreen({ theme, layout, navigation, params }: PluginScreenP
       <View style={{ flex: 1, backgroundColor: palette.canvas }}>
         <GoalDetail
           goal={selectedGoal}
-          allGoals={goals}
+          allGoals={selectedHostGoals}
           radar={radar}
-          liveSessions={liveSessions}
-          hosts={hosts}
-          selfHostId={selfHostId}
+          liveSessions={selectedHostSnapshot?.liveSessions ?? {}}
+          hosts={selectedHostSnapshot?.hosts ?? []}
+          selfHostId={selectedHostId}
           nowMs={nowMs}
           busy={busy}
           compact
@@ -369,7 +381,7 @@ export function GoalsScreen({ theme, layout, navigation, params }: PluginScreenP
           onAddSubGoal={(pid, title) => handleAction(() => saveGoal({ title, description: "", parentId: pid }), "已拆解子目标")}
           onBindSession={(inp) => handleAction(() => bindSession(inp), "已绑定会话")}
           onUnbindSession={(gid, aid, sid) => handleAction(() => unbindSession(gid, aid, sid), "已解绑会话")}
-          onApprovePermission={(sid, aid, reqId) => handleAction(() => approvePermission(sid, aid, reqId), "已批准权限")}
+          onApprovePermission={(sid, aid, reqId) => handleAction(() => approvePermission(selectedGoal.id, sid, aid, reqId), "已批准权限")}
           onResumeSession={(gid, sid, aid, prompt) => handleAction(() => resumeSession(gid, sid, aid, prompt), "已发送恢复推进指令")}
           onDispatchSession={(gid, sid) => handleAction(() => dispatchSession({ goalId: gid, serverId: sid }), "已派发新会话")}
           onOpenSession={navigation ? openSession : undefined}
@@ -540,6 +552,28 @@ export function GoalsScreen({ theme, layout, navigation, params }: PluginScreenP
 
   return (
     <View style={{ flex: 1, backgroundColor: palette.canvas }}>
+      <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6, paddingHorizontal: 18, paddingVertical: 8, backgroundColor: palette.surface, borderBottomWidth: hairline(), borderBottomColor: palette.border }}>
+        <Text style={{ fontSize: 11, color: colors.foregroundMuted }}>主机</Text>
+        {[{ hostId: null, label: "全部主机", client: true }, ...trackerHosts].map((h) => (
+          <Pressable
+            key={h.hostId ?? "all"}
+            accessibilityRole="button"
+            accessibilityState={{ selected: hostFilter === h.hostId }}
+            onPress={() => {
+              setHostFilter(h.hostId);
+              setFocusRootId(null);
+              setSelectedId(null);
+              if (isCompact) setInspectorOpen(false);
+            }}
+            style={{ paddingHorizontal: 9, paddingVertical: 4, borderRadius: 7, backgroundColor: hostFilter === h.hostId ? palette.selected : "transparent" }}
+          >
+            <Text style={{ fontSize: 12, color: hostFilter === h.hostId ? colors.accent : colors.foregroundMuted }}>
+              {h.label}{!h.client ? " · 离线" : ""}
+            </Text>
+          </Pressable>
+        ))}
+        <Text style={{ fontSize: 11, color: colors.foregroundMuted, marginLeft: "auto" }}>新目标保存到 {createHostLabel}</Text>
+      </View>
       {/* 1. Top Health Pulse Header */}
       <View
         style={{
@@ -861,7 +895,7 @@ export function GoalsScreen({ theme, layout, navigation, params }: PluginScreenP
                             colors={colors}
                             palette={palette}
                             onPress={() =>
-                              void handleAction(() => approvePermission(decision.serverId!, decision.agentId!, decision.requestId ?? undefined), "已放行权限")
+                              void handleAction(() => approvePermission(g.id, decision.serverId!, decision.agentId!, decision.requestId ?? undefined), "已放行权限")
                             }
                           />
                           {navigation ? (
@@ -1138,6 +1172,9 @@ export function GoalsScreen({ theme, layout, navigation, params }: PluginScreenP
                               >
                                 {g.title}
                               </Text>
+                              {!hostFilter && trackerHosts.length > 1 ? (
+                                <Text numberOfLines={1} style={{ fontSize: 10, color: colors.foregroundMuted, maxWidth: 110 }}>@{goalHostLabel(g)}</Text>
+                              ) : null}
                               {info.childTotal > 0 ? (
                                 <View
                                   style={{
@@ -1249,7 +1286,7 @@ export function GoalsScreen({ theme, layout, navigation, params }: PluginScreenP
                           {g.title}
                         </Text>
                         <Text numberOfLines={1} style={{ fontSize: 10, color: healthColor(info.level, colors) }}>
-                          {info.verdictText}
+                          {!hostFilter && trackerHosts.length > 1 ? `@${goalHostLabel(g)} · ` : ""}{info.verdictText}
                         </Text>
                       </View>
                     </Pressable>
@@ -1389,11 +1426,11 @@ export function GoalsScreen({ theme, layout, navigation, params }: PluginScreenP
         {!isCompact && inspectorOpen && selectedGoal ? (
           <GoalDetail
             goal={selectedGoal}
-            allGoals={goals}
+            allGoals={selectedHostGoals}
             radar={radar}
-            liveSessions={liveSessions}
-            hosts={hosts}
-            selfHostId={selfHostId}
+            liveSessions={selectedHostSnapshot?.liveSessions ?? {}}
+            hosts={selectedHostSnapshot?.hosts ?? []}
+            selfHostId={selectedHostId}
             nowMs={nowMs}
             busy={busy}
             compact={false}
@@ -1407,7 +1444,7 @@ export function GoalsScreen({ theme, layout, navigation, params }: PluginScreenP
             onAddSubGoal={(pid, title) => handleAction(() => saveGoal({ title, description: "", parentId: pid }), "已拆解子目标")}
             onBindSession={(inp) => handleAction(() => bindSession(inp), "已绑定会话")}
             onUnbindSession={(gid, aid, sid) => handleAction(() => unbindSession(gid, aid, sid), "已解绑会话")}
-            onApprovePermission={(sid, aid, reqId) => handleAction(() => approvePermission(sid, aid, reqId), "已批准权限")}
+            onApprovePermission={(sid, aid, reqId) => handleAction(() => approvePermission(selectedGoal.id, sid, aid, reqId), "已批准权限")}
             onResumeSession={(gid, sid, aid, prompt) => handleAction(() => resumeSession(gid, sid, aid, prompt), "已发送恢复推进指令")}
             onDispatchSession={(gid, sid) => handleAction(() => dispatchSession({ goalId: gid, serverId: sid }), "已派发新会话")}
             onOpenSession={navigation ? openSession : undefined}

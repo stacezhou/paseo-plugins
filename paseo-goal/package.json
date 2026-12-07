@@ -11,7 +11,7 @@
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test": "node --test 'server/**/*.test.ts'",
+    "test": "node --test 'server/**/*.test.ts' 'client/**/*.test.ts'",
     "smoke": "node server/runtime-smoke.mjs"
   },
   "devDependencies": {

@@ -12,6 +12,8 @@ interface ReactFiberNode {
   return?: ReactFiberNode | null;
   child?: ReactFiberNode | null;
   sibling?: ReactFiberNode | null;
+  alternate?: ReactFiberNode | null;
+  stateNode?: { current?: ReactFiberNode } | null;
   ref?: unknown;
   memoizedProps?: Record<string, unknown> | null;
   memoizedState?: ReactHookNode | null;
@@ -30,6 +32,7 @@ interface MessageInputImperativeHandle {
 const MAX_ANCESTOR_STEPS = 80;
 const MAX_SUBTREE_NODES = 1200;
 const MAX_HOOK_STEPS = 2000;
+const MAX_ANCESTOR_CANDIDATES = 2000;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
@@ -178,6 +181,59 @@ export function getReactFiber(element: Element): ReactFiberNode | null {
     }
   }
   return null;
+}
+
+function getCommittedAncestorPath(fiber: ReactFiberNode): ReactFiberNode[] {
+  // DOM nodes keep their original fiber even after React commits its alternate.
+  // Collect both sets of possible ancestors, then follow child links from the
+  // committed root. Return links alone can also be stale after a React bailout.
+  const ancestors = new Set<ReactFiberNode>();
+  const pending = [fiber];
+  let committedRoot: ReactFiberNode | null = null;
+  while (pending.length > 0 && ancestors.size < MAX_ANCESTOR_CANDIDATES) {
+    const node = pending.pop()!;
+    if (ancestors.has(node)) {
+      continue;
+    }
+    ancestors.add(node);
+    if (node.return) {
+      pending.push(node.return);
+    } else if (isRecord(node.stateNode?.current)) {
+      committedRoot = node.stateNode.current;
+    }
+    if (node.alternate) {
+      pending.push(node.alternate);
+    }
+  }
+
+  if (!committedRoot) {
+    // Older integrations may expose only an ancestor chain, without a root.
+    const path: ReactFiberNode[] = [];
+    let node: ReactFiberNode | null | undefined = fiber;
+    while (node && path.length < MAX_ANCESTOR_STEPS) {
+      path.push(node);
+      node = node.return;
+    }
+    return path;
+  }
+
+  const stack = [{ node: committedRoot, path: [committedRoot] }];
+  let visited = 0;
+  while (stack.length > 0 && visited < MAX_SUBTREE_NODES) {
+    const { node, path } = stack.pop()!;
+    if (node === fiber || node === fiber.alternate) {
+      return path.reverse();
+    }
+    let child = node.child;
+    while (child && visited < MAX_SUBTREE_NODES) {
+      visited += 1;
+      if (ancestors.has(child)) {
+        stack.push({ node: child, path: [...path, child] });
+      }
+      child = child.sibling;
+    }
+  }
+  return [];
 }
 
 export function findComposerInputElement(
@@ -345,15 +401,17 @@ export function inspectComposerFromInput(
     return null;
   }
 
-  let current: ReactFiberNode | null | undefined = startFiber;
   let messageInputFiber: ReactFiberNode | null = null;
   let messageInputProps: MessageInputPropsSnapshot | null = null;
   let composerFiber: ReactFiberNode | null = null;
   let inputHandleFromFiber: MessageInputImperativeHandle | null = null;
   let steps = 0;
 
-  while (current && steps < MAX_ANCESTOR_STEPS) {
+  for (const current of getCommittedAncestorPath(startFiber)) {
     steps += 1;
+    if (steps > MAX_ANCESTOR_STEPS) {
+      break;
+    }
     const handleFromRef =
       getImperativeHandleFromRef(current.ref) ??
       getImperativeHandleFromRef(current.memoizedProps?.ref);
@@ -375,7 +433,6 @@ export function inspectComposerFromInput(
         break;
       }
     }
-    current = current.return;
   }
 
   if (!messageInputFiber || !messageInputProps || !messageInputProps.voiceAgentId) {

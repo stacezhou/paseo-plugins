@@ -61,13 +61,15 @@ function getOrCreateManager(): GlobalSteerManager {
   const existing = globalRecord[MANAGER_SYMBOL] as
     | GlobalSteerManager
     | undefined;
-  if (existing) {
+  // Share active installations, but recreate the handler after unload/reload so
+  // it closes over the updated plugin code rather than the previous bundle.
+  if (existing && existing.registrations.size > 0) {
     return existing;
   }
 
   const manager: GlobalSteerManager = {
     registrations: new Set(),
-    inFlightKeys: new Set(),
+    inFlightKeys: existing?.inFlightKeys ?? new Set(),
     attached: false,
     onKeyDown(event: KeyboardEvent) {
       if (typeof document === "undefined") {

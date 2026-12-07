@@ -19,7 +19,7 @@
   ],
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test": "node --experimental-strip-types --test client/steer-queued.test.ts"
+    "test": "node --experimental-strip-types --test client/*.test.ts"
   },
   "devDependencies": {
     "@getpaseo/plugin": "0.18.2",

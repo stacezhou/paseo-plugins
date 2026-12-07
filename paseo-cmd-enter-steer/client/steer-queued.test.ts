@@ -591,6 +591,120 @@ describe("steerAllQueuedMessages", () => {
 });
 
 describe("inspectComposerFromInput (React fiber extraction)", () => {
+  function makeAlternatingComposer() {
+    type Fiber = {
+      return?: Fiber;
+      child?: Fiber;
+      sibling?: Fiber;
+      alternate?: Fiber;
+      stateNode?: { current: Fiber };
+      memoizedProps: Record<string, unknown>;
+      memoizedState?: { memoizedState: unknown; next: null };
+    };
+    const hostQueue = makeHostQueueModel([
+      { id: "current-queued", text: "new queued message", state: "queued" },
+    ]);
+    const oldRoot: Fiber = { memoizedProps: {} };
+    const newRoot: Fiber = { memoizedProps: {} };
+    const root = { current: newRoot };
+    oldRoot.stateNode = newRoot.stateNode = root;
+    oldRoot.alternate = newRoot;
+    newRoot.alternate = oldRoot;
+
+    const oldComposer: Fiber = {
+      return: oldRoot,
+      memoizedProps: { agentId: "agent-1", serverId: "srv-1", onChangeText() {} },
+      memoizedState: { memoizedState: null, next: null },
+    };
+    const newComposer: Fiber = {
+      ...oldComposer,
+      return: newRoot,
+      alternate: oldComposer,
+    };
+    oldComposer.alternate = newComposer;
+    oldRoot.child = oldComposer;
+    newRoot.child = newComposer;
+
+    const oldMessageInput: Fiber = {
+      return: oldComposer,
+      memoizedProps: { ...makeMessageInput({ isAgentRunning: false }) },
+    };
+    const newMessageInput: Fiber = {
+      return: newComposer,
+      memoizedProps: { ...makeMessageInput() },
+      alternate: oldMessageInput,
+    };
+    oldMessageInput.alternate = newMessageInput;
+    oldComposer.child = oldMessageInput;
+    newComposer.child = newMessageInput;
+    // The queue track only exists in the committed render.
+    const queueTrack: Fiber = {
+      return: newComposer,
+      memoizedProps: { agentId: "agent-1", serverId: "srv-1", onRestore() {} },
+      memoizedState: { memoizedState: [hostQueue.model, []], next: null },
+    };
+    newMessageInput.sibling = queueTrack;
+
+    const oldInput: Fiber = { return: oldMessageInput, memoizedProps: {} };
+    const newInput: Fiber = {
+      return: newMessageInput,
+      memoizedProps: {},
+      alternate: oldInput,
+    };
+    oldInput.alternate = newInput;
+    oldMessageInput.child = oldInput;
+    newMessageInput.child = newInput;
+    const input = {
+      value: "",
+      __reactFiber$test: oldInput,
+    } as unknown as HTMLTextAreaElement;
+    return {
+      input, root, oldRoot, newRoot, oldInput, newInput,
+      oldMessageInput, newMessageInput, hostQueue,
+    };
+  }
+
+  it("reads running state and the newly mounted queue from the committed alternate", async () => {
+    const { input, hostQueue } = makeAlternatingComposer();
+    const snapshot = inspectComposerFromInput(input);
+    assert.ok(snapshot);
+    assert.equal(shouldInterceptEmptyModEnter(input.value, snapshot.messageInput), true);
+    assert.equal(snapshot.hostQueueModel, hostQueue.model);
+    assert.deepEqual(readQueuedMessages(snapshot).map((item) => item.id), ["current-queued"]);
+    assert.deepEqual(await steerAllQueuedMessages(snapshot, { inFlightKeys: new Set() }), {
+      status: "steered", count: 1,
+    });
+    assert.deepEqual(hostQueue.promoted, [{ messageId: "current-queued", behavior: "steer" }]);
+  });
+
+  it("follows root commits in both directions without using work-in-progress state", () => {
+    const { input, root, oldRoot, newRoot, hostQueue } = makeAlternatingComposer();
+    for (const current of [oldRoot, newRoot, oldRoot, newRoot]) {
+      root.current = current;
+      const snapshot = inspectComposerFromInput(input);
+      assert.ok(snapshot);
+      assert.equal(snapshot.messageInput.isAgentRunning, current === newRoot);
+      assert.equal(snapshot.hostQueueModel, current === newRoot ? hostQueue.model : null);
+    }
+  });
+
+  it("uses committed parent links when a bailed-out input still returns to the old parent", () => {
+    const { input, oldInput, newMessageInput, hostQueue } = makeAlternatingComposer();
+    // React may reuse a child without updating its return pointer.
+    delete oldInput.alternate;
+    newMessageInput.child = oldInput;
+    const snapshot = inspectComposerFromInput(input);
+    assert.ok(snapshot);
+    assert.equal(snapshot.messageInput.isAgentRunning, true);
+    assert.equal(snapshot.hostQueueModel, hostQueue.model);
+  });
+
+  it("ignores an input removed from the committed tree", () => {
+    const { input, newMessageInput } = makeAlternatingComposer();
+    delete newMessageInput.child;
+    assert.equal(inspectComposerFromInput(input), null);
+  });
+
   it("extracts MessageInput, Composer queue hook, rendered items, and native steer dispatcher", () => {
     const queue = makeQueueStore({
       "agent-1": [{ id: "q1", text: "queued text", attachments: [] }],

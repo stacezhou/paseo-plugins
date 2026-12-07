@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { Pressable, Text, View } from "react-native";
-import { Icon, ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
+import { copyText, Icon, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import type { Goal, GoalPatch, GoalStatus, HostInfo, LiveSession, RecoveryMode } from "../shared/contracts";
 import {
   addDaysYmd,
@@ -91,6 +91,7 @@ export function GoalDetail({
   onDispatchSession,
   onOpenSession,
 }: GoalDetailProps) {
+  const toast = useToast();
   const info = radar.get(goal.id);
   const ancestors = useMemo(() => getAncestors(allGoals, goal.id), [allGoals, goal.id]);
   const children = useMemo(() => getChildren(allGoals, goal.id, Boolean(goal.archivedAt)), [allGoals, goal.id, goal.archivedAt]);
@@ -128,6 +129,16 @@ export function GoalDetail({
   }, [goal.description, descDirty]);
 
   const togglePanel = (p: typeof activePanel) => setActivePanel((prev) => (prev === p ? "none" : p));
+
+  const copyGoalPath = async () => {
+    const path = [...ancestors, goal].map((item) => item.title).join(" / ");
+    try {
+      await copyText(path);
+      toast.show("目标路径已复制", { variant: "success" });
+    } catch (err) {
+      toast.error(`复制目标路径失败：${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
 
   const commitTitle = async () => {
     const next = titleDraft.trim();
@@ -259,6 +270,15 @@ export function GoalDetail({
               <Text style={{ fontSize: 11, color: colors.foregroundMuted }}>/</Text>
               <Text style={{ fontSize: 11, color: colors.foregroundMuted, fontFamily: MONO_FONT }}>L{ancestors.length + 1}</Text>
             </View>
+            <ActionBtn
+              label="复制路径"
+              icon="Copy"
+              size="xs"
+              style={{ flexShrink: 0 }}
+              colors={colors}
+              palette={palette}
+              onPress={() => void copyGoalPath()}
+            />
           </View>
 
           {/* Status Segmented Control + Lifecycle Actions */}

@@ -1,13 +1,15 @@
+import { useSyncExternalStore } from "react";
 import { Text, View } from "react-native";
 import type { PluginAgentPanelProps, PluginClientContext, PluginSidebarItemProps } from "@getpaseo/plugin/client";
 import { SidebarRow } from "@getpaseo/plugin/client/ui";
-import { getSnapshot, subscribeTracker } from "./shared/contracts";
 import { evaluateGoalRadar } from "./shared/health";
 import { AgentGoalPanel } from "./client/agent-goal-panel";
-import { clearTrackerSnapshot, setTrackerSnapshot, useSharedTrackerSnapshot } from "./client/goal-store";
+import { clearTrackerSnapshot, setTrackerSnapshot } from "./client/goal-store";
 import { GoalsScreen } from "./client/goals-screen";
 import { GoalWorkspaceBadge } from "./client/workspace-badge";
-import { fleetStore } from "./client/fleet-store";
+import { fleetStore, mergeFleet } from "./client/fleet-store";
+import { fleetScreen } from "./client/fleet-screen";
+import { connectFleetTracker } from "./client/fleet-connection";
 
 function CountTag({ count, color, bg }: { count: number; color: string; bg: string }) {
   if (count <= 0) return null;
@@ -19,7 +21,8 @@ function CountTag({ count, color, bg }: { count: number; color: string; bg: stri
 }
 
 function GoalsSidebarItem({ currentScreen, openScreen, theme }: PluginSidebarItemProps) {
-  const snapshot = useSharedTrackerSnapshot();
+  const hosts = useSyncExternalStore(fleetStore.subscribe, fleetStore.read, fleetStore.read);
+  const snapshot = mergeFleet(hosts, null);
   const radar = snapshot ? evaluateGoalRadar(snapshot.goals, snapshot.liveSessions) : null;
   let blockerCount = 0;
   let runningCount = 0;
@@ -49,49 +52,20 @@ function GoalsSidebarItem({ currentScreen, openScreen, theme }: PluginSidebarIte
 }
 
 export default function contribute(client: PluginClientContext) {
-  let stopped = false;
-  let fleetHost: ReturnType<typeof fleetStore.register> | undefined;
-  let discoveryFailed = false;
-  let snapshotRevision = 0;
-  let latestSnapshot: Parameters<typeof setTrackerSnapshot>[0] = null;
-  void client.paseo.hosts.list().then(({ self }) => {
-    if (stopped) return;
-    fleetHost = fleetStore.register(self.serverId, self.label, client);
-    if (latestSnapshot) fleetHost.update(latestSnapshot);
-    const requestRevision = snapshotRevision;
-    void client.rpc(getSnapshot, {}).then((snapshot) => {
-      if (stopped || requestRevision !== snapshotRevision) return;
-      setTrackerSnapshot(snapshot);
-      fleetHost?.update(snapshot);
-    }).catch((error) => fleetHost?.fail(error));
-  }).catch(() => {
-    discoveryFailed = true;
-    // A subscription can still identify its installation if host discovery fails.
-    if (!stopped && latestSnapshot && !fleetHost) {
-      fleetHost = fleetStore.register(latestSnapshot.selfHostId, latestSnapshot.selfHostLabel, client);
-      fleetHost.update(latestSnapshot);
-    }
-  });
-  const subscription = client.subscribe(subscribeTracker, {}, (snapshot) => {
-    if (stopped) return;
-    snapshotRevision += 1;
-    latestSnapshot = snapshot;
-    setTrackerSnapshot(snapshot);
-    if (discoveryFailed && !fleetHost) {
-      fleetHost = fleetStore.register(snapshot.selfHostId, snapshot.selfHostLabel, client);
-    }
-    fleetHost?.update(snapshot);
-  });
+  const disconnectTracker = connectFleetTracker(client, fleetStore, setTrackerSnapshot);
 
   const BoundAgentPanel = (props: PluginAgentPanelProps) => (
     <AgentGoalPanel
       {...props}
-      onOpenGoal={(goalId) => client.openScreen({ screenId: "goals", params: { goalId } })}
+      onOpenGoal={(goalId) => fleetScreen.open({ screenId: "goals", params: { goalId, goalHostId: props.host.id } })}
     />
   );
 
-  const removeScreen = client.addScreen({ id: "goals", title: "目标推进雷达", Component: GoalsScreen });
-  const removeSidebar = client.addSidebarHeaderItem({ id: "goals", title: "目标", Component: GoalsSidebarItem });
+  const removeFleetScreen = fleetScreen.register(() => {
+    const removeScreen = client.addScreen({ id: "goals", title: "目标推进雷达", Component: GoalsScreen });
+    const removeSidebar = client.addSidebarHeaderItem({ id: "goals", title: "目标", Component: GoalsSidebarItem });
+    return () => { removeSidebar(); removeScreen(); };
+  }, (input) => client.openScreen(input));
   const removeAgentPanel = client.addAgentPanel({
     id: "goal-tracker",
     title: "关联目标",
@@ -106,13 +80,10 @@ export default function contribute(client: PluginClientContext) {
   });
 
   return () => {
-    stopped = true;
-    fleetHost?.dispose();
+    disconnectTracker();
     removeBadge();
     removeAgentPanel();
-    removeSidebar();
-    removeScreen();
-    subscription();
+    removeFleetScreen();
     clearTrackerSnapshot();
   };
 }

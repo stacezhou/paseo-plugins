@@ -72,7 +72,6 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
 
   const goals = snapshot?.goals ?? [];
   const liveSessions = snapshot?.liveSessions ?? {};
-  const hosts = snapshot?.hosts ?? [];
   const selfHostId = hostFilter ?? host.id;
 
   const hasAnyRunning = useMemo(
@@ -83,7 +82,8 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
 
   const [filter, setFilter] = useState<FilterTab>("all");
   const [view, setView] = useState<MainView>("tree");
-  const [selectedId, setSelectedId] = useState<string | null>(params?.goalId ? goalKey(host.id, params.goalId) : null);
+  const goalHostId = params?.goalHostId || host.id;
+  const [selectedId, setSelectedId] = useState<string | null>(params?.goalId ? goalKey(goalHostId, params.goalId) : null);
   const [focusRootId, setFocusRootId] = useState<string | null>(null);
   const [inspectorOpen, setInspectorOpen] = useState(true);
   const [deckExpanded, setDeckExpanded] = useState(true);
@@ -98,10 +98,12 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
 
   useEffect(() => {
     if (params?.goalId) {
-      setSelectedId(goalKey(host.id, params.goalId));
+      setHostFilter(null);
+      setFocusRootId(null);
+      setSelectedId(goalKey(goalHostId, params.goalId));
       setInspectorOpen(true);
     }
-  }, [params?.goalId, host.id]);
+  }, [params?.goalId, goalHostId]);
 
   const radar = useMemo(() => evaluateGoalRadar(goals, liveSessions, nowMs), [goals, liveSessions, nowMs]);
 
@@ -196,7 +198,7 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
     [goals, liveSessions],
   );
 
-  const onlineHostCount = useMemo(() => hosts.filter((h) => h.self || h.status === "online").length, [hosts]);
+  const trackerHostCount = trackerHosts.length;
 
   // Visible columns
   const activeCols = useMemo(() => COLUMN_DEFS.filter((c) => visibleCols[c.id]), [visibleCols]);
@@ -641,7 +643,7 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
     <View style={{ flex: 1, backgroundColor: palette.canvas }}>
       <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6, paddingHorizontal: 18, paddingVertical: 8, backgroundColor: palette.surface, borderBottomWidth: hairline(), borderBottomColor: palette.border }}>
         <Text style={{ fontSize: 11, color: colors.foregroundMuted }}>主机</Text>
-        {[{ hostId: null, label: "全部主机", client: true }, ...trackerHosts].map((h) => (
+        {[{ hostId: null, label: "All Host", client: true }, ...trackerHosts].map((h) => (
           <Pressable
             key={h.hostId ?? "all"}
             accessibilityRole="button"
@@ -681,8 +683,8 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
           <View style={{ flexDirection: "row", alignItems: "center", gap: 7 }}>
             <Icon name="Target" size={16} color={colors.accent} />
             <Text style={{ fontSize: 14.5, fontWeight: "700", color: colors.foreground }}>目标推进雷达</Text>
-            {onlineHostCount > 1 ? (
-              <Text style={{ fontSize: 11, color: colors.foregroundMuted, fontFamily: MONO_FONT }}>· {onlineHostCount} 主机</Text>
+            {trackerHostCount > 1 ? (
+              <Text style={{ fontSize: 11, color: colors.foregroundMuted, fontFamily: MONO_FONT }}>· {trackerHostCount} 主机</Text>
             ) : null}
           </View>
 

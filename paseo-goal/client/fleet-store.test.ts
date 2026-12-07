@@ -114,10 +114,10 @@ describe("multi-host goals", () => {
     }
     const actions = createFleetGoalActions(store, "A", null);
     const key = goalKey("B", "child");
-    await actions.saveGoal({ title: "New root", description: "" });
+    await actions.saveGoal({ title: "New root", description: "", priority: "P1" });
     await createFleetGoalActions(store, "A", "B").saveGoal({ title: "Filtered root", description: "" });
     await actions.saveGoal({ title: "Subgoal", description: "", parentId: key });
-    await actions.patchGoal({ id: key, title: "Edited", dependencies: [goalKey("B", "root")] });
+    await actions.patchGoal({ id: key, title: "Edited", priority: "P0", dependencies: [goalKey("B", "root")] });
     await actions.archiveGoal(key, true);
     await actions.removeGoal(key, true);
     await actions.bindSession({ goalId: key, serverId: "C", agentId: "session" });
@@ -126,9 +126,10 @@ describe("multi-host goals", () => {
     await actions.resumeSession(key, "C", "session", "Continue");
     await actions.dispatchSession({ goalId: key, serverId: "C" });
     assert.equal(calls[0].hostId, "A");
+    assert.deepEqual(calls[0].input, { title: "New root", description: "", priority: "P1" });
     assert.ok(calls.slice(1).every((call) => call.hostId === "B"));
     assert.deepEqual(calls[2].input, { title: "Subgoal", description: "", parentId: "child" });
-    assert.deepEqual(calls[3].input, { id: "child", title: "Edited", dependencies: ["root"] });
+    assert.deepEqual(calls[3].input, { id: "child", title: "Edited", priority: "P0", dependencies: ["root"] });
     assert.deepEqual(calls[8].input, { serverId: "C", agentId: "session", requestId: "permission" });
     assert.deepEqual(calls[10].input, { goalId: "child", serverId: "C" });
     assert.equal(store.read()[1].snapshot?.goals[0].id, goalKey("B", "root"));

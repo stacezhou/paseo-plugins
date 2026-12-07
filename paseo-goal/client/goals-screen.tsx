@@ -1,8 +1,8 @@
-import { useEffect, useMemo, useState } from "react";
-import { Pressable, Text, View, useWindowDimensions } from "react-native";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { Platform, Pressable, Text, View, useWindowDimensions } from "react-native";
 import type { PluginScreenProps } from "@getpaseo/plugin/client";
 import { Icon, Loading, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
-import type { Goal } from "../shared/contracts";
+import type { Goal, GoalPriority } from "../shared/contracts";
 import {
   addDaysYmd,
   boundSessionKey,
@@ -19,6 +19,8 @@ import {
   type GoalHealth,
 } from "../shared/health";
 import { GoalDetail } from "./goal-detail";
+import { resolveGoalDrop, type GoalDropResult } from "./goal-drag";
+import { GoalDragTarget } from "./goal-drag-target";
 import { useLiveClock } from "./goal-store";
 import { useFleetGoalTracker } from "./fleet-tracker";
 import { goalKey, goalOwner } from "./fleet-store";
@@ -31,6 +33,8 @@ import {
   hairline,
   healthColor,
   loadSavedColumns,
+  priorityColor,
+  PRIORITY_ORDER,
   saveColumns,
   type ColumnId,
   type VisibleColumns,
@@ -87,6 +91,10 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
   const [visibleCols, setVisibleCols] = useState<VisibleColumns>(() => loadSavedColumns());
   const [showColMenu, setShowColMenu] = useState(false);
   const [quickTitle, setQuickTitle] = useState("");
+  const [quickPriority, setQuickPriority] = useState<GoalPriority>("P2");
+  const dragSource = useRef<string | null>(null);
+  const [draggedId, setDraggedId] = useState<string | null>(null);
+  const [dropPreview, setDropPreview] = useState<{ targetId: string | null; dependency: boolean; result: GoalDropResult } | null>(null);
 
   useEffect(() => {
     if (params?.goalId) {
@@ -235,6 +243,77 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
     }
   };
 
+  const endDrag = () => {
+    dragSource.current = null;
+    setDraggedId(null);
+    setDropPreview(null);
+  };
+
+  const startDrag = (id: string) => {
+    dragSource.current = id;
+    setDraggedId(id);
+    setDropPreview(null);
+  };
+
+  const hoverDrop = (targetId: string | null, dependency: boolean): boolean => {
+    const sourceId = dragSource.current;
+    if (!sourceId || busy) return false;
+    const result = resolveGoalDrop(goals, sourceId, targetId, dependency);
+    setDropPreview((previous) => previous?.targetId === targetId && previous.dependency === dependency && previous.result.message === result.message
+      ? previous : { targetId, dependency, result });
+    return result.kind !== "invalid";
+  };
+
+  const leaveDrop = (targetId: string | null) => {
+    setDropPreview((previous) => previous?.targetId === targetId ? null : previous);
+  };
+
+  const dropGoal = (targetId: string | null, dependency: boolean) => {
+    const sourceId = dragSource.current;
+    endDrag();
+    if (!sourceId || busy) return;
+    const result = resolveGoalDrop(goals, sourceId, targetId, dependency);
+    if (result.kind === "invalid") {
+      toast.error(result.message);
+      return;
+    }
+    if (result.kind === "noop") {
+      toast.show(result.message);
+      return;
+    }
+    void handleAction(async () => {
+      await patchGoal(result.patch);
+      if (!dependency) {
+        // A move out of a focused/filtered subtree must leave its result visible.
+        setFocusRootId(null);
+        setFilter("all");
+        setCollapsed((previous) => {
+          const next = { ...previous };
+          if (targetId) {
+            next[targetId] = false;
+            for (const ancestor of getAncestors(goals, targetId)) next[ancestor.id] = false;
+          }
+          return next;
+        });
+      }
+      setSelectedId(sourceId);
+    }, result.message);
+  };
+
+  const dragHandlers = { onStart: startDrag, onHover: hoverDrop, onLeave: leaveDrop, onDrop: dropGoal, onEnd: endDrag };
+  const dropHighlight = (id: string | null) => dropPreview?.targetId === id
+    ? dropPreview.result.kind === "invalid" ? colors.statusDanger : dropPreview.dependency ? colors.statusWarning : colors.accent
+    : undefined;
+  const dragSourceGoal = goals.find((g) => g.id === draggedId);
+  const dropTargetGoal = dropPreview?.targetId ? goals.find((g) => g.id === dropPreview.targetId) : null;
+  const dropHint = dropPreview
+    ? dropPreview.result.kind !== "change"
+      ? dropPreview.result.message
+      : dropPreview.dependency
+        ? `释放：使「${dragSourceGoal?.title}」依赖「${dropTargetGoal?.title}」`
+        : dropTargetGoal ? `释放：移入「${dropTargetGoal.title}」成为子目标` : "释放：移到顶层，保留其子目标"
+    : draggedId ? "拖到目标上成为子目标；按住 Ctrl 拖动建立依赖" : "拖到目标上成为子目标 · Ctrl 拖动建立依赖";
+
   // Ordered tree rows (with arbitrary-depth guides)
   const focusGoal = focusRootId ? goals.find((g) => g.id === focusRootId && !g.archivedAt) ?? null : null;
 
@@ -324,7 +403,7 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
     if (!t) return;
     setQuickTitle("");
     await handleAction(
-      () => saveGoal({ title: t, description: "", parentId: focusGoal?.id ?? null }),
+      () => saveGoal({ title: t, description: "", priority: quickPriority, parentId: focusGoal?.id ?? null }),
       focusGoal ? `已拆解子目标「${t}」` : `已新增目标「${t}」`,
     );
   };
@@ -398,6 +477,14 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
         return st === "running" || st === "initializing";
       }) ??
       g.sessions[0];
+
+    if (colId === "priority") {
+      return (
+        <View key={colId} style={{ width: 64 }}>
+          <Text style={{ fontSize: 11.5, fontFamily: MONO_FONT, fontWeight: "700", color: priorityColor(g.priority, colors) }}>{g.priority}</Text>
+        </View>
+      );
+    }
 
     if (colId === "progress") {
       return (
@@ -1035,6 +1122,15 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
             </View>
           ) : null}
 
+          {Platform.OS === "web" && filter !== "archived" ? (
+            <GoalDragTarget goalId={null} enabled={!busy} highlight={dropHighlight(null)} {...dragHandlers}>
+              <View style={{ paddingHorizontal: 18, paddingVertical: 8, gap: 3, backgroundColor: draggedId ? palette.accentSoft : palette.canvas, borderBottomWidth: hairline(), borderBottomColor: palette.border }}>
+                <Text style={{ fontSize: 11.5, fontWeight: "600", color: colors.accent }}>顶层目标 · 拖到这里移出父目标</Text>
+                <Text accessibilityLiveRegion="polite" numberOfLines={1} style={{ fontSize: 10.5, color: dropPreview?.result.kind === "invalid" ? colors.statusDanger : colors.foregroundMuted }}>{dropHint}</Text>
+              </View>
+            </GoalDragTarget>
+          ) : null}
+
           {view === "tree" ? (
             <View style={{ flex: 1 }}>
               {/* Table Header */}
@@ -1102,8 +1198,8 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
                           : "transparent";
 
                     return (
+                      <GoalDragTarget key={g.id} goalId={g.id} enabled={!busy && !g.archivedAt} highlight={dropHighlight(g.id)} dragging={draggedId === g.id} {...dragHandlers}>
                       <Pressable
-                        key={g.id}
                         onPress={() => selectGoal(g.id)}
                         style={({ pressed }) => ({
                           flexDirection: "row",
@@ -1214,6 +1310,7 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
                         {/* Dynamic Customizable Columns */}
                         {activeCols.map((c) => renderColumnCell(c.id, g, info))}
                       </Pressable>
+                      </GoalDragTarget>
                     );
                   })
                 )}
@@ -1240,6 +1337,13 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
                       placeholderTextColor={colors.foregroundMuted}
                       style={{ flex: 1, fontSize: 13, color: colors.foreground, paddingVertical: 2 }}
                     />
+                    <View accessibilityLabel="新目标优先级" style={{ flexDirection: "row", gap: 2 }}>
+                      {PRIORITY_ORDER.map((priority) => (
+                        <Pressable key={priority} accessibilityLabel={`优先级 ${priority}`} accessibilityRole="button" accessibilityState={{ selected: quickPriority === priority }} disabled={busy} onPress={() => setQuickPriority(priority)} style={{ paddingHorizontal: 5, paddingVertical: 3, borderRadius: 4, backgroundColor: quickPriority === priority ? palette.accentSoft : "transparent" }}>
+                          <Text style={{ fontSize: 10.5, fontFamily: MONO_FONT, fontWeight: quickPriority === priority ? "700" : "400", color: quickPriority === priority ? priorityColor(priority, colors) : colors.foregroundMuted }}>{priority}</Text>
+                        </Pressable>
+                      ))}
+                    </View>
                     {quickTitle.trim().length > 0 ? (
                       <ActionBtn label="回车创建" size="xs" variant="primary" colors={colors} palette={palette} onPress={() => void submitQuickGoal()} />
                     ) : null}
@@ -1265,8 +1369,8 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
                 </View>
                 <ScrollView style={{ flex: 1 }}>
                   {treeRows.map(({ goal: g, depth, info }) => (
+                    <GoalDragTarget key={g.id} goalId={g.id} enabled={!busy && !g.archivedAt} highlight={dropHighlight(g.id)} dragging={draggedId === g.id} {...dragHandlers}>
                     <Pressable
-                      key={g.id}
                       onPress={() => selectGoal(g.id)}
                       style={{
                         height: 48,
@@ -1281,6 +1385,7 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
                       }}
                     >
                       <StatusRing status={g.status} level={info.level} colors={colors} size={13} />
+                      <Text style={{ fontSize: 10, fontFamily: MONO_FONT, fontWeight: "700", color: priorityColor(g.priority, colors) }}>{g.priority}</Text>
                       <View style={{ flex: 1, minWidth: 0 }}>
                         <Text numberOfLines={1} style={{ fontSize: 12, color: colors.foreground }}>
                           {g.title}
@@ -1290,6 +1395,7 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
                         </Text>
                       </View>
                     </Pressable>
+                    </GoalDragTarget>
                   ))}
                 </ScrollView>
               </View>
@@ -1373,8 +1479,8 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
                                 : colors.foreground;
 
                         return (
+                          <GoalDragTarget key={g.id} goalId={g.id} enabled={!busy && !g.archivedAt} highlight={dropHighlight(g.id)} dragging={draggedId === g.id} {...dragHandlers}>
                           <View
-                            key={g.id}
                             style={{
                               height: 48,
                               borderBottomWidth: hairline(),
@@ -1412,6 +1518,7 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
                               <Text style={{ fontSize: 10.5, fontFamily: MONO_FONT, color: barFg }}>{info.progress}%</Text>
                             </Pressable>
                           </View>
+                          </GoalDragTarget>
                         );
                       })}
                     </View>

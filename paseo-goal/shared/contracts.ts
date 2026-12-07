@@ -6,6 +6,7 @@ import { z } from "zod";
 // ============================================================================
 
 export const goalStatusSchema = z.enum(["todo", "in_progress", "in_review", "done"]);
+export const goalPrioritySchema = z.enum(["P0", "P1", "P2", "P3"]);
 
 export const recoveryModeSchema = z.enum(["notify_only", "retry_errors", "auto_continue"]);
 
@@ -50,6 +51,7 @@ export const goalSchema = z.object({
   title: z.string().min(1),
   description: z.string().default(""),
   status: goalStatusSchema.default("todo"),
+  priority: goalPrioritySchema.default("P2"),
   // Leaf progress (0-100); parents recursively roll up from active children
   progress: z.number().min(0).max(100).nullable().default(null),
 
@@ -90,6 +92,7 @@ export const goalInputSchema = z.object({
   title: z.string().trim().min(1).max(200),
   description: z.string().trim().max(20_000).default(""),
   status: goalStatusSchema.optional(),
+  priority: goalPrioritySchema.optional(),
   progress: z.number().min(0).max(100).nullable().optional(),
   parentId: z.string().trim().min(1).nullable().optional(),
   dependencies: z.array(z.string().trim().min(1)).max(100).optional(),
@@ -103,6 +106,7 @@ export const goalPatchSchema = z.object({
   title: z.string().trim().min(1).max(200).optional(),
   description: z.string().trim().max(20_000).optional(),
   status: goalStatusSchema.optional(),
+  priority: goalPrioritySchema.optional(),
   progress: z.number().min(0).max(100).nullable().optional(),
   parentId: z.string().trim().min(1).nullable().optional(),
   dependencies: z.array(z.string().trim().min(1)).max(100).optional(),
@@ -157,6 +161,7 @@ export const trackerSnapshotSchema = z.object({
 });
 
 export type GoalStatus = z.infer<typeof goalStatusSchema>;
+export type GoalPriority = z.infer<typeof goalPrioritySchema>;
 export type RecoveryMode = z.infer<typeof recoveryModeSchema>;
 export type BoundSessionRole = z.infer<typeof boundSessionRoleSchema>;
 export type BoundSession = z.infer<typeof boundSessionSchema>;

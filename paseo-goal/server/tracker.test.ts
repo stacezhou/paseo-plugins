@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import { goalInputSchema, goalPatchSchema, goalSchema } from "../shared/contracts.ts";
 import { evaluateGoalRadar } from "../shared/health.ts";
 import { extractParentSessionKey, type FleetBridge } from "./fleet.ts";
 import { MemoryGoalStore } from "./store.ts";
@@ -34,6 +35,75 @@ function createFakeNotifier() {
 }
 
 describe("GoalTrackerEngine + Health Radar + Cross-Host Handoff + Recovery", () => {
+  it("defaults priority to P2 and persists every priority through create, patch, and save updates", async () => {
+    const store = new MemoryGoalStore();
+    const tracker = new GoalTrackerEngine({ store });
+    await tracker.initialize();
+
+    await tracker.saveGoal({ id: "default", title: "Default", description: "" });
+    assert.equal(tracker.snapshot().goals[0].priority, "P2");
+
+    const priorities = ["P0", "P1", "P2", "P3"] as const;
+    for (const priority of priorities) {
+      await tracker.saveGoal({ id: priority, title: priority, description: "", priority });
+    }
+    assert.deepEqual((await store.read()).slice(1).map((g) => g.priority), priorities);
+
+    for (const priority of priorities) {
+      await tracker.patchGoal({ id: "default", priority });
+      assert.equal((await store.read())[0].priority, priority);
+    }
+    await tracker.saveGoal({ id: "default", title: "Updated", description: "", priority: "P0" });
+    await tracker.saveGoal({ id: "default", title: "Keep priority", description: "" });
+    await tracker.patchGoal({ id: "default", description: "Keep priority on patch" });
+    assert.equal((await store.read())[0].priority, "P0");
+
+    const reopened = new GoalTrackerEngine({ store });
+    await reopened.initialize();
+    assert.equal(reopened.snapshot().goals[0].priority, "P0");
+    await reopened.dispose();
+    await tracker.dispose();
+  });
+
+  it("rejects priorities outside P0-P3 at all contract boundaries", () => {
+    for (const priority of ["P4", "p0", "", 0, null]) {
+      assert.equal(goalInputSchema.safeParse({ title: "Goal", priority }).success, false);
+      assert.equal(goalPatchSchema.safeParse({ id: "goal", priority }).success, false);
+      assert.equal(goalSchema.safeParse({
+        id: "goal", title: "Goal", priority,
+        createdAt: "2026-12-07T00:00:00.000Z", updatedAt: "2026-12-07T00:00:00.000Z",
+      }).success, false);
+    }
+  });
+
+  it("moves an entire subtree between parents and back to root without altering dependency direction", async () => {
+    const store = new MemoryGoalStore();
+    const tracker = new GoalTrackerEngine({ store });
+    await tracker.initialize();
+    for (const id of ["a", "b", "c"]) {
+      await tracker.saveGoal({ id, title: id, description: "" });
+    }
+    await tracker.saveGoal({ id: "child", title: "Child", description: "", parentId: "a" });
+
+    await tracker.patchGoal({ id: "a", parentId: "b" });
+    assert.equal(tracker.snapshot().goals.find((g) => g.id === "a")?.parentId, "b");
+    assert.equal(tracker.snapshot().goals.find((g) => g.id === "child")?.parentId, "a");
+    await tracker.patchGoal({ id: "a", parentId: "c" });
+    assert.equal(tracker.snapshot().goals.find((g) => g.id === "a")?.parentId, "c");
+
+    await tracker.patchGoal({ id: "a", dependencies: ["b", "b", "a"] });
+    assert.deepEqual(tracker.snapshot().goals.find((g) => g.id === "a")?.dependencies, ["b"]);
+    assert.deepEqual(tracker.snapshot().goals.find((g) => g.id === "b")?.dependencies, []);
+    assert.equal(tracker.snapshot().goals.find((g) => g.id === "a")?.parentId, "c");
+
+    await tracker.patchGoal({ id: "a", parentId: null });
+    const moved = (await store.read()).find((g) => g.id === "a");
+    assert.equal(moved?.parentId, null);
+    assert.deepEqual(moved?.dependencies, ["b"]);
+    assert.equal(tracker.snapshot().goals.find((g) => g.id === "child")?.parentId, "a");
+    await tracker.dispose();
+  });
+
   it("supports 4-level deep nesting, deep blocker rollup, DAG risk propagation, archive/restore, and safe delete", async () => {
     let clock = Date.parse("2026-12-07T08:00:00.000Z");
     const store = new MemoryGoalStore();

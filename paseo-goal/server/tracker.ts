@@ -207,6 +207,7 @@ export class GoalTrackerEngine {
               title: input.title,
               description: input.description,
               status: input.status,
+              priority: input.priority,
               progress: input.progress,
               parentId: input.parentId,
               dependencies: input.dependencies,
@@ -241,6 +242,7 @@ export class GoalTrackerEngine {
         title: input.title.trim(),
         description: (input.description ?? "").trim(),
         status,
+        priority: input.priority ?? "P2",
         progress,
         parentId,
         dependencies: normalizeDependencies(this.goals, id, input.dependencies ?? []),
@@ -274,6 +276,7 @@ export class GoalTrackerEngine {
 
     if (patch.title !== undefined && patch.title.trim()) target.title = patch.title.trim();
     if (patch.description !== undefined) target.description = patch.description.trim();
+    if (patch.priority !== undefined) target.priority = patch.priority;
     if (patch.startAt !== undefined) target.startAt = patch.startAt;
     if (patch.dueAt !== undefined) target.dueAt = patch.dueAt;
 
@@ -691,6 +694,7 @@ export class GoalTrackerEngine {
         title: childTitle,
         description: `由父会话自动 Handoff 派发（${agent.serverId === this.getSelfHostId() ? "本机" : hostLabel}）。`,
         status: "in_progress",
+        priority: "P2",
         progress: 0,
         parentId: parentGoal.id,
         dependencies: normalizeDependencies(this.goals, childId, rawDeps),

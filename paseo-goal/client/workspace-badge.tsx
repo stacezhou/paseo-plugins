@@ -24,12 +24,12 @@ export function GoalWorkspaceBadge({ workspaceId, host }: PluginWorkspaceRowBadg
     g.sessions.some((s) => snapshot.liveSessions[boundSessionKey(s)]?.attentionReason === "permission"),
   );
   if (hasPermission) {
-    return <WorkspaceRowBadge icon="AlertTriangle" label="待审批" tone="warning" />;
+    return <WorkspaceRowBadge icon="AlertTriangle" accessibilityLabel="目标待审批" tone="warning" />;
   }
 
   const hasReview = matched.some((g) => g.status === "in_review" || Boolean(g.recovery.pendingCheck));
   if (hasReview) {
-    return <WorkspaceRowBadge icon="AlertCircle" label="待决策" tone="warning" />;
+    return <WorkspaceRowBadge icon="AlertCircle" accessibilityLabel="目标待决策" tone="warning" />;
   }
 
   const hasRunning = matched.some((g) =>
@@ -39,8 +39,8 @@ export function GoalWorkspaceBadge({ workspaceId, host }: PluginWorkspaceRowBadg
     }),
   );
   if (hasRunning) {
-    return <WorkspaceRowBadge icon="Target" label="目标推进中" tone="success" />;
+    return <WorkspaceRowBadge icon="Target" accessibilityLabel="目标推进中" tone="success" />;
   }
 
-  return <WorkspaceRowBadge icon="Target" label={matched[0].title.slice(0, 12)} tone="info" />;
+  return <WorkspaceRowBadge icon="Target" accessibilityLabel={`关联目标：${matched[0].title}`} tone="info" />;
 }

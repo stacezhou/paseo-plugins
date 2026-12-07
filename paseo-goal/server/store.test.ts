@@ -21,6 +21,7 @@ describe("GoalStore", () => {
           title: "目标追踪雷达",
           description: "支持多层嵌套、跨 Host 会话与 Handoff 适配",
           status: "in_progress",
+          priority: "P0",
           progress: 40,
           parentId: null,
           dependencies: [],
@@ -62,6 +63,7 @@ describe("GoalStore", () => {
       const goals = await reopened.read();
       assert.equal(goals.length, 1);
       assert.equal(goals[0].id, "g1");
+      assert.equal(goals[0].priority, "P0");
       assert.equal(goals[0].dueAt, "2026-12-15");
       assert.equal(goals[0].sessions[0].serverId, "srv-mac");
       assert.equal(goals[0].activeMs, 60_000);
@@ -80,6 +82,31 @@ describe("GoalStore", () => {
       const files = await readdir(dir);
       assert.equal(files.some((f) => f.startsWith("goals.json.old.")), true);
       await store.close();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("reads existing goals without priority as P2 without archiving or losing data", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "paseo-goal-store-priority-"));
+    const now = "2026-12-07T00:00:00.000Z";
+    try {
+      await writeFile(join(dir, "goals.json"), JSON.stringify({
+        version: 1,
+        goals: [{ id: "legacy", title: "Existing goal", createdAt: now, updatedAt: now }],
+      }), "utf8");
+      const store = await openGoalStore(dir);
+      try {
+        const goals = await store.read();
+        assert.equal(goals.length, 1);
+        assert.equal(goals[0].priority, "P2");
+        assert.equal(goals[0].title, "Existing goal");
+        await store.write(goals);
+        assert.equal((await store.read())[0].priority, "P2");
+        assert.equal((await readdir(dir)).some((f) => f.startsWith("goals.json.old.")), false);
+      } finally {
+        await store.close();
+      }
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

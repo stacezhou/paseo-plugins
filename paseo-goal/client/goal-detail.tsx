@@ -19,6 +19,8 @@ import {
   dueDatePresets,
   hairline,
   healthColor,
+  PRIORITY_ORDER,
+  priorityColor,
   RECOVERY_MODE_META,
   sessionVisual,
   STATUS_META,
@@ -316,6 +318,35 @@ export function GoalDetail({
               )}
               <ActionBtn label="删除" size="xs" variant="dangerGhost" colors={colors} palette={palette} onPress={() => togglePanel("delete")} />
             </View>
+          </View>
+
+          <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
+            <Text style={{ fontSize: 11.5, color: colors.foregroundMuted, marginRight: 4 }}>优先级</Text>
+            {PRIORITY_ORDER.map((priority) => {
+              const active = goal.priority === priority;
+              return (
+                <Pressable
+                  key={priority}
+                  accessibilityRole="button"
+                  accessibilityLabel={`优先级 ${priority}${priority === "P0" ? "，最高" : priority === "P3" ? "，最低" : ""}`}
+                  accessibilityState={{ selected: active, disabled: busy || Boolean(goal.archivedAt) }}
+                  disabled={busy || Boolean(goal.archivedAt)}
+                  onPress={() => void onPatchGoal({ id: goal.id, priority })}
+                  style={{
+                    paddingHorizontal: 9,
+                    paddingVertical: 5,
+                    borderRadius: 5,
+                    borderWidth: hairline(),
+                    borderColor: active ? priorityColor(priority, colors) : palette.border,
+                    backgroundColor: active ? palette.elevated : "transparent",
+                  }}
+                >
+                  <Text style={{ fontSize: 11, fontFamily: MONO_FONT, fontWeight: active ? "700" : "500", color: active ? priorityColor(priority, colors) : colors.foregroundMuted }}>
+                    {priority}
+                  </Text>
+                </Pressable>
+              );
+            })}
           </View>
 
           {/* Archived Notice Banner */}

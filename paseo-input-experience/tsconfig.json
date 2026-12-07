@@ -9,6 +9,8 @@
       "DOM.Iterable"
     ],
     "strict": true,
+    "allowJs": true,
+    "jsx": "react-jsx",
     "skipLibCheck": true,
     "noEmit": true,
     "allowImportingTsExtensions": true,
@@ -17,6 +19,7 @@
   },
   "include": [
     "index.client.ts",
-    "client/**/*.ts"
+    "client/**/*.ts",
+    "client/**/*.jsx"
   ]
 }

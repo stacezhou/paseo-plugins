@@ -1,8 +1,0 @@
-{
-  "id": "paseo-cmd-enter-steer",
-  "name": "Cmd+Enter Steer Queued",
-  "description": "When Cmd/Ctrl+Enter is set to send and queue, pressing Cmd/Ctrl+Enter again on an empty composer merges all queued messages and sends them immediately as a steer message.",
-  "requirements": {
-    "paseo": ">=0.18.2"
-  }
-}

@@ -3,6 +3,7 @@ import {
   type PluginClientContext,
 } from "@getpaseo/plugin/client";
 import type { PluginCleanup } from "@getpaseo/plugin";
+import { registerPromptTemplates } from "./client/contributions.jsx";
 import {
   findComposerInputElement,
   inspectComposerFromInput,
@@ -28,7 +29,7 @@ interface GlobalSteerManager {
   attached: boolean;
 }
 
-const MANAGER_SYMBOL = Symbol.for("paseo-cmd-enter-steer.manager.v1");
+const MANAGER_SYMBOL = Symbol.for("paseo-input-experience.manager.v1");
 
 function sendViaRegisteredSdk(
   manager: GlobalSteerManager,
@@ -108,7 +109,7 @@ function getOrCreateManager(): GlobalSteerManager {
       }).then((result) => {
         if (result.status === "failed") {
           console.error(
-            "[paseo-cmd-enter-steer] Failed to steer queued messages:",
+            "[paseo-input-experience] Failed to steer queued messages:",
             result.error,
           );
         }
@@ -126,12 +127,13 @@ function getOrCreateManager(): GlobalSteerManager {
 }
 
 export default function contribute(client: PluginClientContext): PluginCleanup {
+  const removeTemplates = registerPromptTemplates(client);
   // Only desktop (Electron) and web runtimes have DOM keyboard events.
   if (
     typeof document === "undefined" ||
     typeof document.addEventListener !== "function"
   ) {
-    return () => {};
+    return removeTemplates;
   }
 
   const manager = getOrCreateManager();
@@ -153,6 +155,7 @@ export default function contribute(client: PluginClientContext): PluginCleanup {
   }
 
   return () => {
+    removeTemplates();
     manager.registrations.delete(registration);
     if (manager.registrations.size === 0 && manager.attached) {
       document.removeEventListener("keydown", manager.onKeyDown, true);

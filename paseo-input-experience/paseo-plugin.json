@@ -1,0 +1,8 @@
+{
+  "id": "paseo-input-experience",
+  "name": "输入框体验优化",
+  "description": "保存常用 Prompt 模板，通过输入框上方的快捷按钮一键填入或发送；保留 Cmd/Ctrl+Enter 在空输入框中合并并引导发送排队消息的功能。",
+  "requirements": {
+    "paseo": ">=0.18.2"
+  }
+}

@@ -28,7 +28,7 @@ function makeHost() {
         listeners.delete(listener);
       },
     },
-    require() { return {}; },
+    require() { return { registerPromptTemplates: () => () => {} }; },
   });
   return {
     listeners,

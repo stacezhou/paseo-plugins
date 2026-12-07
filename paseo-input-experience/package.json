@@ -1,13 +1,13 @@
 {
-  "name": "paseo-cmd-enter-steer",
+  "name": "paseo-input-experience",
   "version": "0.1.0",
-  "description": "Paseo client plugin: when Cmd/Ctrl+Enter is configured to send and queue, pressing Cmd/Ctrl+Enter on an empty composer merges queued messages and sends them as steer.",
+  "description": "Input Experience for Paseo: reusable Prompt templates with insert/send shortcuts above the composer, plus Cmd/Ctrl+Enter queue steering.",
   "license": "MIT",
   "type": "module",
   "repository": {
     "type": "git",
     "url": "https://github.com/stacezhou/paseo-plugins.git",
-    "directory": "paseo-cmd-enter-steer"
+    "directory": "paseo-input-experience"
   },
   "files": [
     "paseo-plugin.json",

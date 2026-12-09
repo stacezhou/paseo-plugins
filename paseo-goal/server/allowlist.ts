@@ -10,6 +10,8 @@ export interface PermissionRequestLike {
 export const GOAL_TOOL_ALLOWLIST = new Set<string>([
   "goal_list",
   "goal_save",
+  "goal_comment",
+  "goal_timeline",
   "goal_bind_session",
   "goal_delete",
 ]);
@@ -23,7 +25,7 @@ function readStringField(obj: Record<string, unknown> | undefined, key: string):
 }
 
 /**
- * Strictly matches ONLY the 4 Goal Tracker tools owned by `paseo-goal`
+ * Strictly matches ONLY the Goal Tracker tools owned by `paseo-goal`
  * on Paseo's built-in `paseo` MCP server.
  */
 export function isAllowlistedGoalToolPermission(request: PermissionRequestLike): boolean {

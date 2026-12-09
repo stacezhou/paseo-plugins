@@ -8,6 +8,7 @@ import { goalSchema } from "../shared/contracts.ts";
 import * as health from "../shared/health.ts";
 import * as deadline from "../shared/deadline.ts";
 import * as computation from "../shared/computation.ts";
+import * as labels from "../shared/labels.ts";
 
 // Exercise the real component's handlers and effect dependencies without a native UI runtime.
 function mountDetail(description: string) {
@@ -47,8 +48,9 @@ function mountDetail(description: string) {
       if (id === "../shared/health") return health;
       if (id === "../shared/deadline") return deadline;
       if (id === "../shared/computation") return computation;
+      if (id === "../shared/labels") return labels;
       if (id === "./theme") return load("./theme.ts");
-      if (["./primitives", "./key-results", "./computation-tasks"].includes(id)) return components;
+      if (["./primitives", "./key-results", "./computation-tasks", "./goal-timeline"].includes(id)) return components;
       return require(id);
     } });
     return module.exports;

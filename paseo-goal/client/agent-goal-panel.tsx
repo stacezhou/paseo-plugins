@@ -6,7 +6,7 @@ import { boundSessionKey, evaluateGoalRadar, formatDuration, makeSessionKey } fr
 import { computationSummary, isSessionActive } from "../shared/computation";
 import { useGoalTracker, useLiveClock } from "./goal-store";
 import { ActionBtn, LiveDot, MONO_FONT, PaceBar, StatusRing } from "./primitives";
-import { buildPalette, hairline, healthColor, STATUS_META } from "./theme";
+import { buildPalette, hairline, healthColor, labelStyle, STATUS_META } from "./theme";
 
 export interface AgentGoalPanelExtendedProps extends PluginAgentPanelProps {
   onOpenGoal: (goalId: string) => void;
@@ -110,6 +110,9 @@ export function AgentGoalPanel({ agentId, host, theme, onOpenGoal }: AgentGoalPa
                   <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
                     <Pressable onPress={() => onOpenGoal(g.id)} style={{ flexDirection: "row", alignItems: "center", gap: 7, flex: 1, minWidth: 0 }}>
                       <StatusRing status={g.status} level={info?.level ?? "idle"} colors={colors} size={15} />
+                      {g.identifier ? (
+                        <Text style={{ fontSize: 10.5, fontFamily: MONO_FONT, color: colors.foregroundMuted }}>{g.identifier}</Text>
+                      ) : null}
                       <Text numberOfLines={1} style={{ fontSize: 13, fontWeight: "600", color: colors.foreground, flex: 1 }}>
                         {g.title}
                       </Text>
@@ -124,6 +127,29 @@ export function AgentGoalPanel({ agentId, host, theme, onOpenGoal }: AgentGoalPa
                       onPress={() => void unbindSession(g.id, agentId, serverId)}
                     />
                   </View>
+
+                  {g.labels?.length ? (
+                    <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 4 }}>
+                      {g.labels.map((label) => {
+                        const tone = labelStyle(label, colors, palette);
+                        return (
+                          <View
+                            key={label}
+                            style={{
+                              paddingHorizontal: 6,
+                              paddingVertical: 1.5,
+                              borderRadius: 999,
+                              backgroundColor: tone.bg,
+                              borderWidth: hairline(),
+                              borderColor: tone.border,
+                            }}
+                          >
+                            <Text style={{ fontSize: 10, fontWeight: "600", color: tone.text }}>#{label}</Text>
+                          </View>
+                        );
+                      })}
+                    </View>
+                  ) : null}
 
                   {info ? (
                     <>

@@ -7,7 +7,22 @@ import { isValidDeadline } from "./deadline.ts";
 // ============================================================================
 
 export const goalStatusSchema = z.enum(["todo", "in_progress", "in_review", "done"]);
-export const goalPrioritySchema = z.enum(["P0", "P1", "P2", "P3"]);
+export const goalLabelSchema = z.string().trim().min(1).max(32);
+export const goalLabelsSchema = z.array(goalLabelSchema).max(20);
+
+export const timelineActorSchema = z.object({
+  kind: z.enum(["human", "agent", "system"]),
+  label: z.string().trim().min(1).max(120),
+  serverId: z.string().trim().min(1).optional(),
+  agentId: z.string().trim().min(1).optional(),
+  provider: z.string().max(64).optional(),
+});
+
+export const commentPreviewSchema = z.object({
+  authorLabel: z.string(),
+  snippet: z.string(),
+  at: z.string(),
+});
 
 const dueAtInputSchema = z.string().trim().min(1).max(64)
   .refine(isValidDeadline, "Use YYYY-MM-DD or an ISO timestamp with timezone")
@@ -128,12 +143,110 @@ export const goalRecoverySchema = z.object({
   pendingCheck: goalPendingCheckSchema.nullable().default(null),
 });
 
+export const goalActivityEventSchema = z.discriminatedUnion("type", [
+  z.object({
+    type: z.literal("created"),
+    origin: z.enum(["manual", "handoff", "agent_tool"]),
+  }),
+  z.object({
+    type: z.literal("status_changed"),
+    from: goalStatusSchema,
+    to: goalStatusSchema,
+  }),
+  z.object({
+    type: z.literal("labels_changed"),
+    added: z.array(z.string()),
+    removed: z.array(z.string()),
+  }),
+  z.object({
+    type: z.literal("due_changed"),
+    from: z.string().nullable(),
+    to: z.string().nullable(),
+  }),
+  z.object({
+    type: z.literal("parent_changed"),
+    fromId: z.string().nullable(),
+    fromLabel: z.string().nullable(),
+    toId: z.string().nullable(),
+    toLabel: z.string().nullable(),
+  }),
+  z.object({
+    type: z.literal("deps_changed"),
+    added: z.array(z.string()),
+    removed: z.array(z.string()),
+  }),
+  z.object({
+    type: z.literal("kr_changed"),
+    summary: z.string(),
+  }),
+  z.object({
+    type: z.literal("session_bound"),
+    serverId: z.string(),
+    agentId: z.string(),
+    sessionTitle: z.string(),
+    role: boundSessionRoleSchema,
+  }),
+  z.object({
+    type: z.literal("session_unbound"),
+    serverId: z.string(),
+    agentId: z.string(),
+    sessionTitle: z.string(),
+  }),
+  z.object({
+    type: z.literal("recovery_event"),
+    reason: z.string(),
+    summary: z.string(),
+  }),
+  z.object({
+    type: z.literal("computation_event"),
+    taskId: z.string(),
+    taskTitle: z.string(),
+    status: computationStatusSchema,
+    progress: z.number().min(0).max(100).nullable(),
+    message: z.string(),
+  }),
+  z.object({
+    type: z.literal("archived"),
+    archived: z.boolean(),
+  }),
+]);
+
+export const goalCommentEntrySchema = z.object({
+  id: z.string(),
+  goalId: z.string(),
+  kind: z.literal("comment"),
+  createdAt: z.string(),
+  updatedAt: z.string().nullable().default(null),
+  author: timelineActorSchema,
+  body: z.string(),
+});
+
+export const goalActivityEntrySchema = z.object({
+  id: z.string(),
+  goalId: z.string(),
+  kind: z.literal("activity"),
+  createdAt: z.string(),
+  actor: timelineActorSchema,
+  event: goalActivityEventSchema,
+});
+
+export const goalTimelineEntrySchema = z.discriminatedUnion("kind", [
+  goalCommentEntrySchema,
+  goalActivityEntrySchema,
+]);
+
+export const goalTimelineListOutputSchema = z.object({
+  entries: z.array(goalTimelineEntrySchema),
+  total: z.number().int().nonnegative(),
+});
+
 export const goalSchema = z.object({
   id: z.string(),
+  identifier: z.string().trim().max(32).default(""),
   title: z.string().min(1),
   description: z.string().default(""),
   status: goalStatusSchema.default("todo"),
-  priority: goalPrioritySchema.default("P2"),
+  labels: goalLabelsSchema.default([]),
   // Leaf progress (0-100); parents recursively roll up from active children
   progress: z.number().min(0).max(100).nullable().default(null),
   keyResults: z.array(keyResultSchema).default([]),
@@ -149,6 +262,11 @@ export const goalSchema = z.object({
   tasks: z.array(computationTaskSchema).default([]),
   // Separate user consent; intentionally absent from Agent goal_save input.
   taskAutoNudge: z.boolean().default(false),
+
+  // Lightweight timeline summary (full entries live in per-goal JSONL timeline store)
+  commentCount: z.number().int().nonnegative().default(0),
+  lastActivityAt: z.string().nullable().default(null),
+  lastCommentPreview: commentPreviewSchema.nullable().default(null),
 
   // Schedule & duration ledger
   startAt: z.string().nullable().default(null),
@@ -178,7 +296,7 @@ export const goalInputSchema = z.object({
   title: z.string().trim().min(1).max(200),
   description: z.string().max(20_000).default(""),
   status: goalStatusSchema.optional(),
-  priority: goalPrioritySchema.optional(),
+  labels: goalLabelsSchema.optional(),
   progress: z.number().min(0).max(100).nullable().optional(),
   keyResults: keyResultsInputSchema.optional(),
   parentId: z.string().trim().min(1).nullable().optional(),
@@ -193,7 +311,7 @@ export const goalPatchSchema = z.object({
   title: z.string().trim().min(1).max(200).optional(),
   description: z.string().max(20_000).optional(),
   status: goalStatusSchema.optional(),
-  priority: goalPrioritySchema.optional(),
+  labels: goalLabelsSchema.optional(),
   progress: z.number().min(0).max(100).nullable().optional(),
   keyResults: keyResultsInputSchema.optional(),
   parentId: z.string().trim().min(1).nullable().optional(),
@@ -253,9 +371,16 @@ export const trackerSnapshotSchema = z.object({
 });
 
 export type GoalStatus = z.infer<typeof goalStatusSchema>;
+export type ComputationStatus = z.infer<typeof computationStatusSchema>;
 export type ComputationTask = z.infer<typeof computationTaskSchema>;
 export type ComputationRegistration = z.infer<typeof computationRegistrationSchema>;
-export type GoalPriority = z.infer<typeof goalPrioritySchema>;
+export type TimelineActor = z.infer<typeof timelineActorSchema>;
+export type CommentPreview = z.infer<typeof commentPreviewSchema>;
+export type GoalActivityEvent = z.infer<typeof goalActivityEventSchema>;
+export type GoalCommentEntry = z.infer<typeof goalCommentEntrySchema>;
+export type GoalActivityEntry = z.infer<typeof goalActivityEntrySchema>;
+export type GoalTimelineEntry = z.infer<typeof goalTimelineEntrySchema>;
+export type GoalTimelineListOutput = z.infer<typeof goalTimelineListOutputSchema>;
 export type KeyResult = z.infer<typeof keyResultSchema>;
 export type KeyResultInput = z.infer<typeof keyResultInputSchema>;
 export type RecoveryMode = z.infer<typeof recoveryModeSchema>;
@@ -380,5 +505,37 @@ export const dispatchGoalSession = defineRpc({
 export const refreshSessions = defineRpc({
   name: "goal.sessions.refresh",
   input: z.object({}),
+  output: trackerSnapshotSchema,
+});
+
+export const listGoalTimeline = defineRpc({
+  name: "goal.timeline.list",
+  input: z.object({
+    goalId: z.string().trim().min(1),
+    limit: z.number().int().min(1).max(500).optional(),
+    kind: z.enum(["all", "comment", "activity"]).optional(),
+  }),
+  output: goalTimelineListOutputSchema,
+});
+
+export const addGoalComment = defineRpc({
+  name: "goal.comment.add",
+  input: z.object({
+    goalId: z.string().trim().min(1),
+    body: z.string().max(20_000).refine((s) => s.trim().length > 0, "评论内容不能为空"),
+    nextStatus: goalStatusSchema.optional(),
+  }),
+  output: z.object({
+    snapshot: trackerSnapshotSchema,
+    entry: goalCommentEntrySchema,
+  }),
+});
+
+export const deleteGoalComment = defineRpc({
+  name: "goal.comment.delete",
+  input: z.object({
+    goalId: z.string().trim().min(1),
+    entryId: z.string().trim().min(1),
+  }),
   output: trackerSnapshotSchema,
 });

@@ -1,11 +1,13 @@
 import { useMemo, useState, useSyncExternalStore } from "react";
 import type { z } from "zod";
 import {
-  approveSessionPermission, archiveGoal, bindSession, dispatchGoalSession, patchGoal,
-  refreshSessions, removeGoal, resumeGoalSession, saveGoal, unbindSession,
-  type GoalInput, type GoalPatch, type TrackerSnapshot,
+  addGoalComment, approveSessionPermission, archiveGoal, bindSession, deleteGoalComment,
+  dispatchGoalSession, listGoalTimeline, patchGoal, refreshSessions, removeGoal,
+  resumeGoalSession, saveGoal, unbindSession,
+  type GoalCommentEntry, type GoalInput, type GoalPatch, type GoalStatus,
+  type GoalTimelineListOutput, type TrackerSnapshot,
 } from "../shared/contracts.ts";
-import { fleetStore, goalOwner, localGoalInput, mergeFleet, type FleetStore } from "./fleet-store.ts";
+import { fleetStore, goalOwner, localGoalInput, mergeFleet, scopeSnapshot, scopeTimelineEntry, type FleetStore } from "./fleet-store.ts";
 
 export function createFleetGoalActions(store: FleetStore, defaultHostId: string, hostFilter: string | null, track: (work: () => Promise<TrackerSnapshot>) => Promise<TrackerSnapshot> = (work) => work()) {
   const hosts = store.read();
@@ -60,6 +62,38 @@ export function createFleetGoalActions(store: FleetStore, defaultHostId: string,
         .map((h) => run(h.hostId, (client) => client.rpc(refreshSessions, {}))));
       const failed = results.find((r) => r.status === "rejected");
       if (failed?.status === "rejected") throw failed.reason;
+    },
+    listTimeline: async (
+      key: string,
+      options?: { limit?: number; kind?: "all" | "comment" | "activity" },
+    ): Promise<GoalTimelineListOutput> => {
+      const { hostId, id } = goalOwner(key);
+      const { client } = store.requireHost(hostId);
+      const res = await client.rpc(listGoalTimeline, { goalId: id, ...options });
+      return {
+        total: res.total,
+        entries: res.entries.map((entry) => scopeTimelineEntry(hostId, entry)),
+      };
+    },
+    addComment: async (input: {
+      goalId: string;
+      body: string;
+      nextStatus?: GoalStatus;
+    }): Promise<{ snapshot: TrackerSnapshot; entry: GoalCommentEntry }> => {
+      const { hostId, id } = goalOwner(input.goalId);
+      const { client } = store.requireHost(hostId);
+      let entry!: GoalCommentEntry;
+      const snap = await track(async () => {
+        const res = await client.rpc(addGoalComment, { goalId: id, body: input.body, nextStatus: input.nextStatus });
+        store.apply(hostId, client, res.snapshot);
+        entry = scopeTimelineEntry(hostId, res.entry) as GoalCommentEntry;
+        return scopeSnapshot(hostId, res.snapshot);
+      });
+      return { snapshot: snap, entry };
+    },
+    deleteComment: (key: string, entryId: string) => {
+      const { hostId, id } = goalOwner(key);
+      return run(hostId, (client) => client.rpc(deleteGoalComment, { goalId: id, entryId }));
     },
   };
 }

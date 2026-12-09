@@ -2,11 +2,14 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
+  addGoalComment,
   approveSessionPermission,
   archiveGoal,
   bindSession,
+  deleteGoalComment,
   dispatchGoalSession,
   getSnapshot,
+  listGoalTimeline,
   patchGoal,
   refreshSessions,
   removeGoal,
@@ -156,6 +159,21 @@ export default function contribute(server: PluginServerContext) {
   server.handle(refreshSessions, async (_input, context) => {
     rememberPaseo(context.paseo);
     return (await requireTracker()).syncFleet(context.paseo);
+  });
+
+  server.handle(listGoalTimeline, async ({ goalId, limit, kind }, context) => {
+    rememberPaseo(context.paseo);
+    return (await requireTracker()).listTimeline(goalId, { limit, kind });
+  });
+
+  server.handle(addGoalComment, async ({ goalId, body, nextStatus }, context) => {
+    rememberPaseo(context.paseo);
+    return (await requireTracker()).addComment({ goalId, body, nextStatus });
+  });
+
+  server.handle(deleteGoalComment, async ({ goalId, entryId }, context) => {
+    rememberPaseo(context.paseo);
+    return (await requireTracker()).deleteComment(goalId, entryId);
   });
 
   return async () => {

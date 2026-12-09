@@ -7,16 +7,24 @@ import type {
   ComputationRegistration,
   ComputationTask,
   Goal,
+  GoalActivityEntry,
+  GoalActivityEvent,
+  GoalCommentEntry,
   GoalInput,
   GoalPatch,
+  GoalStatus,
+  GoalTimelineEntry,
+  GoalTimelineListOutput,
   HostInfo,
   KeyResult,
   KeyResultInput,
   LiveSession,
+  TimelineActor,
   TrackerSnapshot,
 } from "../shared/contracts.ts";
 import { goalPatchSchema, keyResultSchema, keyResultsInputSchema } from "../shared/contracts.ts";
 import { deadlineEndMs, isValidDeadline } from "../shared/deadline.ts";
+import { diffLabels, normalizeLabels } from "../shared/labels.ts";
 import {
   boundSessionKey,
   evaluateGoalRadar,
@@ -29,7 +37,7 @@ import {
   wouldCreateParentCycle,
 } from "../shared/health.ts";
 import type { DiscoveredAgent, FleetBridge, PaseoApi } from "./fleet.ts";
-import type { GoalStore } from "./store.ts";
+import { parseIssueNumber, type GoalStore } from "./store.ts";
 import { observeComputation } from "./computation-monitor.ts";
 
 export interface GoalNotifier {
@@ -122,6 +130,59 @@ function parseExplicitDeps(labels?: Record<string, string>, metadata?: Record<st
   return out;
 }
 
+const HUMAN_ACTOR: TimelineActor = { kind: "human", label: "我" };
+const SYSTEM_ACTOR: TimelineActor = { kind: "system", label: "系统" };
+
+function defaultActorForOrigin(origin?: Goal["origin"]): TimelineActor {
+  if (origin?.kind === "agent_tool") return { kind: "agent", label: "Agent" };
+  if (origin?.kind === "handoff") return SYSTEM_ACTOR;
+  return HUMAN_ACTOR;
+}
+
+function summarizeCommentSnippet(body: string): string {
+  const firstLine = body
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .find((line) => line.length > 0) ?? "";
+  const compact = firstLine.replace(/\s+/g, " ");
+  return compact.length > 120 ? `${compact.slice(0, 119)}…` : compact;
+}
+
+function describeKeyResultChanges(prev: readonly KeyResult[], next: readonly KeyResult[]): string | null {
+  const prevById = new Map(prev.map((kr) => [kr.id, kr]));
+  const nextById = new Map(next.map((kr) => [kr.id, kr]));
+  const parts: string[] = [];
+
+  for (const kr of next) {
+    const old = prevById.get(kr.id);
+    if (!old) {
+      parts.push(`新增 KR「${kr.title}」`);
+    } else if (!old.completed && kr.completed) {
+      parts.push(`达成 KR「${kr.title}」`);
+    } else if (old.completed && !kr.completed) {
+      parts.push(`重开 KR「${kr.title}」`);
+    } else if (
+      old.title !== kr.title ||
+      old.currentValue !== kr.currentValue ||
+      old.targetValue !== kr.targetValue ||
+      old.comparison !== kr.comparison ||
+      old.unit !== kr.unit ||
+      old.dueAt !== kr.dueAt ||
+      old.kind !== kr.kind
+    ) {
+      parts.push(
+        kr.kind === "metric"
+          ? `更新 KR「${kr.title}」为 ${kr.currentValue}${kr.unit}`
+          : `更新 KR「${kr.title}」`,
+      );
+    }
+  }
+  for (const kr of prev) {
+    if (!nextById.has(kr.id)) parts.push(`移除 KR「${kr.title}」`);
+  }
+  return parts.length > 0 ? parts.slice(0, 3).join("；") + (parts.length > 3 ? ` 等 ${parts.length} 项` : "") : null;
+}
+
 export class GoalTrackerEngine {
   private readonly store: GoalStore;
   private readonly fleet: FleetBridge | null;
@@ -132,6 +193,7 @@ export class GoalTrackerEngine {
   private readonly computationGraceMs: number;
 
   private goals: Goal[] = [];
+  private nextIssueNumber = 1;
   private selfHost: { serverId: string; label: string } = { serverId: "local", label: "本机" };
   private hosts: HostInfo[] = [{ serverId: "local", label: "本机", self: true, status: "online" }];
   private liveSessions = new Map<string, LiveSession>();
@@ -152,15 +214,79 @@ export class GoalTrackerEngine {
     this.computationGraceMs = options.computationGraceMs ?? 60_000;
   }
 
+  private allocateIdentifier(): string {
+    return `G-${this.nextIssueNumber++}`;
+  }
+
+  private resolveGoal(idOrIdentifier: string): Goal | undefined {
+    const raw = idOrIdentifier.trim();
+    if (!raw) return undefined;
+    const byId = this.goals.find((g) => g.id === raw);
+    if (byId) return byId;
+    const upper = raw.toUpperCase();
+    return this.goals.find((g) => g.identifier && g.identifier.toUpperCase() === upper);
+  }
+
+  private goalLabelById(id: string | null): string | null {
+    if (!id) return null;
+    const found = this.goals.find((g) => g.id === id);
+    if (!found) return id;
+    return found.identifier ? `${found.identifier} ${found.title}` : found.title;
+  }
+
+  private makeActivity(
+    goalId: string,
+    event: GoalActivityEvent,
+    actor: TimelineActor,
+    createdAt: string,
+  ): GoalActivityEntry {
+    return {
+      id: `act-${randomUUID().slice(0, 12)}`,
+      goalId,
+      kind: "activity",
+      createdAt,
+      actor,
+      event,
+    };
+  }
+
+  private async appendTimelineEntries(goal: Goal, entries: readonly GoalTimelineEntry[]): Promise<void> {
+    if (entries.length === 0) return;
+    await this.store.appendTimeline?.(goal.id, entries);
+    const latest = entries[entries.length - 1];
+    goal.lastActivityAt = latest.createdAt;
+  }
+
   async initialize(): Promise<void> {
-    this.goals = (await this.store.read()).map((goal) => goalSchema.parse({
-      ...goal,
-      dueAt: upgradeLegacyDeadline(goal.dueAt),
-      keyResults: (goal.keyResults ?? []).map((result) => ({
-        ...result,
-        dueAt: upgradeLegacyDeadline(result.dueAt),
-      })),
-    }));
+    const loaded = await this.store.read();
+    const persistedNext = (await this.store.readNextIssueNumber?.()) ?? 1;
+    let maxNum = Math.max(0, persistedNext - 1);
+    for (const g of loaded) {
+      const n = parseIssueNumber(g.identifier);
+      if (n > maxNum) maxNum = n;
+    }
+    this.nextIssueNumber = maxNum + 1;
+
+    let backfilled = false;
+    this.goals = loaded.map((goal) => {
+      const parsed = goalSchema.parse({
+        ...goal,
+        labels: normalizeLabels(goal.labels),
+        dueAt: upgradeLegacyDeadline(goal.dueAt),
+        keyResults: (goal.keyResults ?? []).map((result) => ({
+          ...result,
+          dueAt: upgradeLegacyDeadline(result.dueAt),
+        })),
+      });
+      if (!parsed.identifier) {
+        parsed.identifier = this.allocateIdentifier();
+        backfilled = true;
+      }
+      return parsed;
+    });
+    if (backfilled) {
+      await this.store.write(this.goals, this.nextIssueNumber);
+    }
     this.emit();
   }
 
@@ -229,7 +355,7 @@ export class GoalTrackerEngine {
 
   private async persist(): Promise<void> {
     this.lastError = null;
-    await this.store.write(this.goals);
+    await this.store.write(this.goals, this.nextIssueNumber);
     this.emit();
   }
 
@@ -253,7 +379,7 @@ export class GoalTrackerEngine {
     const registration = computationRegistrationSchema.parse(input);
     if (!isAbsolute(registration.progressPath)) throw new Error("计算进度文件必须使用本机绝对路径。");
     await this.enqueueWrite(async () => {
-      const goal = this.goals.find((item) => item.id === registration.goalId);
+      const goal = this.resolveGoal(registration.goalId);
       if (!goal || goal.archivedAt || goal.status === "done" || goal.status === "in_review") {
         throw new Error("只能为未归档、未完成且不在待人审状态的目标登记计算任务。");
       }
@@ -354,6 +480,23 @@ export class GoalTrackerEngine {
             task.attentionAt = new Date(eventAtMs !== undefined && Number.isFinite(eventAtMs) ? eventAtMs : nowMs).toISOString();
             task.handledAt = null;
             task.acknowledgedAt = null;
+            if (task.status !== previousStatus) {
+              await this.appendTimelineEntries(goal, [
+                this.makeActivity(
+                  goal.id,
+                  {
+                    type: "computation_event",
+                    taskId: task.id,
+                    taskTitle: task.title,
+                    status: task.status,
+                    progress: task.progress,
+                    message: task.message,
+                  },
+                  SYSTEM_ACTOR,
+                  task.attentionAt,
+                ),
+              ]);
+            }
           }
           const key = makeSessionKey(task.serverId, task.agentId);
           const live = this.liveSessions.get(key);
@@ -374,7 +517,7 @@ export class GoalTrackerEngine {
           }
         }
       }
-      if (dirty) await this.store.write(this.goals);
+      if (dirty) await this.store.write(this.goals, this.nextIssueNumber);
       return groups;
     });
     this.emit();
@@ -439,7 +582,7 @@ export class GoalTrackerEngine {
             dirty = true;
           }
         }
-        if (dirty) await this.store.write(this.goals);
+        if (dirty) await this.store.write(this.goals, this.nextIssueNumber);
         if (actionError) this.lastError = actionError;
         else if ((notified || nudged) && this.lastError && /^(计算任务提醒发送失败|计算任务需要关注|自动催促失败)/.test(this.lastError)) this.lastError = null;
       });
@@ -451,24 +594,31 @@ export class GoalTrackerEngine {
   // Goal CRUD, Arbitrary Nesting, Archive & Safe Delete
   // ==========================================================================
 
-  async saveGoal(input: GoalInput, originOverride?: Goal["origin"]): Promise<TrackerSnapshot> {
-    return this.enqueueWrite(async () => {
-      // Validate deadlines and KRs before touching the live in-memory goal.
+  async saveGoal(
+    input: GoalInput,
+    originOverride?: Goal["origin"],
+    actorOverride?: TimelineActor,
+  ): Promise<TrackerSnapshot> {
+    let reviewGoal: Goal | null = null;
+    const snap = await this.enqueueWrite(async () => {
+      // Validate deadlines, labels, and KRs before touching the live in-memory goal.
       const dueAt = goalPatchSchema.shape.dueAt.parse(input.dueAt);
+      const labels = input.labels === undefined ? undefined : normalizeLabels(input.labels);
       const nowIso = this.now().toISOString();
       const todayYmd = toDateOnlyString(this.now());
+      const actor = actorOverride ?? defaultActorForOrigin(originOverride);
 
       if (input.id) {
-        const existing = this.goals.find((g) => g.id === input.id);
+        const existing = this.resolveGoal(input.id);
         if (existing) {
-          this.applyPatchInMemory(
+          const { enteredReview, activities } = this.applyPatchInMemory(
             existing,
             {
               id: existing.id,
               title: input.title,
               description: input.description,
               status: input.status,
-              priority: input.priority,
+              labels,
               progress: input.progress,
               keyResults: input.keyResults,
               parentId: input.parentId,
@@ -478,17 +628,18 @@ export class GoalTrackerEngine {
               recoveryMode: input.recoveryMode,
             },
             nowIso,
+            actor,
           );
+          if (enteredReview) reviewGoal = structuredClone(existing);
+          await this.appendTimelineEntries(existing, activities);
           await this.persist();
           return this.snapshot();
         }
       }
 
       const id = input.id ?? `goal-${randomUUID().slice(0, 8)}`;
-      const parentId =
-        input.parentId && this.goals.some((g) => g.id === input.parentId && !g.archivedAt)
-          ? input.parentId
-          : null;
+      const resolvedParent = input.parentId ? this.resolveGoal(input.parentId) : undefined;
+      const parentId = resolvedParent && !resolvedParent.archivedAt ? resolvedParent.id : null;
       const status = input.status ?? "todo";
       const progress =
         typeof input.progress === "number"
@@ -498,20 +649,26 @@ export class GoalTrackerEngine {
             : status === "in_review"
               ? 90
               : null;
+      const origin = originOverride ?? { kind: "manual" as const };
+      const depIds = (input.dependencies ?? []).map((raw) => this.resolveGoal(raw)?.id ?? raw);
 
       const goal: Goal = {
         id,
+        identifier: this.allocateIdentifier(),
         title: input.title.trim(),
         description: input.description ?? "",
         status,
-        priority: input.priority ?? "P2",
+        labels: labels ?? [],
         progress,
         keyResults: normalizeKeyResults(input.keyResults ?? [], [], nowIso),
         parentId,
-        dependencies: normalizeDependencies(this.goals, id, input.dependencies ?? []),
+        dependencies: normalizeDependencies(this.goals, id, depIds),
         sessions: [],
         tasks: [],
         taskAutoNudge: false,
+        commentCount: 0,
+        lastActivityAt: nowIso,
+        lastCommentPreview: null,
         startAt: input.startAt === undefined ? todayYmd : input.startAt,
         dueAt: dueAt ?? null,
         createdAt: nowIso,
@@ -520,7 +677,7 @@ export class GoalTrackerEngine {
         completedAt: status === "done" ? nowIso : null,
         activeMs: 0,
         archivedAt: null,
-        origin: originOverride ?? { kind: "manual" },
+        origin,
         recovery: {
           mode: input.recoveryMode ?? "retry_errors",
           maxAttempts: 2,
@@ -531,24 +688,65 @@ export class GoalTrackerEngine {
       };
 
       this.goals.push(goal);
+      await this.appendTimelineEntries(goal, [
+        this.makeActivity(goal.id, { type: "created", origin: origin.kind }, actor, nowIso),
+      ]);
       await this.persist();
       return this.snapshot();
     });
+
+    if (reviewGoal) {
+      await this.notifyHuman({
+        title: `待人审：${(reviewGoal as Goal).title}`,
+        body: "目标已提交待人工验收，点击打开目标雷达确认完成或打回继续。",
+        key: `goal-review:${(reviewGoal as Goal).id}`,
+        open: { type: "screen", screenId: "goals", params: { goalId: (reviewGoal as Goal).id } },
+      });
+    }
+    return snap;
   }
 
-  private applyPatchInMemory(target: Goal, patch: GoalPatch, nowIso: string): { enteredReview: boolean } {
+  private applyPatchInMemory(
+    target: Goal,
+    patch: GoalPatch,
+    nowIso: string,
+    actor: TimelineActor = HUMAN_ACTOR,
+  ): { enteredReview: boolean; activities: GoalActivityEntry[] } {
     let enteredReview = false;
+    const activities: GoalActivityEntry[] = [];
     const dueAt = goalPatchSchema.shape.dueAt.parse(patch.dueAt);
+    const nextLabels = patch.labels === undefined ? undefined : normalizeLabels(patch.labels);
+    const prevKeyResults = target.keyResults;
     const keyResults = patch.keyResults === undefined
       ? undefined
       : normalizeKeyResults(patch.keyResults, target.keyResults, nowIso);
 
+    const prevStatus = target.status;
+    const prevDueAt = target.dueAt;
+    const prevParentId = target.parentId;
+    const prevDeps = [...target.dependencies];
+
     if (patch.title !== undefined && patch.title.trim()) target.title = patch.title.trim();
     if (patch.description !== undefined) target.description = patch.description;
-    if (patch.priority !== undefined) target.priority = patch.priority;
+    if (nextLabels !== undefined) {
+      const { added, removed } = diffLabels(target.labels, nextLabels);
+      target.labels = nextLabels;
+      if (added.length > 0 || removed.length > 0) {
+        activities.push(this.makeActivity(target.id, { type: "labels_changed", added, removed }, actor, nowIso));
+      }
+    }
     if (patch.startAt !== undefined) target.startAt = patch.startAt;
-    if (dueAt !== undefined) target.dueAt = dueAt;
-    if (keyResults !== undefined) target.keyResults = keyResults;
+    if (dueAt !== undefined && dueAt !== prevDueAt) {
+      target.dueAt = dueAt;
+      activities.push(this.makeActivity(target.id, { type: "due_changed", from: prevDueAt, to: dueAt }, actor, nowIso));
+    }
+    if (keyResults !== undefined) {
+      target.keyResults = keyResults;
+      const krSummary = describeKeyResultChanges(prevKeyResults, keyResults);
+      if (krSummary) {
+        activities.push(this.makeActivity(target.id, { type: "kr_changed", summary: krSummary }, actor, nowIso));
+      }
+    }
     if (patch.taskAutoNudge !== undefined) target.taskAutoNudge = patch.taskAutoNudge;
     if (patch.removeTaskId !== undefined) target.tasks = target.tasks.filter((task) => task.id !== patch.removeTaskId);
     if (patch.dismissTaskId !== undefined) {
@@ -560,17 +758,36 @@ export class GoalTrackerEngine {
     }
 
     if (patch.parentId !== undefined) {
-      const nextParent =
-        patch.parentId && this.goals.some((g) => g.id === patch.parentId && !g.archivedAt)
-          ? patch.parentId
-          : null;
-      if (!wouldCreateParentCycle(this.goals, target.id, nextParent)) {
+      const resolvedParent = patch.parentId ? this.resolveGoal(patch.parentId) : undefined;
+      const nextParent = resolvedParent && !resolvedParent.archivedAt ? resolvedParent.id : null;
+      if (nextParent !== prevParentId && !wouldCreateParentCycle(this.goals, target.id, nextParent)) {
         target.parentId = nextParent;
+        activities.push(
+          this.makeActivity(
+            target.id,
+            {
+              type: "parent_changed",
+              fromId: prevParentId,
+              fromLabel: this.goalLabelById(prevParentId),
+              toId: nextParent,
+              toLabel: this.goalLabelById(nextParent),
+            },
+            actor,
+            nowIso,
+          ),
+        );
       }
     }
 
     if (patch.dependencies !== undefined) {
-      target.dependencies = normalizeDependencies(this.goals, target.id, patch.dependencies);
+      const resolvedDeps = patch.dependencies.map((raw) => this.resolveGoal(raw)?.id ?? raw);
+      const nextDeps = normalizeDependencies(this.goals, target.id, resolvedDeps);
+      target.dependencies = nextDeps;
+      const added = nextDeps.filter((id) => !prevDeps.includes(id)).map((id) => this.goalLabelById(id) ?? id);
+      const removed = prevDeps.filter((id) => !nextDeps.includes(id)).map((id) => this.goalLabelById(id) ?? id);
+      if (added.length > 0 || removed.length > 0) {
+        activities.push(this.makeActivity(target.id, { type: "deps_changed", added, removed }, actor, nowIso));
+      }
     }
 
     if (patch.progress !== undefined) {
@@ -615,17 +832,24 @@ export class GoalTrackerEngine {
       }
     }
 
+    if (target.status !== prevStatus) {
+      activities.push(
+        this.makeActivity(target.id, { type: "status_changed", from: prevStatus, to: target.status }, actor, nowIso),
+      );
+    }
+
     target.updatedAt = nowIso;
-    return { enteredReview };
+    return { enteredReview, activities };
   }
 
-  async patchGoal(patch: GoalPatch): Promise<TrackerSnapshot> {
+  async patchGoal(patch: GoalPatch, actor: TimelineActor = HUMAN_ACTOR): Promise<TrackerSnapshot> {
     let reviewGoal: Goal | null = null;
     const snap = await this.enqueueWrite(async () => {
-      const target = this.goals.find((g) => g.id === patch.id);
+      const target = this.resolveGoal(patch.id);
       if (!target) throw new Error(`找不到目标 ${patch.id}`);
-      const { enteredReview } = this.applyPatchInMemory(target, patch, this.now().toISOString());
+      const { enteredReview, activities } = this.applyPatchInMemory(target, patch, this.now().toISOString(), actor);
       if (enteredReview) reviewGoal = structuredClone(target);
+      await this.appendTimelineEntries(target, activities);
       await this.persist();
       return this.snapshot();
     });
@@ -641,13 +865,129 @@ export class GoalTrackerEngine {
     return snap;
   }
 
-  async archiveGoal(id: string, archived: boolean): Promise<TrackerSnapshot> {
+  // ==========================================================================
+  // Issue Timeline: Comments & Activity
+  // ==========================================================================
+
+  async listTimeline(
+    goalId: string,
+    options: { limit?: number; kind?: "all" | "comment" | "activity" } = {},
+  ): Promise<GoalTimelineListOutput> {
+    const target = this.resolveGoal(goalId);
+    if (!target) throw new Error(`找不到目标 ${goalId}`);
+    const all = (await this.store.readTimeline?.(target.id)) ?? [];
+    const kind = options.kind ?? "all";
+    const filtered = kind === "all" ? all : all.filter((entry) => entry.kind === kind);
+    const total = filtered.length;
+    const limit = options.limit && options.limit > 0 ? options.limit : filtered.length;
+    const entries = limit < filtered.length ? filtered.slice(filtered.length - limit) : filtered;
+    return { entries, total };
+  }
+
+  async getRecentComments(goalId: string, limit = 5): Promise<GoalCommentEntry[]> {
+    const target = this.resolveGoal(goalId);
+    if (!target) return [];
+    const all = (await this.store.readTimeline?.(target.id)) ?? [];
+    const comments = all.filter((entry): entry is GoalCommentEntry => entry.kind === "comment");
+    return comments.slice(-limit);
+  }
+
+  async addComment(input: {
+    goalId: string;
+    body: string;
+    nextStatus?: GoalStatus;
+    actor?: TimelineActor;
+  }): Promise<{ snapshot: TrackerSnapshot; entry: GoalCommentEntry }> {
+    if (!input.body.trim()) throw new Error("评论内容不能为空。");
+    let reviewGoal: Goal | null = null;
+    const author = input.actor ?? HUMAN_ACTOR;
+
+    const result = await this.enqueueWrite(async () => {
+      const target = this.resolveGoal(input.goalId);
+      if (!target) throw new Error(`找不到目标 ${input.goalId}`);
+      const nowIso = this.now().toISOString();
+      const entry: GoalCommentEntry = {
+        id: `cmt-${randomUUID().slice(0, 12)}`,
+        goalId: target.id,
+        kind: "comment",
+        createdAt: nowIso,
+        updatedAt: null,
+        author,
+        body: input.body,
+      };
+      const toAppend: GoalTimelineEntry[] = [entry];
+
+      if (input.nextStatus && input.nextStatus !== target.status) {
+        const { enteredReview, activities } = this.applyPatchInMemory(
+          target,
+          { id: target.id, status: input.nextStatus },
+          nowIso,
+          author,
+        );
+        if (enteredReview) reviewGoal = structuredClone(target);
+        toAppend.push(...activities);
+      }
+
+      target.commentCount += 1;
+      target.lastCommentPreview = {
+        authorLabel: author.label,
+        snippet: summarizeCommentSnippet(input.body),
+        at: nowIso,
+      };
+      target.updatedAt = nowIso;
+      await this.appendTimelineEntries(target, toAppend);
+      await this.persist();
+      return { snapshot: this.snapshot(), entry };
+    });
+
+    if (reviewGoal) {
+      await this.notifyHuman({
+        title: `待人审：${(reviewGoal as Goal).title}`,
+        body: summarizeCommentSnippet(input.body) || "目标已提交待人工验收，点击打开目标雷达确认完成或打回继续。",
+        key: `goal-review:${(reviewGoal as Goal).id}`,
+        open: { type: "screen", screenId: "goals", params: { goalId: (reviewGoal as Goal).id } },
+      });
+    }
+    return result;
+  }
+
+  async deleteComment(goalId: string, entryId: string): Promise<TrackerSnapshot> {
     return this.enqueueWrite(async () => {
-      const target = this.goals.find((g) => g.id === id);
+      const target = this.resolveGoal(goalId);
+      if (!target) throw new Error(`找不到目标 ${goalId}`);
+      const all = (await this.store.readTimeline?.(target.id)) ?? [];
+      const index = all.findIndex((entry) => entry.id === entryId);
+      if (index < 0) throw new Error(`找不到评论 ${entryId}`);
+      if (all[index].kind !== "comment") throw new Error("系统活动记录不可删除。");
+
+      const remaining = [...all.slice(0, index), ...all.slice(index + 1)];
+      await this.store.writeTimeline?.(target.id, remaining);
+
+      const comments = remaining.filter((entry): entry is GoalCommentEntry => entry.kind === "comment");
+      const lastComment = comments[comments.length - 1];
+      const lastEntry = remaining[remaining.length - 1];
+      target.commentCount = comments.length;
+      target.lastCommentPreview = lastComment
+        ? {
+            authorLabel: lastComment.author.label,
+            snippet: summarizeCommentSnippet(lastComment.body),
+            at: lastComment.createdAt,
+          }
+        : null;
+      target.lastActivityAt = lastEntry?.createdAt ?? null;
+      target.updatedAt = this.now().toISOString();
+      await this.persist();
+      return this.snapshot();
+    });
+  }
+
+  async archiveGoal(id: string, archived: boolean, actor: TimelineActor = HUMAN_ACTOR): Promise<TrackerSnapshot> {
+    return this.enqueueWrite(async () => {
+      const target = this.resolveGoal(id);
       if (!target) throw new Error(`找不到目标 ${id}`);
       const nowIso = this.now().toISOString();
       const nowMs = this.now().getTime();
-      const subtree = [target, ...getDescendants(this.goals, id, true)];
+      const subtree = [target, ...getDescendants(this.goals, target.id, true)];
 
       if (archived) {
         for (const item of subtree) {
@@ -676,6 +1016,9 @@ export class GoalTrackerEngine {
         }
       }
 
+      await this.appendTimelineEntries(target, [
+        this.makeActivity(target.id, { type: "archived", archived }, actor, nowIso),
+      ]);
       await this.persist();
       return this.snapshot();
     });
@@ -684,15 +1027,15 @@ export class GoalTrackerEngine {
   async removeGoal(id: string, cascade = false): Promise<TrackerSnapshot> {
     const detachedSessions: Array<{ serverId: string; agentId: string }> = [];
     const snap = await this.enqueueWrite(async () => {
-      const target = this.goals.find((g) => g.id === id);
+      const target = this.resolveGoal(id);
       if (!target) return this.snapshot();
 
-      const removedIds = new Set<string>([id]);
+      const removedIds = new Set<string>([target.id]);
       if (cascade) {
-        for (const d of getDescendants(this.goals, id, true)) removedIds.add(d.id);
+        for (const d of getDescendants(this.goals, target.id, true)) removedIds.add(d.id);
       } else {
         for (const g of this.goals) {
-          if (g.parentId === id) {
+          if (g.parentId === target.id) {
             g.parentId = target.parentId;
             g.updatedAt = this.now().toISOString();
           }
@@ -713,6 +1056,10 @@ export class GoalTrackerEngine {
           g.dependencies = g.dependencies.filter((dep) => !removedIds.has(dep));
           g.updatedAt = this.now().toISOString();
         }
+      }
+
+      for (const removedId of removedIds) {
+        await this.store.deleteTimeline?.(removedId);
       }
 
       await this.persist();
@@ -742,14 +1089,17 @@ export class GoalTrackerEngine {
     title?: string;
     provider?: string;
     role?: BoundSessionRole;
+    actor?: TimelineActor;
   }): Promise<TrackerSnapshot> {
     const serverId = input.serverId?.trim() || this.getSelfHostId();
     const hostLabel = input.hostLabel?.trim() || this.fleet?.getHostLabel(serverId) || this.getSelfHostLabel();
     const key = makeSessionKey(serverId, input.agentId);
+    let resolvedGoalId = input.goalId;
 
     const snap = await this.enqueueWrite(async () => {
-      const target = this.goals.find((g) => g.id === input.goalId);
+      const target = this.resolveGoal(input.goalId);
       if (!target) throw new Error(`找不到目标 ${input.goalId}`);
+      resolvedGoalId = target.id;
       const nowIso = this.now().toISOString();
       const live = this.liveSessions.get(key);
 
@@ -766,6 +1116,7 @@ export class GoalTrackerEngine {
       };
 
       const existingIdx = target.sessions.findIndex((s) => boundSessionKey(s) === key);
+      const isNewBinding = existingIdx < 0;
       if (existingIdx >= 0) {
         target.sessions[existingIdx] = { ...target.sessions[existingIdx], ...nextBound, boundAt: target.sessions[existingIdx].boundAt };
       } else {
@@ -782,29 +1133,69 @@ export class GoalTrackerEngine {
         }
       }
 
+      if (isNewBinding) {
+        await this.appendTimelineEntries(target, [
+          this.makeActivity(
+            target.id,
+            {
+              type: "session_bound",
+              serverId,
+              agentId: input.agentId,
+              sessionTitle: nextBound.title || nextBound.agentId.slice(0, 8),
+              role: nextBound.role,
+            },
+            input.actor ?? HUMAN_ACTOR,
+            nowIso,
+          ),
+        ]);
+      }
+
       target.updatedAt = nowIso;
       await this.persist();
       return this.snapshot();
     });
 
-    void this.fleet?.setAgentGoalMetadata(serverId, input.agentId, input.goalId);
+    void this.fleet?.setAgentGoalMetadata(serverId, input.agentId, resolvedGoalId);
     return snap;
   }
 
-  async unbindSession(goalId: string, agentId: string, serverIdInput?: string): Promise<TrackerSnapshot> {
+  async unbindSession(
+    goalId: string,
+    agentId: string,
+    serverIdInput?: string,
+    actor: TimelineActor = HUMAN_ACTOR,
+  ): Promise<TrackerSnapshot> {
     const snap = await this.enqueueWrite(async () => {
-      const target = this.goals.find((g) => g.id === goalId);
+      const target = this.resolveGoal(goalId);
       if (!target) return this.snapshot();
 
-      const before = target.sessions.length;
+      const removed: BoundSession[] = [];
       target.sessions = target.sessions.filter((s) => {
         if (s.agentId !== agentId) return true;
         if (serverIdInput && s.serverId !== serverIdInput) return true;
+        removed.push(s);
         return false;
       });
 
-      if (target.sessions.length !== before) {
-        target.updatedAt = this.now().toISOString();
+      if (removed.length > 0) {
+        const nowIso = this.now().toISOString();
+        await this.appendTimelineEntries(
+          target,
+          removed.map((session) =>
+            this.makeActivity(
+              target.id,
+              {
+                type: "session_unbound",
+                serverId: session.serverId,
+                agentId: session.agentId,
+                sessionTitle: session.title || session.agentId.slice(0, 8),
+              },
+              actor,
+              nowIso,
+            ),
+          ),
+        );
+        target.updatedAt = nowIso;
         await this.persist();
       }
       return this.snapshot();
@@ -826,16 +1217,17 @@ export class GoalTrackerEngine {
 
   async resumeSession(goalId: string, serverId: string, agentId: string, customPrompt?: string): Promise<TrackerSnapshot> {
     if (!this.fleet) throw new Error("Fleet 不可用，无法恢复会话。");
-    const target = this.goals.find((g) => g.id === goalId);
+    const target = this.resolveGoal(goalId);
     if (!target) throw new Error(`找不到目标 ${goalId}`);
 
+    const idRef = target.identifier ? `${target.identifier} / ${target.id}` : target.id;
     const prompt =
       customPrompt?.trim() ||
-      `请继续推进目标「${target.title}」(id: ${target.id})。${target.tasks.some((task) => makeSessionKey(task.serverId, task.agentId) === makeSessionKey(serverId, agentId) && task.attentionAt && !task.acknowledgedAt) ? "请先调用 goal_list 检查后台计算状态和结果，避免重复启动仍在运行或已完成的计算。" : ""}完成后请调用 \`goal_save\` 将状态更新为 \`in_review\`（待人审）或 \`done\`（已完成），并同步最新进度。`;
+      `请继续推进目标「${target.title}」(${idRef})。${target.tasks.some((task) => makeSessionKey(task.serverId, task.agentId) === makeSessionKey(serverId, agentId) && task.attentionAt && !task.acknowledgedAt) ? "请先调用 goal_list 检查后台计算状态和结果，避免重复启动仍在运行或已完成的计算。" : ""}推进过程中的关键结论、卡点或交接说明请用 \`goal_comment\` 记录；完成后请调用 \`goal_save\` 将状态更新为 \`in_review\`（待人审）或 \`done\`（已完成），并同步最新进度。`;
 
     await this.fleet.sendPrompt(serverId, agentId, prompt);
     await this.patchGoal({
-      id: goalId,
+      id: target.id,
       status: target.status === "in_review" || target.status === "todo" ? "in_progress" : target.status,
       clearPendingCheck: true,
     });
@@ -850,18 +1242,24 @@ export class GoalTrackerEngine {
     prompt?: string;
   }): Promise<TrackerSnapshot> {
     if (!this.fleet) throw new Error("Fleet 不可用，无法派发新会话。");
-    const target = this.goals.find((g) => g.id === input.goalId);
+    const target = this.resolveGoal(input.goalId);
     if (!target) throw new Error(`找不到目标 ${input.goalId}`);
 
+    const recentComments = await this.getRecentComments(target.id, 5);
+    const idRef = target.identifier ? `${target.identifier} / ${target.id}` : target.id;
     const prompt =
       input.prompt?.trim() ||
       [
-        `请推进目标「${target.title}」(id: ${target.id})。`,
+        `请推进目标「${target.title}」(${idRef})。`,
+        target.labels.length ? `标签：${target.labels.map((label) => `#${label}`).join(" ")}` : "",
         target.description ? `背景与要求：${target.description}` : "",
         target.dueAt ? `截止日期：${target.dueAt}` : "",
         ...formatKeyResults(target),
         target.keyResults.length ? "KR 是可验证的结果，不是子任务完成率；请在验证后更新 keyResults 的 currentValue 或 boolean completed，并保留其他 KR。" : "",
-        `推进过程中请按需调用 \`goal_save\` 更新 progress；如拆分子任务或 handoff，请保持清晰结构；达到可验收状态时标记 \`status: "in_review"\` 或完成后标记 \`status: "done"\`。`,
+        recentComments.length
+          ? `最近讨论记录：\n${recentComments.map((c) => `- [${c.author.label}] ${summarizeCommentSnippet(c.body)}`).join("\n")}`
+          : "",
+        `推进过程中请优先使用 \`goal_comment\` 记录阶段进展、验证结论、卡点或交接备注（不要反复覆盖原描述），按需调用 \`goal_save\` 更新 progress；达到可验收状态时标记 \`status: "in_review"\` 或完成后标记 \`status: "done"\`。`,
       ]
         .filter(Boolean)
         .join("\n");
@@ -972,10 +1370,11 @@ export class GoalTrackerEngine {
 
       const childGoal: Goal = {
         id: childId,
+        identifier: this.allocateIdentifier(),
         title: childTitle,
         description: `由父会话自动 Handoff 派发（${agent.serverId === this.getSelfHostId() ? "本机" : hostLabel}）。`,
         status: "in_progress",
-        priority: "P2",
+        labels: [],
         progress: 0,
         keyResults: [],
         parentId: parentGoal.id,
@@ -995,6 +1394,9 @@ export class GoalTrackerEngine {
         ],
         tasks: [],
         taskAutoNudge: false,
+        commentCount: 0,
+        lastActivityAt: nowIso,
+        lastCommentPreview: null,
         startAt: toDateOnlyString(now),
         dueAt: parentGoal.dueAt,
         createdAt: nowIso,
@@ -1018,6 +1420,9 @@ export class GoalTrackerEngine {
       };
 
       this.goals.push(childGoal);
+      await this.appendTimelineEntries(childGoal, [
+        this.makeActivity(childGoal.id, { type: "created", origin: "handoff" }, SYSTEM_ACTOR, nowIso),
+      ]);
       if (parentGoal.status === "todo") {
         parentGoal.status = "in_progress";
         parentGoal.startedAt = parentGoal.startedAt ?? nowIso;
@@ -1144,7 +1549,7 @@ export class GoalTrackerEngine {
             }
           }
         }
-        if (dirty) await this.store.write(this.goals);
+        if (dirty) await this.store.write(this.goals, this.nextIssueNumber);
       });
 
       // Automatically adapt Handoff children discovered on ANY host (local or remote!)
@@ -1246,7 +1651,7 @@ export class GoalTrackerEngine {
           if (dirty) g.updatedAt = nowIso;
         }
       }
-      if (dirty) await this.store.write(this.goals);
+      if (dirty) await this.store.write(this.goals, this.nextIssueNumber);
     });
     this.emit();
   }
@@ -1331,13 +1736,22 @@ export class GoalTrackerEngine {
 
         // Case 2: Goal is awaiting human review -> notify immediately, never auto-resume
         if (g.status === "in_review") {
+          const summary = lastSummary || "会话已提交成果，等待人工验收";
           g.recovery.pendingCheck = {
             reason: "awaiting_review",
             sessionKey: key,
             sessionTitle,
-            summary: lastSummary || "会话已提交成果，等待人工验收",
+            summary,
             at: nowIso,
           };
+          await this.appendTimelineEntries(g, [
+            this.makeActivity(
+              g.id,
+              { type: "recovery_event", reason: "awaiting_review", summary },
+              { kind: "agent", label: sessionTitle, serverId, agentId: agent.id, provider: agent.provider },
+              nowIso,
+            ),
+          ]);
           g.updatedAt = nowIso;
           dirty = true;
           toNotify.push({
@@ -1359,6 +1773,18 @@ export class GoalTrackerEngine {
           if (g.recovery.mode !== "notify_only" && underLimit && cooldownOk && this.fleet) {
             g.recovery.attempts += 1;
             g.recovery.lastAttemptAt = nowIso;
+            await this.appendTimelineEntries(g, [
+              this.makeActivity(
+                g.id,
+                {
+                  type: "recovery_event",
+                  reason: "auto_retry",
+                  summary: `会话「${sessionTitle}」执行失败，触发第 ${g.recovery.attempts}/${g.recovery.maxAttempts} 次自动恢复。`,
+                },
+                SYSTEM_ACTOR,
+                nowIso,
+              ),
+            ]);
             g.updatedAt = nowIso;
             dirty = true;
             toAutoResume.push({
@@ -1367,13 +1793,17 @@ export class GoalTrackerEngine {
               prompt: `上一轮执行出现异常中止，这是第 ${g.recovery.attempts}/${g.recovery.maxAttempts} 次自动恢复：请检查状态并继续推进目标「${g.title}」(id: ${g.id})；如遇需要人类介入的阻断，请说明原因并将目标状态改为 \`in_review\`。`,
             });
           } else {
+            const summary = lastSummary || "会话异常失败且已触发自动恢复熔断，需要人工介入。";
             g.recovery.pendingCheck = {
               reason: "session_failed",
               sessionKey: key,
               sessionTitle,
-              summary: lastSummary || "会话异常失败且已触发自动恢复熔断，需要人工介入。",
+              summary,
               at: nowIso,
             };
+            await this.appendTimelineEntries(g, [
+              this.makeActivity(g.id, { type: "recovery_event", reason: "session_failed", summary }, SYSTEM_ACTOR, nowIso),
+            ]);
             g.updatedAt = nowIso;
             dirty = true;
             toNotify.push({
@@ -1391,6 +1821,18 @@ export class GoalTrackerEngine {
           if (g.recovery.mode === "auto_continue" && underLimit && cooldownOk && this.fleet) {
             g.recovery.attempts += 1;
             g.recovery.lastAttemptAt = nowIso;
+            await this.appendTimelineEntries(g, [
+              this.makeActivity(
+                g.id,
+                {
+                  type: "recovery_event",
+                  reason: "auto_continue",
+                  summary: `会话「${sessionTitle}」停住未完成，触发第 ${g.recovery.attempts}/${g.recovery.maxAttempts} 次自动轻推。`,
+                },
+                SYSTEM_ACTOR,
+                nowIso,
+              ),
+            ]);
             g.updatedAt = nowIso;
             dirty = true;
             toAutoResume.push({
@@ -1399,13 +1841,22 @@ export class GoalTrackerEngine {
               prompt: `目标「${g.title}」(id: ${g.id}) 仍处于进行中（第 ${g.recovery.attempts}/${g.recovery.maxAttempts} 次检查）：如果还有剩余步骤请继续推进；如果已完成或需要人类决策/验收，请调用 \`goal_save\` 将状态更新为 \`done\` 或 \`in_review\`。`,
             });
           } else {
+            const summary = lastSummary || `会话「${sessionTitle}」已停止，但目标仍未标记完成或送人审。`;
             g.recovery.pendingCheck = {
               reason: "session_completed_unfinished",
               sessionKey: key,
               sessionTitle,
-              summary: lastSummary || `会话「${sessionTitle}」已停止，但目标仍未标记完成或送人审。`,
+              summary,
               at: nowIso,
             };
+            await this.appendTimelineEntries(g, [
+              this.makeActivity(
+                g.id,
+                { type: "recovery_event", reason: "session_completed_unfinished", summary },
+                SYSTEM_ACTOR,
+                nowIso,
+              ),
+            ]);
             g.updatedAt = nowIso;
             dirty = true;
             toNotify.push({
@@ -1418,7 +1869,7 @@ export class GoalTrackerEngine {
         }
       }
 
-      if (dirty) await this.store.write(this.goals);
+      if (dirty) await this.store.write(this.goals, this.nextIssueNumber);
     });
 
     this.emit();
@@ -1456,8 +1907,11 @@ export class GoalTrackerEngine {
         summary,
         at: nowIso,
       };
+      await this.appendTimelineEntries(g, [
+        this.makeActivity(g.id, { type: "recovery_event", reason: "session_failed", summary }, SYSTEM_ACTOR, nowIso),
+      ]);
       g.updatedAt = nowIso;
-      await this.store.write(this.goals);
+      await this.store.write(this.goals, this.nextIssueNumber);
     });
     this.emit();
     await this.notifyHuman({
@@ -1563,15 +2017,19 @@ export class GoalTrackerEngine {
             return live && live.hostOnline && (live.status === "running" || live.status === "initializing");
           });
           if (!otherRunning) {
+            const summary = archived
+              ? `绑定会话「${sessionTitle}」已归档，但目标仍未完成。`
+              : `绑定会话「${sessionTitle}」已关闭退出，但目标仍未完成。`;
             g.recovery.pendingCheck = {
               reason: "session_closed",
               sessionKey: key,
               sessionTitle,
-              summary: archived
-                ? `绑定会话「${sessionTitle}」已归档，但目标仍未完成。`
-                : `绑定会话「${sessionTitle}」已关闭退出，但目标仍未完成。`,
+              summary,
               at: nowIso,
             };
+            await this.appendTimelineEntries(g, [
+              this.makeActivity(g.id, { type: "recovery_event", reason: "session_closed", summary }, SYSTEM_ACTOR, nowIso),
+            ]);
             g.updatedAt = nowIso;
             dirty = true;
             notifyList.push({
@@ -1582,7 +2040,7 @@ export class GoalTrackerEngine {
           }
         }
       }
-      if (dirty) await this.store.write(this.goals);
+      if (dirty) await this.store.write(this.goals, this.nextIssueNumber);
     });
 
     this.emit();
@@ -1630,10 +2088,13 @@ export class GoalTrackerEngine {
               : g.sessions.length > 0
                 ? ` [${g.sessions.length} bound]`
                 : "";
+        const idPrefix = g.identifier ? `${g.identifier} ` : "";
+        const labelTag = g.labels.length > 0 ? ` labels:[${g.labels.map((l) => `#${l}`).join(",")}]` : "";
+        const commentTag = g.commentCount > 0 ? ` comments:${g.commentCount}` : "";
         const dueTag = g.dueAt ? ` due:${g.dueAt}(${h.dueLabel})` : "";
         const depTag = g.dependencies.length > 0 ? ` deps:[${g.dependencies.join(",")}]` : "";
         lines.push(
-          `${indent}- [${g.status} | ${h.verdictText} | ${h.progress}%] ${g.title} (id: ${g.id})${sessTag}${dueTag}${depTag} active:${formatDuration(h.subtreeActiveMs)}`,
+          `${indent}- [${g.status} | ${h.verdictText} | ${h.progress}%] ${idPrefix}${g.title} (id: ${g.id})${labelTag}${commentTag}${sessTag}${dueTag}${depTag} active:${formatDuration(h.subtreeActiveMs)}`,
         );
         for (const result of formatKeyResults(g)) lines.push(`${indent}  ${result}`);
         for (const task of g.tasks) {

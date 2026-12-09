@@ -1,6 +1,6 @@
 import { defineAgentTool, type PluginServerContext } from "@getpaseo/plugin/server";
 import { z } from "zod";
-import { computationRegistrationSchema, goalInputSchema } from "../shared/contracts.ts";
+import { computationRegistrationSchema, goalInputSchema, goalStatusSchema } from "../shared/contracts.ts";
 import { isAllowlistedGoalToolPermission } from "./allowlist.ts";
 import { extractParentSessionKey, type FleetBridge, type PaseoApi } from "./fleet.ts";
 import { formatKeyResults, type GoalTrackerEngine } from "./tracker.ts";
@@ -23,15 +23,36 @@ export function registerTrackerHooks(
 
       const selfId = tracker.getSelfHostId();
       const boundGoals = tracker.findGoalsForSession(selfId, request.agentId);
+      const sessionActor = {
+        kind: "agent" as const,
+        label: request.title?.trim() || request.provider || request.agentId.slice(0, 8),
+        serverId: selfId,
+        agentId: request.agentId,
+        provider: request.provider,
+      };
       const nextSystemPrompt = [...(request.appendSystemPrompt ?? [])];
       if (boundGoals.length > 0) {
+        const goalLines = await Promise.all(
+          boundGoals.map(async (g) => {
+            const recentComments = await tracker.getRecentComments(g.id, 5);
+            const idPart = g.identifier ? `${g.identifier} · id: ${g.id}` : `id: ${g.id}`;
+            const labelPart = g.labels.length > 0 ? `, labels: ${g.labels.map((l) => `#${l}`).join(" ")}` : "";
+            const duePart = g.dueAt ? `, due: ${g.dueAt}` : "";
+            const krLines = formatKeyResults(g).map((line) => `\n  ${line}`).join("");
+            const commentLines = recentComments.length > 0
+              ? `\n  Recent comments:\n${recentComments
+                  .map((c) => {
+                    const snippet = c.body.trim().replace(/\s+/g, " ");
+                    const clipped = snippet.length > 200 ? `${snippet.slice(0, 199)}…` : snippet;
+                    return `  - [${c.author.label} @ ${c.createdAt}] ${clipped}`;
+                  })
+                  .join("\n")}`
+              : "";
+            return `- [${g.status}${typeof g.progress === "number" ? ` ${g.progress}%` : ""}] ${g.title} (${idPart}${labelPart}${duePart})${krLines}${commentLines}`;
+          }),
+        );
         nextSystemPrompt.push(
-          `## Bound Paseo Goals\nThis session is advancing:\n${boundGoals
-            .map(
-              (g) =>
-                `- [${g.status}${typeof g.progress === "number" ? ` ${g.progress}%` : ""}] ${g.title} (id: ${g.id}${g.dueAt ? `, due: ${g.dueAt}` : ""})${formatKeyResults(g).map((line) => `\n  ${line}`).join("")}`,
-            )
-            .join("\n")}\nUse \`goal_list\` / \`goal_save\` to update \`progress\` (0-100), add nested sub-goals (\`parentId\`) or dependencies (\`dependencies\`), set \`status: "in_review"\` when ready for human approval/review, or \`status: "done"\` when complete. Key results measure verified outcomes separately from task progress. Update metric KR currentValue after measurement, or boolean KR completed only after verification. Supplying keyResults replaces the list: retain the other entries and existing IDs; omit keyResults to preserve it. KRs do not automatically complete the goal.`,
+          `## Bound Paseo Goals\nThis session is advancing:\n${goalLines.join("\n")}\nUse \`goal_comment\` to record progress updates, verified findings, blockers, deliverable links, or handoff notes in the issue timeline (avoid overwriting \`description\`), and \`goal_timeline\` to inspect full comment/activity history. Use \`goal_list\` / \`goal_save\` to update \`progress\` (0-100), \`labels\`, nested sub-goals (\`parentId\`), or dependencies (\`dependencies\`), set \`status: "in_review"\` when ready for human approval/review, or \`status: "done"\` when complete. Key results measure verified outcomes separately from task progress. Update metric KR currentValue after measurement, or boolean KR completed only after verification. Supplying keyResults replaces the list: retain the other entries and existing IDs; omit keyResults to preserve it. KRs do not automatically complete the goal.`,
         );
         nextSystemPrompt.push(
           `## Long-running computations
@@ -67,16 +88,72 @@ The tracker consumes reports while this session is idle. Task completion does no
           name: "goal_save",
           title: "Create or Update Goal",
           description:
-            "Create a nested goal/sub-goal or update an existing goal (parentId, dependencies, progress 0-100, startAt, dueAt, status todo|in_progress|in_review|done, recoveryMode). dueAt accepts ISO timestamps with explicit timezone for hourly deadlines (e.g. 2026-12-07T18:00:00+08:00); legacy YYYY-MM-DD means end of that day. keyResults replaces the entire KR list (preserve other entries and IDs, omit to preserve, [] to clear). Each KR has title, optional id, kind metric|boolean, currentValue, targetValue, comparison gte|lte, unit, independent dueAt; metric completion is automatic, boolean completed requires verified evidence. KR completion does not change goal execution progress/status.",
+            "Create a nested goal/sub-goal or update an existing goal by id or short identifier like G-1 (parentId, dependencies, labels, progress 0-100, startAt, dueAt, status todo|in_progress|in_review|done, recoveryMode). Omit labels to preserve existing labels, or pass [] to clear. dueAt accepts ISO timestamps with explicit timezone for hourly deadlines (e.g. 2026-12-07T18:00:00+08:00); legacy YYYY-MM-DD means end of that day. keyResults replaces the entire KR list (preserve other entries and IDs, omit to preserve, [] to clear). Prefer goal_comment for progress notes instead of rewriting description.",
           input: goalInputSchema,
           async execute(input) {
             const t = await options.getTracker();
             if (!t) return { isError: true, text: "Goal tracker not ready." };
-            const snap = await t.saveGoal(input, { kind: "agent_tool" });
-            const saved = input.id ? snap.goals.find((g) => g.id === input.id) : snap.goals[snap.goals.length - 1];
+            const snap = await t.saveGoal(input, { kind: "agent_tool" }, sessionActor);
+            const saved = input.id
+              ? snap.goals.find((g) => g.id === input.id || g.identifier.toUpperCase() === input.id!.trim().toUpperCase())
+              : snap.goals[snap.goals.length - 1];
+            const idPart = saved?.identifier ? `${saved.identifier}, id: ${saved.id}` : `id: ${saved?.id ?? ""}`;
+            const labelPart = saved?.labels.length ? `, labels: ${saved.labels.map((l) => `#${l}`).join(" ")}` : "";
             return {
-              text: `Saved goal "${saved?.title ?? input.title}" (id: ${saved?.id ?? ""}, status: ${saved?.status ?? "todo"}, progress: ${saved?.progress ?? 0}%, KR: ${saved?.keyResults.filter((result) => result.completed).length ?? 0}/${saved?.keyResults.length ?? 0}).${saved?.keyResults.length ? `\n${formatKeyResults(saved).join("\n")}` : ""}`,
+              text: `Saved goal "${saved?.title ?? input.title}" (${idPart}, status: ${saved?.status ?? "todo"}, progress: ${saved?.progress ?? 0}%${labelPart}, KR: ${saved?.keyResults.filter((result) => result.completed).length ?? 0}/${saved?.keyResults.length ?? 0}).${saved?.keyResults.length ? `\n${formatKeyResults(saved).join("\n")}` : ""}`,
             };
+          },
+        }),
+        defineAgentTool({
+          name: "goal_comment",
+          title: "Comment on Goal Timeline",
+          description:
+            "Append a Markdown comment to a goal's Activity & Comments timeline (by id or short identifier like G-1). Use this for progress updates, verified results, deliverable links, blockers, or handoff context instead of overwriting description. Optionally pass nextStatus (todo|in_progress|in_review|done) to transition status together with the comment.",
+          input: z.object({
+            goalId: z.string().trim().min(1),
+            body: z.string().max(20_000).refine((s) => s.trim().length > 0, "Comment body cannot be empty."),
+            nextStatus: goalStatusSchema.optional(),
+          }),
+          async execute(input) {
+            const t = await options.getTracker();
+            if (!t) return { isError: true, text: "Goal tracker not ready." };
+            const { snapshot, entry } = await t.addComment({
+              goalId: input.goalId,
+              body: input.body,
+              nextStatus: input.nextStatus,
+              actor: sessionActor,
+            });
+            const goal = snapshot.goals.find((g) => g.id === entry.goalId);
+            return {
+              text: `Posted comment ${entry.id} on ${goal?.identifier ? `${goal.identifier} ` : ""}"${goal?.title ?? input.goalId}" (status: ${goal?.status ?? "unknown"}, comments: ${goal?.commentCount ?? 1}).`,
+            };
+          },
+        }),
+        defineAgentTool({
+          name: "goal_timeline",
+          title: "Read Goal Comments & Activity",
+          description:
+            "Read a goal's chronological Comments & Activity timeline (by id or short identifier like G-1). Filter by kind all|comment|activity and optionally cap with limit.",
+          input: z.object({
+            goalId: z.string().trim().min(1),
+            kind: z.enum(["all", "comment", "activity"]).optional(),
+            limit: z.number().int().min(1).max(200).optional(),
+          }),
+          async execute(input) {
+            const t = await options.getTracker();
+            if (!t) return { isError: true, text: "Goal tracker not ready." };
+            const { entries, total } = await t.listTimeline(input.goalId, {
+              kind: input.kind ?? "all",
+              limit: input.limit ?? 50,
+            });
+            if (entries.length === 0) return { text: `No timeline entries yet for ${input.goalId}.` };
+            const lines = entries.map((entry) => {
+              if (entry.kind === "comment") {
+                return `[COMMENT ${entry.createdAt}] ${entry.author.label}:\n${entry.body}`;
+              }
+              return `[ACTIVITY ${entry.createdAt}] ${entry.actor.label}: ${JSON.stringify(entry.event)}`;
+            });
+            return { text: `Timeline (${entries.length}/${total}):\n${lines.join("\n\n")}` };
           },
         }),
         defineAgentTool({
@@ -96,7 +173,7 @@ The tracker consumes reports while this session is idle. Task completion does no
             const targetAgentId = input.agentId ?? request.agentId;
             const targetServerId = input.serverId ?? t.getSelfHostId();
             if (input.action === "unbind") {
-              await t.unbindSession(input.goalId, targetAgentId, targetServerId);
+              await t.unbindSession(input.goalId, targetAgentId, targetServerId, sessionActor);
               return { text: `Unbound session ${targetServerId}:${targetAgentId} from goal ${input.goalId}.` };
             }
             await t.bindSession({
@@ -106,6 +183,7 @@ The tracker consumes reports while this session is idle. Task completion does no
               workspaceId: request.workspaceId,
               title: request.title ?? undefined,
               provider: request.provider,
+              actor: sessionActor,
             });
             return { text: `Bound session ${targetServerId}:${targetAgentId} to goal ${input.goalId}.` };
           },

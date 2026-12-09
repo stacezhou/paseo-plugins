@@ -122,6 +122,36 @@ describe("multi-host goals", () => {
       const hostClient = {
         rpc: (async (contract: { name: string }, input: unknown) => {
           calls.push({ hostId, method: contract.name, input });
+          if (contract.name === "goal.timeline.list") {
+            return {
+              total: 1,
+              entries: [
+                {
+                  id: "cmt-1",
+                  goalId: "child",
+                  kind: "comment",
+                  createdAt: "2026-12-07T00:00:00Z",
+                  updatedAt: null,
+                  author: { kind: "agent", label: "Codex", serverId: "local", agentId: "ag-1" },
+                  body: "hello",
+                },
+              ],
+            };
+          }
+          if (contract.name === "goal.comment.add") {
+            return {
+              snapshot: snapshot(),
+              entry: {
+                id: "cmt-2",
+                goalId: "child",
+                kind: "comment",
+                createdAt: "2026-12-07T00:01:00Z",
+                updatedAt: null,
+                author: { kind: "human", label: "我" },
+                body: "looks good",
+              },
+            };
+          }
           return snapshot();
         }) as NonNullable<TrackerHost["client"]>["rpc"],
       };
@@ -129,10 +159,10 @@ describe("multi-host goals", () => {
     }
     const actions = createFleetGoalActions(store, "A", null);
     const key = goalKey("B", "child");
-    await actions.saveGoal({ title: "New root", description: "", priority: "P1" });
+    await actions.saveGoal({ title: "New root", description: "", labels: ["紧急"] });
     await createFleetGoalActions(store, "A", "B").saveGoal({ title: "Filtered root", description: "" });
     await actions.saveGoal({ title: "Subgoal", description: "", parentId: key });
-    await actions.patchGoal({ id: key, title: "Edited", priority: "P0", dependencies: [goalKey("B", "root")] });
+    await actions.patchGoal({ id: key, title: "Edited", labels: ["bug", "阻塞"], dependencies: [goalKey("B", "root")] });
     await actions.archiveGoal(key, true);
     await actions.removeGoal(key, true);
     await actions.bindSession({ goalId: key, serverId: "C", agentId: "session" });
@@ -140,13 +170,22 @@ describe("multi-host goals", () => {
     await actions.approvePermission(key, "C", "session", "permission");
     await actions.resumeSession(key, "C", "session", "Continue");
     await actions.dispatchSession({ goalId: key, serverId: "C" });
+    const timeline = await actions.listTimeline(key);
+    assert.equal(timeline.entries[0].goalId, key);
+    assert.equal(timeline.entries[0].kind === "comment" ? timeline.entries[0].author.serverId : "", "B");
+    const added = await actions.addComment({ goalId: key, body: "looks good", nextStatus: "done" });
+    assert.equal(added.entry.goalId, key);
+    await actions.deleteComment(key, "cmt-2");
     assert.equal(calls[0].hostId, "A");
-    assert.deepEqual(calls[0].input, { title: "New root", description: "", priority: "P1" });
+    assert.deepEqual(calls[0].input, { title: "New root", description: "", labels: ["紧急"] });
     assert.ok(calls.slice(1).every((call) => call.hostId === "B"));
     assert.deepEqual(calls[2].input, { title: "Subgoal", description: "", parentId: "child" });
-    assert.deepEqual(calls[3].input, { id: "child", title: "Edited", priority: "P0", dependencies: ["root"] });
+    assert.deepEqual(calls[3].input, { id: "child", title: "Edited", labels: ["bug", "阻塞"], dependencies: ["root"] });
     assert.deepEqual(calls[8].input, { serverId: "C", agentId: "session", requestId: "permission" });
     assert.deepEqual(calls[10].input, { goalId: "child", serverId: "C" });
+    assert.deepEqual(calls[11].input, { goalId: "child" });
+    assert.deepEqual(calls[12].input, { goalId: "child", body: "looks good", nextStatus: "done" });
+    assert.deepEqual(calls[13].input, { goalId: "child", entryId: "cmt-2" });
     assert.equal(store.read()[1].snapshot?.goals[0].id, goalKey("B", "root"));
     await actions.refreshSessions();
     assert.deepEqual(calls.slice(-2).map((call) => call.hostId), ["A", "B"]);

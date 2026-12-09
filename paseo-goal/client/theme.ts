@@ -1,14 +1,12 @@
 import { PixelRatio, Platform, StyleSheet } from "react-native";
 import type { PluginScreenProps } from "@getpaseo/plugin/client";
-import type { GoalPriority, GoalStatus, LiveSession, RecoveryMode } from "../shared/contracts";
+import type { GoalStatus, LiveSession, RecoveryMode } from "../shared/contracts";
 import type { HealthLevel } from "../shared/health";
 import { addDaysDeadline } from "../shared/deadline";
 
 export type Colors = PluginScreenProps["theme"]["colors"];
 
 export const STATUS_ORDER: readonly GoalStatus[] = ["todo", "in_progress", "in_review", "done"];
-
-export const PRIORITY_ORDER: readonly GoalPriority[] = ["P0", "P1", "P2", "P3"];
 
 export const STATUS_META: Record<GoalStatus, { label: string; short: string }> = {
   todo: { label: "待启动", short: "待启动" },
@@ -23,7 +21,7 @@ export const RECOVERY_MODE_META: Record<RecoveryMode, { label: string; desc: str
   notify_only: { label: "仅提醒人类", desc: "绝不自动发消息，仅即时推送通知与卡点卡片" },
 };
 
-export type ColumnId = "priority" | "progress" | "session" | "due" | "health" | "deps" | "activeDur" | "elapsedDur";
+export type ColumnId = "labels" | "progress" | "session" | "due" | "health" | "deps" | "activeDur" | "elapsedDur";
 
 export interface ColumnDef {
   id: ColumnId;
@@ -35,7 +33,7 @@ export interface ColumnDef {
 }
 
 export const COLUMN_DEFS: readonly ColumnDef[] = [
-  { id: "priority", label: "优先级", hint: "P0 最高 / P3 最低", width: 64, align: "left", defaultOn: true },
+  { id: "labels", label: "标签", hint: "自定义标签分类", width: 124, align: "left", defaultOn: true },
   { id: "progress", label: "进展", hint: "进度条 + 今日标尺", width: 112, align: "left", defaultOn: true },
   { id: "session", label: "活跃会话", hint: "实时推进 / 待审批", width: 108, align: "left", defaultOn: true },
   { id: "due", label: "截止时间", hint: "小时级倒计时 / 逾期", width: 112, align: "right", defaultOn: true },
@@ -94,11 +92,24 @@ export function statusColor(status: GoalStatus, colors: Colors): string {
   return colors.foregroundMuted;
 }
 
-export function priorityColor(priority: GoalPriority, colors: Colors): string {
-  if (priority === "P0") return colors.statusDanger;
-  if (priority === "P1") return colors.statusWarning;
-  if (priority === "P2") return colors.accent;
-  return colors.foregroundMuted;
+export function labelStyle(
+  label: string,
+  colors: Colors,
+  palette: GoalPalette,
+): { bg: string; border: string; text: string } {
+  let hash = 0;
+  const key = label.trim().toLowerCase();
+  for (let i = 0; i < key.length; i++) {
+    hash = (hash * 31 + key.charCodeAt(i)) >>> 0;
+  }
+  const tones = [
+    { bg: palette.accentSoft, border: palette.accentBorder, text: colors.accent },
+    { bg: palette.warningSoft, border: palette.warningBorder, text: colors.statusWarning },
+    { bg: palette.successSoft, border: palette.successBorder, text: colors.statusSuccess },
+    { bg: palette.dangerSoft, border: palette.dangerBorder, text: colors.statusDanger },
+    { bg: palette.elevated, border: palette.borderStrong, text: colors.foreground },
+  ];
+  return tones[hash % tones.length];
 }
 
 export function sessionVisual(

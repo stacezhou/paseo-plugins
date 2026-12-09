@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { goalInputSchema, goalPatchSchema, goalSchema } from "../shared/contracts.ts";
+import { parseQuickGoalInput } from "../shared/labels.ts";
 import { evaluateGoalRadar } from "../shared/health.ts";
 import { extractParentSessionKey, type FleetBridge } from "./fleet.ts";
 import { MemoryGoalStore } from "./store.ts";
@@ -62,45 +63,113 @@ describe("GoalTrackerEngine + Health Radar + Cross-Host Handoff + Recovery", () 
     }
   });
 
-  it("defaults priority to P2 and persists every priority through create, patch, and save updates", async () => {
+  it("assigns monotonic short identifiers (G-1, G-2, ...) and persists labels without built-in priority", async () => {
     const store = new MemoryGoalStore();
     const tracker = new GoalTrackerEngine({ store });
     await tracker.initialize();
 
-    await tracker.saveGoal({ id: "default", title: "Default", description: "" });
-    assert.equal(tracker.snapshot().goals[0].priority, "P2");
+    await tracker.saveGoal({ id: "first", title: "First", description: "" });
+    assert.equal(tracker.snapshot().goals[0].identifier, "G-1");
+    assert.deepEqual(tracker.snapshot().goals[0].labels, []);
 
-    const priorities = ["P0", "P1", "P2", "P3"] as const;
-    for (const priority of priorities) {
-      await tracker.saveGoal({ id: priority, title: priority, description: "", priority });
-    }
-    assert.deepEqual((await store.read()).slice(1).map((g) => g.priority), priorities);
+    await tracker.saveGoal({ id: "second", title: "Second", description: "", labels: [" 紧急 ", "bug", "BUG", "infra"] });
+    assert.equal(tracker.snapshot().goals[1].identifier, "G-2");
+    assert.deepEqual(tracker.snapshot().goals[1].labels, ["紧急", "bug", "infra"]);
 
-    for (const priority of priorities) {
-      await tracker.patchGoal({ id: "default", priority });
-      assert.equal((await store.read())[0].priority, priority);
-    }
-    await tracker.saveGoal({ id: "default", title: "Updated", description: "", priority: "P0" });
-    await tracker.saveGoal({ id: "default", title: "Keep priority", description: "" });
-    await tracker.patchGoal({ id: "default", description: "Keep priority on patch" });
-    assert.equal((await store.read())[0].priority, "P0");
+    // Identifier lookup works for patchGoal and saveGoal updates, and omitting labels preserves them.
+    await tracker.patchGoal({ id: "g-1", labels: ["P0", "核心"] });
+    assert.deepEqual((await store.read())[0].labels, ["P0", "核心"]);
+    await tracker.saveGoal({ id: "G-1", title: "First updated", description: "" });
+    assert.deepEqual((await store.read())[0].labels, ["P0", "核心"]);
+    assert.equal((await store.read())[0].title, "First updated");
 
+    // Removing a goal does not reuse old issue numbers.
+    await tracker.removeGoal("second", false);
     const reopened = new GoalTrackerEngine({ store });
     await reopened.initialize();
-    assert.equal(reopened.snapshot().goals[0].priority, "P0");
+    await reopened.saveGoal({ id: "third", title: "Third", description: "" });
+    assert.equal(reopened.snapshot().goals.find((g) => g.id === "third")?.identifier, "G-3");
+
+    // Quick-create #label parsing extracts custom labels cleanly.
+    assert.deepEqual(parseQuickGoalInput("修复构建缓存 #紧急 #infra #INFRA"), {
+      title: "修复构建缓存",
+      labels: ["紧急", "infra"],
+    });
+    assert.deepEqual(parseQuickGoalInput("#onlytag"), {
+      title: "#onlytag",
+      labels: [],
+    });
+
     await reopened.dispose();
     await tracker.dispose();
   });
 
-  it("rejects priorities outside P0-P3 at all contract boundaries", () => {
-    for (const priority of ["P4", "p0", "", 0, null]) {
-      assert.equal(goalInputSchema.safeParse({ title: "Goal", priority }).success, false);
-      assert.equal(goalPatchSchema.safeParse({ id: "goal", priority }).success, false);
-      assert.equal(goalSchema.safeParse({
-        id: "goal", title: "Goal", priority,
-        createdAt: "2026-12-07T00:00:00.000Z", updatedAt: "2026-12-07T00:00:00.000Z",
-      }).success, false);
-    }
+  it("records Comments & Activity timeline across lifecycle mutations and supports review actions", async () => {
+    const store = new MemoryGoalStore();
+    let tick = Date.parse("2026-12-07T08:00:00.000Z");
+    const tracker = new GoalTrackerEngine({ store, now: () => new Date((tick += 60_000)) });
+    await tracker.initialize();
+
+    await tracker.saveGoal({ id: "issue-1", title: "解决登录态失效", description: "重现步骤", labels: ["bug"] });
+    await tracker.patchGoal({ id: "G-1", labels: ["bug", "紧急"], status: "in_review", dueAt: "2026-12-10T18:00:00+08:00" });
+
+    // Agent posts a comment with findings.
+    const agentComment = await tracker.addComment({
+      goalId: "G-1",
+      body: "已定位根因：\n- Token 刷新竞态\n- 已补充单测",
+      actor: { kind: "agent", label: "Codex", serverId: "srv-a", agentId: "ag-1", provider: "codex" },
+    });
+    assert.equal(agentComment.entry.kind, "comment");
+    assert.equal(agentComment.snapshot.goals[0].commentCount, 1);
+    assert.equal(agentComment.snapshot.goals[0].lastCommentPreview?.authorLabel, "Codex");
+    assert.equal(agentComment.snapshot.goals[0].lastCommentPreview?.snippet, "已定位根因：");
+
+    // Human reviews and sends back to in_progress together with a comment.
+    const reviewBack = await tracker.addComment({
+      goalId: "issue-1",
+      body: "请再补一条并发重试测试",
+      nextStatus: "in_progress",
+    });
+    assert.equal(reviewBack.snapshot.goals[0].status, "in_progress");
+    assert.equal(reviewBack.snapshot.goals[0].commentCount, 2);
+
+    const all = await tracker.listTimeline("G-1");
+    assert.equal(all.total, all.entries.length);
+    const eventTypes = all.entries.filter((e) => e.kind === "activity").map((e) => e.event.type);
+    assert.deepEqual(eventTypes, ["created", "labels_changed", "due_changed", "status_changed", "status_changed"]);
+
+    const commentsOnly = await tracker.listTimeline("G-1", { kind: "comment" });
+    assert.equal(commentsOnly.total, 2);
+    assert.equal(commentsOnly.entries[0].kind, "comment");
+    assert.equal(commentsOnly.entries[1].kind, "comment");
+
+    // Deleting a comment recomputes commentCount & lastCommentPreview; deleting activity is rejected.
+    const activityId = all.entries.find((e) => e.kind === "activity")!.id;
+    await assert.rejects(() => tracker.deleteComment("G-1", activityId), /不可删除/);
+    const afterDelete = await tracker.deleteComment("G-1", reviewBack.entry.id);
+    assert.equal(afterDelete.goals[0].commentCount, 1);
+    assert.equal(afterDelete.goals[0].lastCommentPreview?.authorLabel, "Codex");
+
+    // Report includes identifier, labels, and comment count.
+    const report = tracker.formatGoalsReport();
+    assert.match(report, /G-1 解决登录态失效/);
+    assert.match(report, /labels:\[#bug,#紧急\]/);
+    assert.match(report, /comments:1/);
+
+    // Removing the goal cleans up its timeline.
+    await tracker.removeGoal("issue-1", false);
+    assert.deepEqual(await store.readTimeline("issue-1"), []);
+
+    await tracker.dispose();
+  });
+
+  it("rejects invalid labels at contract boundaries", () => {
+    assert.equal(goalInputSchema.safeParse({ title: "Goal", labels: [""] }).success, false);
+    assert.equal(goalPatchSchema.safeParse({ id: "goal", labels: ["x".repeat(33)] }).success, false);
+    assert.equal(goalSchema.safeParse({
+      id: "goal", title: "Goal", labels: Array.from({ length: 21 }, (_, i) => `l-${i}`),
+      createdAt: "2026-12-07T00:00:00.000Z", updatedAt: "2026-12-07T00:00:00.000Z",
+    }).success, false);
   });
 
   it("moves an entire subtree between parents and back to root without altering dependency direction", async () => {

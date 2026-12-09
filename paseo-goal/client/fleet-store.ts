@@ -1,5 +1,12 @@
 import type { PluginClientContext } from "@getpaseo/plugin/client";
-import type { Goal, GoalInput, GoalPatch, TrackerSnapshot } from "../shared/contracts.ts";
+import type {
+  Goal,
+  GoalInput,
+  GoalPatch,
+  GoalTimelineEntry,
+  TimelineActor,
+  TrackerSnapshot,
+} from "../shared/contracts.ts";
 
 export const goalKey = (hostId: string, id: string): string => JSON.stringify([hostId, id]);
 
@@ -20,6 +27,38 @@ export function localGoalInput<T extends GoalInput | GoalPatch>(input: T, hostId
     ...(input.id ? { id: localGoalId(input.id, hostId) } : {}),
     ...(input.parentId ? { parentId: localGoalId(input.parentId, hostId) } : {}),
     ...(input.dependencies ? { dependencies: input.dependencies.map((id) => localGoalId(id, hostId)) } : {}),
+  };
+}
+
+function scopeActor(hostId: string, actor: TimelineActor): TimelineActor {
+  return actor.serverId === "local" ? { ...actor, serverId: hostId } : actor;
+}
+
+export function scopeTimelineEntry(hostId: string, entry: GoalTimelineEntry): GoalTimelineEntry {
+  const sessionHost = (id: string) => id === "local" ? hostId : id;
+  if (entry.kind === "comment") {
+    return {
+      ...entry,
+      goalId: goalKey(hostId, entry.goalId),
+      author: scopeActor(hostId, entry.author),
+    };
+  }
+  const event = entry.event;
+  const scopedEvent =
+    event.type === "session_bound" || event.type === "session_unbound"
+      ? { ...event, serverId: sessionHost(event.serverId) }
+      : event.type === "parent_changed"
+        ? {
+            ...event,
+            fromId: event.fromId ? goalKey(hostId, event.fromId) : null,
+            toId: event.toId ? goalKey(hostId, event.toId) : null,
+          }
+        : event;
+  return {
+    ...entry,
+    goalId: goalKey(hostId, entry.goalId),
+    actor: scopeActor(hostId, entry.actor),
+    event: scopedEvent,
   };
 }
 

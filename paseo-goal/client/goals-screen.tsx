@@ -2,8 +2,9 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { Platform, Pressable, Text, View, useWindowDimensions } from "react-native";
 import type { PluginScreenProps } from "@getpaseo/plugin/client";
 import { Icon, Loading, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
-import type { Goal, GoalPriority } from "../shared/contracts";
+import type { Goal } from "../shared/contracts";
 import { computationSummary, isSessionActive } from "../shared/computation";
+import { parseQuickGoalInput } from "../shared/labels";
 import {
   boundSessionKey,
   evaluateGoalRadar,
@@ -35,9 +36,8 @@ import {
   defaultVisibleColumns,
   hairline,
   healthColor,
+  labelStyle,
   loadSavedColumns,
-  priorityColor,
-  PRIORITY_ORDER,
   saveColumns,
   type ColumnId,
   type VisibleColumns,
@@ -70,6 +70,9 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
     resumeSession,
     dispatchSession,
     refreshSessions,
+    listTimeline,
+    addComment,
+    deleteComment,
     hosts: trackerHosts,
     createHostId,
   } = useFleetGoalTracker(host.id, hostFilter);
@@ -87,6 +90,7 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
   )));
 
   const [filter, setFilter] = useState<FilterTab>("all");
+  const [labelFilter, setLabelFilter] = useState<string | null>(null);
   const [view, setView] = useState<MainView>("tree");
   const goalHostId = params?.goalHostId || host.id;
   const [selectedId, setSelectedId] = useState<string | null>(params?.goalId ? goalKey(goalHostId, params.goalId) : null);
@@ -104,7 +108,6 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
   const [visibleCols, setVisibleCols] = useState<VisibleColumns>(() => loadSavedColumns());
   const [showColMenu, setShowColMenu] = useState(false);
   const [quickTitle, setQuickTitle] = useState("");
-  const [quickPriority, setQuickPriority] = useState<GoalPriority>("P2");
   const dragSource = useRef<string | null>(null);
   const [draggedId, setDraggedId] = useState<string | null>(null);
   const [dropPreview, setDropPreview] = useState<{ targetId: string | null; dependency: boolean; result: GoalDropResult } | null>(null);
@@ -345,19 +348,35 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
     flat: boolean;
   }
 
+  const availableLabels = useMemo(() => {
+    const countsByKey = new Map<string, { label: string; count: number }>();
+    for (const g of goals) {
+      if (g.archivedAt) continue;
+      for (const label of g.labels ?? []) {
+        const key = label.toLowerCase();
+        const prev = countsByKey.get(key);
+        if (prev) prev.count += 1;
+        else countsByKey.set(key, { label, count: 1 });
+      }
+    }
+    return [...countsByKey.values()].sort((a, b) => b.count - a.count || a.label.localeCompare(b.label));
+  }, [goals]);
+
   const treeRows = useMemo(() => {
     const rows: TreeRowItem[] = [];
     const scopeIds = focusGoal ? new Set([focusGoal.id, ...getDescendants(goals, focusGoal.id, false).map((d) => d.id)]) : null;
+    const labelKey = labelFilter?.trim().toLowerCase() ?? null;
+    const matchesLabel = (g: Goal) => !labelKey || (g.labels ?? []).some((label) => label.toLowerCase() === labelKey);
 
     if (filter === "archived") {
-      for (const g of goals.filter((x) => Boolean(x.archivedAt))) {
+      for (const g of goals.filter((x) => Boolean(x.archivedAt) && matchesLabel(x))) {
         const info = radar.get(g.id);
         if (info) rows.push({ goal: g, depth: 0, guides: [], isLast: true, hasChildren: false, info, flat: true });
       }
       return rows;
     }
 
-    if (filter === "all") {
+    if (filter === "all" && !labelKey) {
       const walk = (pid: string | null, depth: number, guides: boolean[]) => {
         const list = getChildren(goals, pid, false);
         list.forEach((g, idx) => {
@@ -390,9 +409,11 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
     for (const g of goals) {
       if (g.archivedAt) continue;
       if (scopeIds && !scopeIds.has(g.id)) continue;
+      if (!matchesLabel(g)) continue;
       const info = radar.get(g.id);
       if (!info) continue;
       const match =
+        filter === "all" ||
         (filter === "blocker" && info.level === "blocker") ||
         (filter === "risk" && info.level === "risk") ||
         (filter === "on_track" && info.level === "on_track") ||
@@ -400,7 +421,7 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
       if (match) rows.push({ goal: g, depth: 0, guides: [], isLast: true, hasChildren: false, info, flat: true });
     }
     return rows;
-  }, [goals, radar, filter, focusGoal, collapsed]);
+  }, [goals, radar, filter, labelFilter, focusGoal, collapsed]);
 
   const anyCollapsed = useMemo(
     () => goals.some((g) => !g.archivedAt && getChildren(goals, g.id, false).length > 0 && collapsed[g.id]),
@@ -417,12 +438,12 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
   };
 
   const submitQuickGoal = async () => {
-    const t = quickTitle.trim();
-    if (!t) return;
+    const parsed = parseQuickGoalInput(quickTitle);
+    if (!parsed.title) return;
     setQuickTitle("");
     await handleAction(
-      () => saveGoal({ title: t, description: "", priority: quickPriority, parentId: focusGoal?.id ?? null }),
-      focusGoal ? `已拆解子目标「${t}」` : `已新增目标「${t}」`,
+      () => saveGoal({ title: parsed.title, description: "", labels: parsed.labels, parentId: focusGoal?.id ?? null }),
+      focusGoal ? `已拆解子目标「${parsed.title}」` : `已新增目标「${parsed.title}」`,
     );
   };
 
@@ -481,6 +502,14 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
           onApprovePermission={(sid, aid, reqId) => handleAction(() => approvePermission(selectedGoal.id, sid, aid, reqId), "已批准权限")}
           onResumeSession={(gid, sid, aid, prompt) => handleAction(() => resumeSession(gid, sid, aid, prompt), "已发送恢复推进指令")}
           onDispatchSession={(gid, sid) => handleAction(() => dispatchSession({ goalId: gid, serverId: sid }), "已派发新会话")}
+          onLoadTimeline={(gid) => listTimeline(gid)}
+          onAddComment={(inp) =>
+            handleAction(
+              () => addComment(inp),
+              inp.nextStatus === "done" ? "已评论并验收完成" : inp.nextStatus === "in_progress" ? "已评论并打回继续" : "已发表评论",
+            )
+          }
+          onDeleteComment={(gid, eid) => handleAction(() => deleteComment(gid, eid), "已删除评论")}
           onOpenSession={navigation ? openSession : undefined}
         />
       </View>
@@ -495,10 +524,44 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
       }) ??
       g.sessions[0];
 
-    if (colId === "priority") {
+    if (colId === "labels") {
+      const labels = g.labels ?? [];
       return (
-        <View key={colId} style={{ width: 64 }}>
-          <Text style={{ fontSize: 11.5, fontFamily: MONO_FONT, fontWeight: "700", color: priorityColor(g.priority, colors) }}>{g.priority}</Text>
+        <View key={colId} style={{ width: 124, flexDirection: "row", alignItems: "center", gap: 4, overflow: "hidden" }}>
+          {labels.length === 0 ? (
+            <Text style={{ fontSize: 11, color: colors.foregroundMuted }}>—</Text>
+          ) : (
+            <>
+              {labels.slice(0, 2).map((label) => {
+                const tone = labelStyle(label, colors, palette);
+                return (
+                  <Pressable
+                    key={label}
+                    onPress={(event) => {
+                      event.stopPropagation();
+                      setLabelFilter((prev) => (prev?.toLowerCase() === label.toLowerCase() ? null : label));
+                    }}
+                    style={{
+                      paddingHorizontal: 5,
+                      paddingVertical: 1.5,
+                      borderRadius: 999,
+                      backgroundColor: tone.bg,
+                      borderWidth: hairline(),
+                      borderColor: tone.border,
+                      maxWidth: labels.length === 1 ? 118 : 56,
+                    }}
+                  >
+                    <Text numberOfLines={1} style={{ fontSize: 10, fontWeight: "600", color: tone.text }}>
+                      #{label}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+              {labels.length > 2 ? (
+                <Text style={{ fontSize: 10, fontFamily: MONO_FONT, color: colors.foregroundMuted }}>+{labels.length - 2}</Text>
+              ) : null}
+            </>
+          )}
         </View>
       );
     }
@@ -765,6 +828,47 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
               </Text>
               <Text style={{ fontSize: 10.5, fontFamily: MONO_FONT, color: colors.foregroundMuted }}>{counts.archived}</Text>
             </Pressable>
+
+            {availableLabels.length > 0 ? (
+              <>
+                <View style={{ width: 1, height: 14, backgroundColor: palette.borderStrong, marginHorizontal: 3 }} />
+                {availableLabels.slice(0, 8).map(({ label, count }) => {
+                  const active = labelFilter?.toLowerCase() === label.toLowerCase();
+                  const tone = labelStyle(label, colors, palette);
+                  return (
+                    <Pressable
+                      key={label}
+                      accessibilityRole="button"
+                      accessibilityState={{ selected: active }}
+                      onPress={() => setLabelFilter((prev) => (prev?.toLowerCase() === label.toLowerCase() ? null : label))}
+                      style={{
+                        flexDirection: "row",
+                        alignItems: "center",
+                        gap: 4,
+                        paddingVertical: 3,
+                        paddingHorizontal: 7,
+                        borderRadius: 999,
+                        backgroundColor: active ? tone.bg : "transparent",
+                        borderWidth: hairline(),
+                        borderColor: active ? tone.border : palette.border,
+                      }}
+                    >
+                      <Text style={{ fontSize: 11, fontWeight: active ? "700" : "500", color: active ? tone.text : colors.foregroundMuted }}>
+                        #{label}
+                      </Text>
+                      <Text style={{ fontSize: 10, fontFamily: MONO_FONT, color: active ? tone.text : colors.foregroundMuted }}>
+                        {count}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+                {labelFilter ? (
+                  <Pressable onPress={() => setLabelFilter(null)} style={{ paddingHorizontal: 5, paddingVertical: 3 }}>
+                    <Text style={{ fontSize: 11, color: colors.accent }}>清除标签</Text>
+                  </Pressable>
+                ) : null}
+              </>
+            ) : null}
           </View>
         </View>
 
@@ -969,7 +1073,7 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
                     ) : null}
 
                     <Text numberOfLines={1} style={{ fontSize: 13, fontWeight: "700", color: colors.foreground }}>
-                      {g.title}
+                      {g.identifier ? `${g.identifier} · ` : ""}{g.title}
                     </Text>
                     <Text numberOfLines={2} style={{ fontSize: 11.5, color: colors.foregroundMuted, lineHeight: 16 }}>
                       {decision.why}
@@ -1139,6 +1243,14 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
             onApprovePermission={(sid, aid, reqId) => handleAction(() => approvePermission(selectedGoal.id, sid, aid, reqId), "已批准权限")}
             onResumeSession={(gid, sid, aid, prompt) => handleAction(() => resumeSession(gid, sid, aid, prompt), "已发送恢复推进指令")}
             onDispatchSession={(gid, sid) => handleAction(() => dispatchSession({ goalId: gid, serverId: sid }), "已派发新会话")}
+            onLoadTimeline={(gid) => listTimeline(gid)}
+            onAddComment={(inp) =>
+            handleAction(
+              () => addComment(inp),
+              inp.nextStatus === "done" ? "已评论并验收完成" : inp.nextStatus === "in_progress" ? "已评论并打回继续" : "已发表评论",
+            )
+          }
+            onDeleteComment={(gid, eid) => handleAction(() => deleteComment(gid, eid), "已删除评论")}
             onOpenSession={navigation ? openSession : undefined}
           />
         ) : !isCompact && inspectorOpen ? (
@@ -1331,6 +1443,11 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
                               </Text>
                             ) : null}
                             <View style={{ flexDirection: "row", alignItems: "center", gap: 6, minWidth: 0 }}>
+                              {g.identifier ? (
+                                <Text style={{ fontSize: 10.5, fontFamily: MONO_FONT, color: colors.foregroundMuted }}>
+                                  {g.identifier}
+                                </Text>
+                              ) : null}
                               <Text
                                 numberOfLines={1}
                                 style={{
@@ -1345,6 +1462,11 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
                               </Text>
                               {!hostFilter && trackerHosts.length > 1 ? (
                                 <Text numberOfLines={1} style={{ fontSize: 10, color: colors.foregroundMuted, maxWidth: 110 }}>@{goalHostLabel(g)}</Text>
+                              ) : null}
+                              {g.commentCount > 0 ? (
+                                <Text accessibilityLabel={`${g.commentCount} 条评论`} style={{ fontSize: 10, fontFamily: MONO_FONT, color: colors.foregroundMuted }}>
+                                  评论 {g.commentCount}
+                                </Text>
                               ) : null}
                               {g.keyResults?.length ? (
                                 <Text accessibilityLabel={`关键结果 ${g.keyResults.filter((result) => result.completed).length}/${g.keyResults.length} 已达成`} style={{ fontSize: 10, fontFamily: MONO_FONT, color: colors.foregroundMuted }}>
@@ -1413,17 +1535,10 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
                       value={quickTitle}
                       onChangeText={setQuickTitle}
                       onSubmitEditing={() => void submitQuickGoal()}
-                      placeholder={focusGoal ? `在「${focusGoal.title}」下快速拆解子目标，回车添加…` : "输入新目标标题，回车直接加入追踪…"}
+                      placeholder={focusGoal ? `在「${focusGoal.title}」下快速拆解子目标（可用 #标签），回车添加…` : "输入新目标标题（可用 #标签 分类），回车直接加入追踪…"}
                       placeholderTextColor={colors.foregroundMuted}
                       style={{ flex: 1, fontSize: 13, color: colors.foreground, paddingVertical: 2 }}
                     />
-                    <View accessibilityLabel="新目标优先级" style={{ flexDirection: "row", gap: 2 }}>
-                      {PRIORITY_ORDER.map((priority) => (
-                        <Pressable key={priority} accessibilityLabel={`优先级 ${priority}`} accessibilityRole="button" accessibilityState={{ selected: quickPriority === priority }} disabled={busy} onPress={() => setQuickPriority(priority)} style={{ paddingHorizontal: 5, paddingVertical: 3, borderRadius: 4, backgroundColor: quickPriority === priority ? palette.accentSoft : "transparent" }}>
-                          <Text style={{ fontSize: 10.5, fontFamily: MONO_FONT, fontWeight: quickPriority === priority ? "700" : "400", color: quickPriority === priority ? priorityColor(priority, colors) : colors.foregroundMuted }}>{priority}</Text>
-                        </Pressable>
-                      ))}
-                    </View>
                     {quickTitle.trim().length > 0 ? (
                       <ActionBtn label="回车创建" size="xs" variant="primary" colors={colors} palette={palette} onPress={() => void submitQuickGoal()} />
                     ) : null}
@@ -1466,7 +1581,9 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
                       }}
                     >
                       <StatusRing status={g.status} level={info.level} colors={colors} size={13} />
-                      <Text style={{ fontSize: 10, fontFamily: MONO_FONT, fontWeight: "700", color: priorityColor(g.priority, colors) }}>{g.priority}</Text>
+                      {g.identifier ? (
+                        <Text style={{ fontSize: 10, fontFamily: MONO_FONT, color: colors.foregroundMuted }}>{g.identifier}</Text>
+                      ) : null}
                       <View style={{ flex: 1, minWidth: 0 }}>
                         <Text numberOfLines={1} style={{ fontSize: 12, color: colors.foreground }}>
                           {g.title}

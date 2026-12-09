@@ -1,11 +1,14 @@
 import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
 import { useRpc, useSubscription } from "@getpaseo/plugin/client";
 import {
+  addGoalComment,
   approveSessionPermission,
   archiveGoal,
   bindSession,
+  deleteGoalComment,
   dispatchGoalSession,
   getSnapshot,
+  listGoalTimeline,
   patchGoal,
   refreshSessions,
   removeGoal,
@@ -15,6 +18,7 @@ import {
   unbindSession,
   type GoalInput,
   type GoalPatch,
+  type GoalStatus,
   type TrackerSnapshot,
 } from "../shared/contracts";
 
@@ -58,6 +62,9 @@ export function useGoalTracker() {
   const rpcResumeSession = useRpc(resumeGoalSession);
   const rpcDispatchSession = useRpc(dispatchGoalSession);
   const rpcRefreshSessions = useRpc(refreshSessions);
+  const rpcListTimeline = useRpc(listGoalTimeline);
+  const rpcAddComment = useRpc(addGoalComment);
+  const rpcDeleteComment = useRpc(deleteGoalComment);
 
   const shared = useSharedTrackerSnapshot();
   const [localSnap, setLocalSnap] = useState<TrackerSnapshot | null>(shared);
@@ -139,6 +146,24 @@ export function useGoalTracker() {
       [rpcDispatchSession, run, apply],
     ),
     refreshSessions: useCallback(() => run(() => rpcRefreshSessions({}).then(apply)), [rpcRefreshSessions, run, apply]),
+    listTimeline: useCallback(
+      (goalId: string, options?: { limit?: number; kind?: "all" | "comment" | "activity" }) =>
+        rpcListTimeline({ goalId, ...options }),
+      [rpcListTimeline],
+    ),
+    addComment: useCallback(
+      (input: { goalId: string; body: string; nextStatus?: GoalStatus }) =>
+        run(async () => {
+          const res = await rpcAddComment(input);
+          apply(res.snapshot);
+          return res;
+        }),
+      [rpcAddComment, run, apply],
+    ),
+    deleteComment: useCallback(
+      (goalId: string, entryId: string) => run(() => rpcDeleteComment({ goalId, entryId }).then(apply)),
+      [rpcDeleteComment, run, apply],
+    ),
   };
 }
 

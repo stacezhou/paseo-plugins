@@ -29,12 +29,14 @@ describe("goal tool permission allowlist", () => {
     }
   });
 
-  it("contains exactly the 4 goal tracker tools", () => {
+  it("contains exactly the 6 goal tracker tools", () => {
     assert.deepEqual([...GOAL_TOOL_ALLOWLIST].sort(), [
       "goal_bind_session",
+      "goal_comment",
       "goal_delete",
       "goal_list",
       "goal_save",
+      "goal_timeline",
     ]);
   });
 

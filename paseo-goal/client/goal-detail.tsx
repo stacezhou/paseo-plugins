@@ -1,9 +1,11 @@
 import { useEffect, useMemo, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import { copyText, Icon, Markdown, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
-import type { Goal, GoalPatch, GoalStatus, HostInfo, LiveSession, RecoveryMode } from "../shared/contracts";
+import type { Goal, GoalPatch, GoalStatus, GoalTimelineListOutput, HostInfo, LiveSession, RecoveryMode } from "../shared/contracts";
 import { isSessionActive } from "../shared/computation";
+import { normalizeLabels } from "../shared/labels";
 import { ComputationTasks } from "./computation-tasks";
+import { GoalTimeline } from "./goal-timeline";
 import {
   boundSessionKey,
   formatClock,
@@ -22,8 +24,7 @@ import {
   dueDatePresets,
   hairline,
   healthColor,
-  PRIORITY_ORDER,
-  priorityColor,
+  labelStyle,
   RECOVERY_MODE_META,
   sessionVisual,
   STATUS_META,
@@ -66,6 +67,9 @@ export interface GoalDetailProps {
   onApprovePermission: (serverId: string, agentId: string, requestId?: string) => Promise<unknown>;
   onResumeSession: (goalId: string, serverId: string, agentId: string, prompt?: string) => Promise<unknown>;
   onDispatchSession: (goalId: string, serverId?: string) => Promise<unknown>;
+  onLoadTimeline?: (goalId: string) => Promise<GoalTimelineListOutput>;
+  onAddComment?: (input: { goalId: string; body: string; nextStatus?: GoalStatus }) => Promise<unknown>;
+  onDeleteComment?: (goalId: string, entryId: string) => Promise<unknown>;
   onOpenSession?: (serverId: string, agentId: string) => void;
 }
 
@@ -94,6 +98,9 @@ export function GoalDetail({
   onApprovePermission,
   onResumeSession,
   onDispatchSession,
+  onLoadTimeline,
+  onAddComment,
+  onDeleteComment,
   onOpenSession,
 }: GoalDetailProps) {
   const toast = useToast();
@@ -112,9 +119,10 @@ export function GoalDetail({
   const [diagnosisExpanded, setDiagnosisExpanded] = useState(false);
 
   // Inline pickers & confirms
-  const [activePanel, setActivePanel] = useState<"none" | "parent" | "delete" | "due" | "session" | "dep" | "dispatch" | "recovery">("none");
+  const [activePanel, setActivePanel] = useState<"none" | "parent" | "delete" | "due" | "session" | "dep" | "dispatch" | "recovery" | "labels">("none");
   const [customDue, setCustomDue] = useState(formatDeadlineInput(goal.dueAt));
   const [sessionSearch, setSessionSearch] = useState("");
+  const [labelDraft, setLabelDraft] = useState("");
   const [subTitle, setSubTitle] = useState("");
 
   useEffect(() => {
@@ -127,6 +135,7 @@ export function GoalDetail({
     setCustomDue(formatDeadlineInput(goal.dueAt));
     setActivePanel("none");
     setSessionSearch("");
+    setLabelDraft("");
   }, [goal.id]);
 
   useEffect(() => {
@@ -151,6 +160,45 @@ export function GoalDetail({
     } catch (err) {
       toast.error(`复制目标路径失败：${err instanceof Error ? err.message : String(err)}`);
     }
+  };
+
+  const copyIdentifier = async () => {
+    if (!goal.identifier) return;
+    try {
+      await copyText(goal.identifier);
+      toast.show(`已复制编号 ${goal.identifier}`, { variant: "success" });
+    } catch (err) {
+      toast.error(`复制编号失败：${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+
+  const allKnownLabels = useMemo(() => {
+    const seen = new Map<string, string>();
+    for (const g of allGoals) {
+      for (const label of g.labels ?? []) {
+        const key = label.toLowerCase();
+        if (!seen.has(key)) seen.set(key, label);
+      }
+    }
+    return [...seen.values()].sort((a, b) => a.localeCompare(b));
+  }, [allGoals]);
+
+  const toggleLabel = async (label: string) => {
+    const current = goal.labels ?? [];
+    const targetKey = label.trim().toLowerCase();
+    const exists = current.some((item) => item.toLowerCase() === targetKey);
+    const next = exists
+      ? current.filter((item) => item.toLowerCase() !== targetKey)
+      : normalizeLabels([...current, label]);
+    await onPatchGoal({ id: goal.id, labels: next });
+  };
+
+  const submitNewLabel = async () => {
+    const raw = labelDraft.trim().replace(/^#+/, "");
+    if (!raw) return;
+    const next = normalizeLabels([...(goal.labels ?? []), raw]);
+    const result = await onPatchGoal({ id: goal.id, labels: next });
+    if (result !== false) setLabelDraft("");
   };
 
   const commitTitle = async () => {
@@ -285,6 +333,25 @@ export function GoalDetail({
               ))}
               <Text style={{ fontSize: 11, color: colors.foregroundMuted }}>/</Text>
               <Text style={{ fontSize: 11, color: colors.foregroundMuted, fontFamily: MONO_FONT }}>L{ancestors.length + 1}</Text>
+              {goal.identifier ? (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={`复制短编号 ${goal.identifier}`}
+                  onPress={() => void copyIdentifier()}
+                  style={{
+                    paddingHorizontal: 6,
+                    paddingVertical: 1.5,
+                    borderRadius: 4,
+                    backgroundColor: palette.elevated,
+                    borderWidth: hairline(),
+                    borderColor: palette.borderStrong,
+                  }}
+                >
+                  <Text style={{ fontSize: 10.5, fontFamily: MONO_FONT, fontWeight: "700", color: colors.foreground }}>
+                    {goal.identifier}
+                  </Text>
+                </Pressable>
+              ) : null}
             </View>
             <ActionBtn
               label="复制路径"
@@ -356,33 +423,125 @@ export function GoalDetail({
             </View>
           </View>
 
-          <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
-            <Text style={{ fontSize: 11.5, color: colors.foregroundMuted, marginRight: 4 }}>优先级</Text>
-            {PRIORITY_ORDER.map((priority) => {
-              const active = goal.priority === priority;
-              return (
+          {/* Custom Labels (replaces built-in priorities) */}
+          <View style={{ gap: 6 }}>
+            <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
+              <Text style={{ fontSize: 11.5, color: colors.foregroundMuted, marginRight: 2 }}>标签</Text>
+              {(goal.labels ?? []).map((label) => {
+                const tone = labelStyle(label, colors, palette);
+                return (
+                  <Pressable
+                    key={label}
+                    accessibilityRole="button"
+                    accessibilityLabel={`移除标签 ${label}`}
+                    disabled={busy || Boolean(goal.archivedAt)}
+                    onPress={() => void toggleLabel(label)}
+                    style={{
+                      flexDirection: "row",
+                      alignItems: "center",
+                      gap: 4,
+                      paddingHorizontal: 8,
+                      paddingVertical: 3,
+                      borderRadius: 999,
+                      backgroundColor: tone.bg,
+                      borderWidth: hairline(),
+                      borderColor: tone.border,
+                    }}
+                  >
+                    <Text style={{ fontSize: 11, fontWeight: "600", color: tone.text }}>#{label}</Text>
+                    {!goal.archivedAt ? <Text style={{ fontSize: 10.5, color: tone.text, opacity: 0.75 }}>×</Text> : null}
+                  </Pressable>
+                );
+              })}
+              {!goal.archivedAt ? (
                 <Pressable
-                  key={priority}
                   accessibilityRole="button"
-                  accessibilityLabel={`优先级 ${priority}${priority === "P0" ? "，最高" : priority === "P3" ? "，最低" : ""}`}
-                  accessibilityState={{ selected: active, disabled: busy || Boolean(goal.archivedAt) }}
-                  disabled={busy || Boolean(goal.archivedAt)}
-                  onPress={() => void onPatchGoal({ id: goal.id, priority })}
+                  accessibilityLabel="管理标签"
+                  disabled={busy}
+                  onPress={() => togglePanel("labels")}
                   style={{
-                    paddingHorizontal: 9,
-                    paddingVertical: 5,
-                    borderRadius: 5,
+                    paddingHorizontal: 8,
+                    paddingVertical: 3,
+                    borderRadius: 999,
                     borderWidth: hairline(),
-                    borderColor: active ? priorityColor(priority, colors) : palette.border,
-                    backgroundColor: active ? palette.elevated : "transparent",
+                    borderStyle: "dashed",
+                    borderColor: activePanel === "labels" ? colors.accent : palette.borderStrong,
+                    backgroundColor: activePanel === "labels" ? palette.accentSoft : "transparent",
                   }}
                 >
-                  <Text style={{ fontSize: 11, fontFamily: MONO_FONT, fontWeight: active ? "700" : "500", color: active ? priorityColor(priority, colors) : colors.foregroundMuted }}>
-                    {priority}
+                  <Text style={{ fontSize: 11, color: activePanel === "labels" ? colors.accent : colors.foregroundMuted }}>
+                    + 标签
                   </Text>
                 </Pressable>
-              );
-            })}
+              ) : null}
+            </View>
+
+            {activePanel === "labels" && !goal.archivedAt ? (
+              <View
+                style={{
+                  padding: 10,
+                  borderRadius: 9,
+                  backgroundColor: palette.elevated,
+                  borderWidth: hairline(),
+                  borderColor: palette.borderStrong,
+                  gap: 8,
+                }}
+              >
+                <View style={{ flexDirection: "row", gap: 6 }}>
+                  <TextInput
+                    value={labelDraft}
+                    onChangeText={setLabelDraft}
+                    onSubmitEditing={() => void submitNewLabel()}
+                    accessibilityLabel="新标签名称"
+                    placeholder="输入自定义标签（如 紧急 / bug / P0），回车添加…"
+                    placeholderTextColor={colors.foregroundMuted}
+                    style={{
+                      flex: 1,
+                      fontSize: 12,
+                      color: colors.foreground,
+                      backgroundColor: palette.surface,
+                      borderWidth: hairline(),
+                      borderColor: palette.borderStrong,
+                      borderRadius: 6,
+                      paddingVertical: 5,
+                      paddingHorizontal: 8,
+                    }}
+                  />
+                  <ActionBtn label="添加" size="xs" variant="primary" disabled={busy || !labelDraft.trim()} colors={colors} palette={palette} onPress={() => void submitNewLabel()} />
+                </View>
+                {allKnownLabels.length > 0 ? (
+                  <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 5 }}>
+                    {allKnownLabels.map((label) => {
+                      const active = (goal.labels ?? []).some((item) => item.toLowerCase() === label.toLowerCase());
+                      const tone = labelStyle(label, colors, palette);
+                      return (
+                        <Pressable
+                          key={label}
+                          accessibilityRole="button"
+                          accessibilityState={{ selected: active }}
+                          disabled={busy}
+                          onPress={() => void toggleLabel(label)}
+                          style={{
+                            paddingHorizontal: 8,
+                            paddingVertical: 3,
+                            borderRadius: 999,
+                            backgroundColor: active ? tone.bg : palette.surface,
+                            borderWidth: hairline(),
+                            borderColor: active ? tone.border : palette.border,
+                          }}
+                        >
+                          <Text style={{ fontSize: 11, fontWeight: active ? "700" : "500", color: active ? tone.text : colors.foregroundMuted }}>
+                            {active ? "✓ " : ""}#{label}
+                          </Text>
+                        </Pressable>
+                      );
+                    })}
+                  </View>
+                ) : (
+                  <Text style={{ fontSize: 11, color: colors.foregroundMuted }}>暂无复用标签，输入后回车即可创建。</Text>
+                )}
+              </View>
+            ) : null}
           </View>
 
           {/* Archived Notice Banner */}
@@ -1411,6 +1570,19 @@ export function GoalDetail({
             </View>
           ) : null}
         </View>
+
+        {/* Section 4: Linear-style Activity & Comments Timeline */}
+        <GoalTimeline
+          goal={goal}
+          nowMs={nowMs}
+          busy={busy}
+          colors={colors}
+          palette={palette}
+          onLoadTimeline={onLoadTimeline}
+          onAddComment={onAddComment}
+          onDeleteComment={onDeleteComment}
+          onOpenSession={onOpenSession}
+        />
       </ScrollView>
     </View>
   );

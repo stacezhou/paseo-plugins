@@ -239,7 +239,7 @@ describe("Key results", () => {
 
       const { keyResults: _unused, ...legacyGoal } = expected;
       assert.deepEqual(goalSchema.parse(legacyGoal).keyResults, []);
-      await writeFile(file, JSON.stringify({ version: 1, goals: [legacyGoal] }), "utf8");
+      await writeFile(file, JSON.stringify({ version: 2, nextIssueNumber: 2, goals: [legacyGoal] }), "utf8");
       assert.deepEqual((await store.read())[0].keyResults, []);
     } finally {
       await store.close();

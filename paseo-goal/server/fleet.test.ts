@@ -55,7 +55,10 @@ describe("FleetBridge session metadata sync", () => {
                 workspaceId: "ws_2",
                 title: "排查日志",
                 provider: "claude",
-                status: "running",
+                status: "error",
+                attentionReason: "error",
+                attentionTimestamp: "2026-12-10T10:04:30Z",
+                lastError: "Upstream API 503",
                 updatedAt: "2026-12-10T10:04:00Z",
                 lastUserMessageAt: "2026-12-10T09:50:00Z",
                 background: false,
@@ -108,6 +111,8 @@ describe("FleetBridge session metadata sync", () => {
 
     assert.equal(first.liveSessions["mac_1:ag_2"].branch, "feat/ws-fallback");
     assert.equal(first.liveSessions["mac_1:ag_2"].lastUserMessage, "检查生产 502 错误日志");
+    assert.equal(first.liveSessions["mac_1:ag_2"].lastError, "Upstream API 503");
+    assert.equal(first.liveSessions["mac_1:ag_2"].attentionTimestamp, "2026-12-10T10:04:30Z");
 
     // Background agents are skipped from timeline refetch
     assert.equal(first.liveSessions["mac_1:ag_bg"].lastUserMessage, null);

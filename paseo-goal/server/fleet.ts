@@ -18,10 +18,12 @@ export interface DiscoveredAgent {
   status: LiveSessionStatus;
   requiresAttention: boolean;
   attentionReason: "finished" | "error" | "permission" | null;
+  attentionTimestamp: string | null;
   pendingPermissionId: string | null;
   pendingPermissionTitle: string | null;
   turnStartedAt: string | null;
   lastActivityAt: string | null;
+  lastError: string | null;
   lastUserMessage: string | null;
   lastUserMessageAt: string | null;
   parentSessionKey: string | null;
@@ -289,10 +291,12 @@ export class FleetBridge {
               status: rawStatus,
               requiresAttention: Boolean(ag.requiresAttention || hasPerm),
               attentionReason: hasPerm ? "permission" : (ag.attentionReason ?? null),
+              attentionTimestamp: readString((ag as { attentionTimestamp?: unknown }).attentionTimestamp),
               pendingPermissionId: readString(firstPerm?.id),
               pendingPermissionTitle: readString(firstPerm?.title) ?? readString(firstPerm?.description) ?? null,
               turnStartedAt: ag.activeTurn?.startedAt ?? null,
               lastActivityAt,
+              lastError: readString((ag as { lastError?: unknown }).lastError),
               lastUserMessage: initialUserMsg,
               lastUserMessageAt,
               parentSessionKey: parentKey,
@@ -318,10 +322,12 @@ export class FleetBridge {
               status: rec.status,
               requiresAttention: rec.requiresAttention,
               attentionReason: rec.attentionReason,
+              attentionTimestamp: rec.attentionTimestamp,
               pendingPermissionId: rec.pendingPermissionId,
               pendingPermissionTitle: rec.pendingPermissionTitle,
               turnStartedAt: rec.turnStartedAt,
               lastActivityAt: rec.lastActivityAt,
+              lastError: rec.lastError,
               lastUserMessage: rec.lastUserMessage,
               lastUserMessageAt: rec.lastUserMessageAt,
               lastSummary: null,

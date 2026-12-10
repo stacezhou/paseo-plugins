@@ -4,6 +4,7 @@ import { goalInputSchema, goalPatchSchema, goalSchema } from "../shared/contract
 import { parseQuickGoalInput } from "../shared/labels.ts";
 import { evaluateGoalRadar } from "../shared/health.ts";
 import { extractParentSessionKey, type FleetBridge } from "./fleet.ts";
+import { registerTrackerHooks } from "./hooks.ts";
 import { MemoryGoalStore } from "./store.ts";
 import { GoalTrackerEngine, type GoalNotifier } from "./tracker.ts";
 
@@ -686,10 +687,12 @@ describe("GoalTrackerEngine + Health Radar + Cross-Host Handoff + Recovery", () 
             status: "idle" as const,
             requiresAttention: false,
             attentionReason: null,
+            attentionTimestamp: null,
             pendingPermissionId: null,
             pendingPermissionTitle: null,
             turnStartedAt: null,
             lastActivityAt: "2026-12-10T10:00:00Z",
+            lastError: null,
             lastUserMessage: "开始跑回归",
             lastUserMessageAt: "2026-12-10T10:00:00Z",
             lastSummary: null,
@@ -712,6 +715,165 @@ describe("GoalTrackerEngine + Health Radar + Cross-Host Handoff + Recovery", () 
       await tracker.onTurnAfter({ serverId: "srv-mac", id: "ag-1", title: "旧的首条 prompt", provider: "codex" }, "completed");
       assert.equal(tracker.snapshot().liveSessions["srv-mac:ag-1"].title, "全链路测试");
     } finally {
+      await tracker.dispose();
+    }
+  });
+
+  it("tracks live session error dismissal, clears it on new turn/failure/recovery, and catches fast remote idle->error transitions", async () => {
+    let clock = Date.parse("2026-12-10T10:00:00.000Z");
+    const store = new MemoryGoalStore();
+    const { notifier, notifications } = createFakeNotifier();
+    let remoteStatus: "idle" | "error" = "idle";
+    let remoteLastError: string | null = null;
+    let remoteAttentionTs: string | null = null;
+
+    const fleet = {
+      getSelfHost: () => ({ serverId: "srv-mac", label: "MacBook" }),
+      getHostLabel: (sid: string) => (sid === "srv-gpu" ? "Linux-GPU" : "MacBook"),
+      refreshHostDirectory: async () => [
+        { serverId: "srv-mac", label: "MacBook", self: true, status: "online" as const },
+        { serverId: "srv-gpu", label: "Linux-GPU", self: false, status: "online" as const },
+      ],
+      syncAllHosts: async () => ({
+        selfHost: { serverId: "srv-mac", label: "MacBook" },
+        hosts: [
+          { serverId: "srv-mac", label: "MacBook", self: true, status: "online" as const },
+          { serverId: "srv-gpu", label: "Linux-GPU", self: false, status: "online" as const },
+        ],
+        discovered: [],
+        liveSessions: {
+          "srv-gpu:ag-remote": {
+            key: "srv-gpu:ag-remote",
+            serverId: "srv-gpu",
+            hostLabel: "Linux-GPU",
+            hostOnline: true,
+            agentId: "ag-remote",
+            workspaceId: null,
+            workspaceName: null,
+            workspaceTitle: null,
+            agentTitle: "GPU Trainer",
+            branch: null,
+            title: "GPU Trainer",
+            provider: "codex",
+            status: remoteStatus,
+            requiresAttention: remoteStatus === "error",
+            attentionReason: remoteStatus === "error" ? "error" as const : null,
+            attentionTimestamp: remoteAttentionTs,
+            pendingPermissionId: null,
+            pendingPermissionTitle: null,
+            turnStartedAt: null,
+            lastActivityAt: new Date(clock).toISOString(),
+            lastError: remoteLastError,
+            lastUserMessage: null,
+            lastUserMessageAt: null,
+            lastSummary: null,
+            parentSessionKey: null,
+            background: false,
+          },
+        },
+      }),
+      sendPrompt: async () => {},
+      setAgentGoalMetadata: async () => {},
+      dispose: () => {},
+    } as unknown as FleetBridge;
+
+    const tracker = new GoalTrackerEngine({ store, fleet, notifier, now: () => new Date(clock) });
+    await tracker.initialize();
+    try {
+      await tracker.saveGoal({ id: "g-remote", title: "远程训练", description: "", status: "in_progress", recoveryMode: "notify_only" });
+      await tracker.bindSession({ goalId: "g-remote", serverId: "srv-gpu", agentId: "ag-remote", title: "GPU Trainer" });
+
+      // First poll sees remote session idle
+      await tracker.syncFleet();
+      assert.equal(notifications.length, 0);
+
+      // Remote session starts and errors within the poll interval (idle -> error)
+      clock += 5_000;
+      remoteStatus = "error";
+      remoteLastError = "CUDA out of memory";
+      remoteAttentionTs = new Date(clock).toISOString();
+      await tracker.syncFleet();
+
+      const afterErr = tracker.snapshot();
+      assert.equal(afterErr.liveSessions["srv-gpu:ag-remote"].lastError, "CUDA out of memory");
+      assert.equal(afterErr.goals[0].recovery.pendingCheck?.reason, "session_failed");
+      assert.equal(afterErr.goals[0].recovery.pendingCheck?.summary, "CUDA out of memory");
+      assert.equal(notifications.length, 1);
+
+      // User dismisses the error reminder
+      clock += 2_000;
+      await tracker.patchGoal({ id: "g-remote", clearPendingCheck: true, dismissErrorSessionKey: "srv-gpu:ag-remote" });
+      const dismissed = tracker.snapshot();
+      assert.equal(dismissed.goals[0].recovery.pendingCheck, null);
+      assert.ok(dismissed.goals[0].recovery.dismissedErrors["srv-gpu:ag-remote"]);
+
+      // Once remote session recovers to idle, dismissedErrors entry is automatically cleared
+      clock += 5_000;
+      remoteStatus = "idle";
+      remoteLastError = null;
+      remoteAttentionTs = null;
+      await tracker.syncFleet();
+      assert.deepEqual(tracker.snapshot().goals[0].recovery.dismissedErrors, {});
+    } finally {
+      await tracker.dispose();
+    }
+  });
+
+  it("resolves selfHost before matching persisted bindings and captures outcome.error.message in agent.turn.after hook", async () => {
+    const store = new MemoryGoalStore();
+    const { notifier, notifications } = createFakeNotifier();
+    let selfHost = { serverId: "local", label: "本机" };
+    const fleet = {
+      getSelfHost: () => selfHost,
+      getHostLabel: (sid: string) => (sid === "srv-mac" ? "MacBook" : sid),
+      refreshHostDirectory: async () => {
+        selfHost = { serverId: "srv-mac", label: "MacBook" };
+        return [{ serverId: "srv-mac", label: "MacBook", self: true, status: "online" as const }];
+      },
+      fetchLastTurnSummary: async () => null,
+      sendPrompt: async () => {},
+      setAgentGoalMetadata: async () => {},
+      dispose: () => {},
+    } as unknown as FleetBridge;
+
+    const tracker = new GoalTrackerEngine({ store, fleet, notifier });
+    await tracker.initialize();
+    await tracker.saveGoal({ id: "g-hook", title: "Hook 报错测试", description: "", status: "in_progress", recoveryMode: "notify_only" });
+    // Persisted session already uses real serverId while tracker hasn't synced yet
+    await tracker.bindSession({ goalId: "g-hook", serverId: "srv-mac", agentId: "ag-local", title: "Local Codex" });
+
+    const handlers = new Map<string, (payload: any, context: any) => Promise<unknown>>();
+    const fakeServer = {
+      addHook(name: string, handler: (payload: any, context: any) => Promise<unknown>) {
+        handlers.set(name, handler);
+        return () => { handlers.delete(name); };
+      },
+    } as any;
+
+    const unregister = registerTrackerHooks(fakeServer, {
+      getTracker: async () => tracker,
+      fleet,
+    });
+
+    try {
+      const turnAfter = handlers.get("agent.turn.after")!;
+      await turnAfter(
+        {
+          agent: { id: "ag-local", workspaceId: null, parentAgentId: null, provider: "codex", cwd: "/tmp", title: "Local Codex", background: false, metadata: {} },
+          turnId: "turn-1",
+          outcome: { kind: "failed", error: { code: "RATE_LIMIT", message: "Quota exceeded" } },
+        },
+        { paseo: {} },
+      );
+
+      const snap = tracker.snapshot();
+      assert.equal(snap.liveSessions["srv-mac:ag-local"]?.status, "error");
+      assert.equal(snap.liveSessions["srv-mac:ag-local"]?.lastError, "RATE_LIMIT: Quota exceeded");
+      assert.equal(snap.goals[0].recovery.pendingCheck?.reason, "session_failed");
+      assert.equal(snap.goals[0].recovery.pendingCheck?.summary, "RATE_LIMIT: Quota exceeded");
+      assert.equal(notifications.length, 1);
+    } finally {
+      unregister();
       await tracker.dispose();
     }
   });

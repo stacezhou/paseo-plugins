@@ -21,7 +21,7 @@ export function registerTrackerHooks(
       const tracker = await options.getTracker();
       if (!tracker) return;
 
-      const selfId = tracker.getSelfHostId();
+      const selfId = await tracker.ensureSelfHost(context.paseo);
       const openParentKey = extractParentSessionKey(selfId, null, request.labels as Record<string, string>);
       if (openParentKey && !request.background) {
         await tracker.handleSubagentDiscovered({
@@ -247,7 +247,7 @@ The tracker consumes reports while this session is idle. Task completion does no
       const tracker = await options.getTracker();
       if (!tracker) return;
 
-      const selfId = tracker.getSelfHostId();
+      const selfId = await tracker.ensureSelfHost(context.paseo);
       const parentSessionKey = extractParentSessionKey(selfId, agent.parentAgentId, undefined);
       if (parentSessionKey && !agent.background) {
         await tracker.handleSubagentDiscovered({
@@ -270,7 +270,7 @@ The tracker consumes reports while this session is idle. Task completion does no
       options.onPaseo?.(context.paseo);
       const tracker = await options.getTracker();
       if (!tracker) return;
-      const selfId = tracker.getSelfHostId();
+      const selfId = await tracker.ensureSelfHost(context.paseo);
       const parentSessionKey = extractParentSessionKey(selfId, agent.parentAgentId, undefined);
       await tracker.onTurnBefore({
         serverId: selfId,
@@ -295,13 +295,20 @@ The tracker consumes reports while this session is idle. Task completion does no
       options.onPaseo?.(context.paseo);
       const tracker = await options.getTracker();
       if (!tracker) return;
-      const selfId = tracker.getSelfHostId();
+      const selfId = await tracker.ensureSelfHost(context.paseo);
       const parentSessionKey = extractParentSessionKey(selfId, agent.parentAgentId, undefined);
       const bound = tracker.findGoalsForSession(selfId, agent.id);
+      const errorMessage =
+        outcome.kind === "failed"
+          ? [outcome.error?.code, outcome.error?.message]
+              .filter((part): part is string => typeof part === "string" && part.trim().length > 0)
+              .join(": ")
+              .trim() || null
+          : null;
       const summary =
         bound.length > 0 && outcome.kind !== "canceled"
-          ? await options.fleet.fetchLastTurnSummary(selfId, agent.id, turnId).catch(() => null)
-          : null;
+          ? errorMessage ?? (await options.fleet.fetchLastTurnSummary(selfId, agent.id, turnId).catch(() => null))
+          : errorMessage;
       await tracker.onTurnAfter(
         {
           serverId: selfId,
@@ -334,7 +341,7 @@ The tracker consumes reports while this session is idle. Task completion does no
       }
       const tracker = await options.getTracker();
       if (!tracker) return;
-      const selfId = tracker.getSelfHostId();
+      const selfId = await tracker.ensureSelfHost(context.paseo);
       await tracker.onPermissionBefore(
         selfId,
         agent.id,
@@ -353,7 +360,8 @@ The tracker consumes reports while this session is idle. Task completion does no
       options.onPaseo?.(context.paseo);
       const tracker = await options.getTracker();
       if (!tracker) return;
-      await tracker.onPermissionAfter(tracker.getSelfHostId(), agent.id);
+      const selfId = await tracker.ensureSelfHost(context.paseo);
+      await tracker.onPermissionAfter(selfId, agent.id);
     }),
   );
 
@@ -362,7 +370,8 @@ The tracker consumes reports while this session is idle. Task completion does no
       options.onPaseo?.(context.paseo);
       const tracker = await options.getTracker();
       if (!tracker) return;
-      await tracker.onSessionClosed(tracker.getSelfHostId(), agent.id, false);
+      const selfId = await tracker.ensureSelfHost(context.paseo);
+      await tracker.onSessionClosed(selfId, agent.id, false);
     }),
   );
 
@@ -371,7 +380,8 @@ The tracker consumes reports while this session is idle. Task completion does no
       options.onPaseo?.(context.paseo);
       const tracker = await options.getTracker();
       if (!tracker) return;
-      await tracker.onSessionClosed(tracker.getSelfHostId(), agent.id, true);
+      const selfId = await tracker.ensureSelfHost(context.paseo);
+      await tracker.onSessionClosed(selfId, agent.id, true);
     }),
   );
 

@@ -416,4 +416,137 @@ describe("linear-view-model", () => {
       assert.equal(permInbox[0].requestId, "perm-99");
     }
   });
+
+  it("surfaces bound live session errors in Inbox with priority, deduplicates session_failed pendingCheck, and respects dismissal", () => {
+    const errGoal = makeGoal({
+      id: "g-err",
+      title: "Bound errored agent",
+      status: "in_progress",
+      sessions: [
+        { serverId: "srv-a", agentId: "ag-err", hostLabel: "MacBook", role: "primary", boundAt: "2026-12-08T00:00:00.000Z" },
+        { serverId: "srv-a", agentId: "ag-run", hostLabel: "MacBook", role: "helper", boundAt: "2026-12-08T00:00:00.000Z" },
+      ],
+    });
+    const bothGoal = makeGoal({
+      id: "g-both",
+      title: "Live error + pendingCheck",
+      status: "in_progress",
+      sessions: [{ serverId: "srv-a", agentId: "ag-both", hostLabel: "MacBook", role: "primary", boundAt: "2026-12-08T00:00:00.000Z" }],
+      recovery: {
+        mode: "notify_only",
+        maxAttempts: 2,
+        attempts: 0,
+        lastAttemptAt: null,
+        pendingCheck: {
+          reason: "session_failed",
+          sessionKey: "srv-a:ag-both",
+          sessionTitle: "Codex",
+          summary: "熔断失败",
+          at: "2026-12-08T01:05:00.000Z",
+        },
+        dismissedErrors: {},
+      },
+    });
+    const pendingOnlyGoal = makeGoal({
+      id: "g-pending-fail",
+      title: "Pending failed without live error",
+      status: "in_progress",
+      sessions: [{ serverId: "srv-a", agentId: "ag-idle", hostLabel: "MacBook", role: "primary", boundAt: "2026-12-08T00:00:00.000Z" }],
+      recovery: {
+        mode: "notify_only",
+        maxAttempts: 2,
+        attempts: 0,
+        lastAttemptAt: null,
+        pendingCheck: {
+          reason: "session_failed",
+          sessionKey: "srv-a:ag-idle",
+          sessionTitle: "Claude",
+          summary: "Provider crashed",
+          at: "2026-12-08T01:02:00.000Z",
+        },
+        dismissedErrors: {},
+      },
+    });
+    const revGoal = makeGoal({ id: "g-rev", title: "Ready for review", status: "in_review", updatedAt: "2026-12-08T02:00:00.000Z" });
+    const doneGoal = makeGoal({
+      id: "g-done",
+      title: "Done with errored agent",
+      status: "done",
+      sessions: [{ serverId: "srv-a", agentId: "ag-err", hostLabel: "MacBook", role: "primary", boundAt: "2026-12-08T00:00:00.000Z" }],
+    });
+
+    const live: Record<string, LiveSession> = {
+      "srv-a:ag-err": makeLive({
+        serverId: "srv-a",
+        agentId: "ag-err",
+        title: "Codex Worker",
+        status: "error",
+        attentionReason: "error",
+        attentionTimestamp: "2026-12-08T01:10:00.000Z",
+        lastError: "429 Too Many Requests",
+      }),
+      "srv-a:ag-run": makeLive({
+        serverId: "srv-a",
+        agentId: "ag-run",
+        title: "Helper",
+        status: "running",
+      }),
+      "srv-a:ag-both": makeLive({
+        serverId: "srv-a",
+        agentId: "ag-both",
+        title: "Codex",
+        status: "idle",
+        attentionReason: "error",
+        attentionTimestamp: "2026-12-08T01:05:00.000Z",
+        lastError: "Upstream 502",
+      }),
+      "srv-a:ag-idle": makeLive({
+        serverId: "srv-a",
+        agentId: "ag-idle",
+        title: "Claude",
+        status: "idle",
+      }),
+    };
+
+    const radar = evaluateGoalRadar([errGoal, bothGoal, pendingOnlyGoal, revGoal, doneGoal], live, Date.parse("2026-12-08T01:15:00.000Z"));
+    assert.equal(radar.get("g-err")?.level, "blocker");
+    assert.equal(radar.get("g-err")?.ownError, 1);
+
+    // Even though ag-run is actively running on g-err, the errored bound session still appears in Inbox.
+    const errItems = getGoalOpenAttentions(errGoal, live, radar);
+    assert.equal(errItems.length, 1);
+    assert.equal(errItems[0].kind, "session_error");
+    assert.equal(errItems[0].snippet, "429 Too Many Requests");
+
+    // Live error + matching session_failed pendingCheck produces a single session_error card (no duplicate session_stopped).
+    const bothItems = getGoalOpenAttentions(bothGoal, live, radar);
+    assert.deepEqual(bothItems.map((i) => i.kind), ["session_error"]);
+    assert.equal(bothItems[0].snippet, "Upstream 502");
+
+    // Done goals are excluded.
+    assert.deepEqual(getGoalOpenAttentions(doneGoal, live, radar), []);
+
+    // Priority order: session_error sorts before review.
+    const allItems = buildInboxItems([revGoal, pendingOnlyGoal, bothGoal, errGoal, doneGoal], live, radar);
+    assert.deepEqual(
+      allItems.map((i) => `${i.goal.id}:${i.kind}`),
+      ["g-err:session_error", "g-both:session_error", "g-pending-fail:session_error", "g-rev:review"],
+    );
+
+    // Dismissing at or after attentionTimestamp hides the error until a newer attentionTimestamp arrives.
+    const dismissedGoal: Goal = {
+      ...errGoal,
+      recovery: { ...errGoal.recovery, dismissedErrors: { "srv-a:ag-err": "2026-12-08T01:10:00.000Z" } },
+    };
+    assert.deepEqual(getGoalOpenAttentions(dismissedGoal, live), []);
+
+    const newerLive = {
+      ...live,
+      "srv-a:ag-err": { ...live["srv-a:ag-err"], attentionTimestamp: "2026-12-08T01:20:00.000Z", lastError: "Second crash" },
+    };
+    const retriggered = getGoalOpenAttentions(dismissedGoal, newerLive);
+    assert.equal(retriggered.length, 1);
+    assert.equal(retriggered[0].kind, "session_error");
+    assert.equal(retriggered[0].snippet, "Second crash");
+  });
 });

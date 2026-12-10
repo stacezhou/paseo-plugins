@@ -64,6 +64,7 @@ describe("GoalStore", () => {
               attempts: 0,
               lastAttemptAt: null,
               pendingCheck: null,
+              dismissedErrors: {},
             },
           },
         ],

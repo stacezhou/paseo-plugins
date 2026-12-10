@@ -19,6 +19,30 @@ export function isSessionInFlight(live: LiveSession | undefined): boolean {
   return isSessionActive(live) || live.attentionReason === "permission" || Boolean(live.pendingPermissionId);
 }
 
+export function isLiveSessionError(live: LiveSession | undefined): boolean {
+  if (!live) return false;
+  if (live.hostOnline) {
+    if (live.attentionReason === "permission" || Boolean(live.pendingPermissionId)) return false;
+    if (isSessionActive(live)) return false;
+  }
+  return live.status === "error" || live.attentionReason === "error";
+}
+
+export function isSessionErrorDismissed(
+  goal: Pick<Goal, "recovery">,
+  sessionKey: string,
+  live: Pick<LiveSession, "attentionTimestamp"> | undefined,
+): boolean {
+  const dismissedAt = goal.recovery.dismissedErrors?.[sessionKey];
+  if (!dismissedAt) return false;
+  const dismissedMs = Date.parse(dismissedAt);
+  if (!Number.isFinite(dismissedMs)) return false;
+  const errorAt = live?.attentionTimestamp;
+  if (!errorAt) return true;
+  const errorMs = Date.parse(errorAt);
+  return !Number.isFinite(errorMs) || errorMs <= dismissedMs;
+}
+
 /**
  * Returns a goal's explicitly bound sessions plus any live non-background,
  * non-closed descendant subagents reachable via `parentSessionKey` (excluding
@@ -307,6 +331,7 @@ export interface GoalHealth {
   // Session Momentum (local + cross-host)
   ownRunning: number;
   ownPerm: number;
+  ownError: number;
   ownOffline: number;
   subtreeRunning: number;
   subtreePerm: number;
@@ -392,17 +417,21 @@ export function evaluateGoalRadar(
     let ownLiveMs = 0;
     let ownRunning = 0;
     let ownPerm = 0;
+    let ownError = 0;
     let ownOffline = 0;
     let firstRunningTurnMs: number | null = null;
 
     const ownSessions = getEffectiveBoundSessions(g, liveSessions);
     for (const bs of ownSessions) {
-      const live = liveSessions[boundSessionKey(bs)];
+      const key = boundSessionKey(bs);
+      const live = liveSessions[key];
       if (!live || !live.hostOnline) {
         ownOffline += 1;
+        if (isLiveSessionError(live) && !isSessionErrorDismissed(g, key, live)) ownError += 1;
         continue;
       }
       if (live.attentionReason === "permission" || Boolean(live.pendingPermissionId)) ownPerm += 1;
+      if (isLiveSessionError(live) && !isSessionErrorDismissed(g, key, live)) ownError += 1;
       if (isSessionActive(live)) {
         ownRunning += 1;
         if (live.status === "running" || live.status === "initializing") {
@@ -469,6 +498,7 @@ export function evaluateGoalRadar(
       elapsedMs,
       ownRunning,
       ownPerm,
+      ownError,
       ownOffline,
       subtreeRunning,
       subtreePerm,
@@ -518,6 +548,29 @@ export function evaluateGoalRadar(
         serverId: permBound?.serverId,
         agentId: permBound?.agentId,
         requestId: permLive?.pendingPermissionId ?? null,
+        why,
+      };
+    } else if (info.ownError > 0) {
+      const ownSessions = getEffectiveBoundSessions(g, liveSessions);
+      const errBound = ownSessions.find((bs) => {
+        const key = boundSessionKey(bs);
+        const live = liveSessions[key];
+        return isLiveSessionError(live) && !isSessionErrorDismissed(g, key, live);
+      });
+      const errLive = errBound ? liveSessions[boundSessionKey(errBound)] : undefined;
+      const pc = g.recovery.pendingCheck;
+      const matchingPc = pc?.reason === "session_failed" && errBound && pc.sessionKey === boundSessionKey(errBound) ? pc : null;
+      info.level = "blocker";
+      info.verdictText = "需决策 · 会话报错";
+      const why = errLive?.lastError || matchingPc?.summary || errLive?.lastSummary || `会话「${errLive?.title || errBound?.title || errBound?.agentId || ""}」运行报错，需要人工处理`;
+      info.reasons.push(why);
+      info.decision = {
+        kind: "session_stopped",
+        severity: "high",
+        tag: "会话报错",
+        goalId: g.id,
+        serverId: errBound?.serverId,
+        agentId: errBound?.agentId,
         why,
       };
     } else if (g.status === "in_review") {

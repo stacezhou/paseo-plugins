@@ -34,6 +34,7 @@ import {
   getChildren,
   getDescendants,
   getEffectiveBoundSessions,
+  isLiveSessionError,
   makeSessionKey,
   resolveSessionDisplayTitle,
   toDateOnlyString,
@@ -346,6 +347,15 @@ export class GoalTrackerEngine {
     return this.fleet?.getSelfHost().label ?? this.selfHost.label;
   }
 
+  async ensureSelfHost(paseo?: PaseoApi): Promise<string> {
+    if (this.fleet && this.getSelfHostId() === "local") {
+      const hosts = await this.fleet.refreshHostDirectory(paseo);
+      this.selfHost = this.fleet.getSelfHost();
+      this.hosts = hosts;
+    }
+    return this.getSelfHostId();
+  }
+
   snapshot(): TrackerSnapshot {
     const liveObj: Record<string, LiveSession> = {};
     for (const [key, item] of this.liveSessions.entries()) {
@@ -399,11 +409,47 @@ export class GoalTrackerEngine {
     this.emit();
   }
 
+  private matchesBoundSession(session: BoundSession, serverId: string, agentId: string): boolean {
+    if (session.agentId !== agentId) return false;
+    if (session.serverId === serverId) return true;
+    const selfId = this.getSelfHostId();
+    return serverId === selfId && session.serverId === "local";
+  }
+
+  private clearDismissedError(goal: Goal, serverId: string, agentId: string): boolean {
+    const dismissed = goal.recovery.dismissedErrors;
+    if (!dismissed) return false;
+    const keys = [makeSessionKey(serverId, agentId)];
+    if (serverId === this.getSelfHostId()) keys.push(makeSessionKey("local", agentId));
+    let removed = false;
+    for (const k of keys) {
+      if (k in dismissed) {
+        delete dismissed[k];
+        removed = true;
+      }
+    }
+    return removed;
+  }
+
+  private resolveDismissTargetKey(goal: Goal, rawKey: string): string {
+    const trimmed = rawKey.trim();
+    const sep = trimmed.indexOf(":");
+    if (sep <= 0) return trimmed;
+    const sid = trimmed.slice(0, sep);
+    const aid = trimmed.slice(sep + 1);
+    const selfId = this.getSelfHostId();
+    const matched = goal.sessions.find(
+      (s) =>
+        boundSessionKey(s) === trimmed ||
+        (s.agentId === aid && (s.serverId === "local" || sid === "local" || s.serverId === selfId)),
+    );
+    return matched ? boundSessionKey(matched) : trimmed;
+  }
+
   findGoalsForSession(serverId: string, agentId: string): Goal[] {
-    const targetKey = makeSessionKey(serverId, agentId);
     const liveRecord = Object.fromEntries(this.liveSessions.entries());
     return this.goals.filter(
-      (g) => !g.archivedAt && getEffectiveBoundSessions(g, liveRecord).some((s) => boundSessionKey(s) === targetKey),
+      (g) => !g.archivedAt && getEffectiveBoundSessions(g, liveRecord).some((s) => this.matchesBoundSession(s, serverId, agentId)),
     );
   }
 
@@ -856,6 +902,7 @@ export class GoalTrackerEngine {
           attempts: 0,
           lastAttemptAt: null,
           pendingCheck: null,
+          dismissedErrors: {},
         },
       };
 
@@ -979,8 +1026,37 @@ export class GoalTrackerEngine {
     }
 
     if (patch.clearPendingCheck) {
+      const prevPending = target.recovery.pendingCheck;
       target.recovery.pendingCheck = null;
       target.recovery.attempts = 0;
+      if (!patch.dismissErrorSessionKey && prevPending?.reason === "session_failed") {
+        const key = this.resolveDismissTargetKey(target, prevPending.sessionKey);
+        const live = this.liveSessions.get(key) ?? this.liveSessions.get(prevPending.sessionKey);
+        if (isLiveSessionError(live)) {
+          const stamp =
+            live?.attentionTimestamp && Date.parse(live.attentionTimestamp) > Date.parse(nowIso)
+              ? live.attentionTimestamp
+              : nowIso;
+          target.recovery.dismissedErrors[key] = stamp;
+        }
+      }
+    }
+
+    if (patch.dismissErrorSessionKey) {
+      const key = this.resolveDismissTargetKey(target, patch.dismissErrorSessionKey);
+      const live = this.liveSessions.get(key) ?? this.liveSessions.get(patch.dismissErrorSessionKey);
+      const stamp =
+        live?.attentionTimestamp && Date.parse(live.attentionTimestamp) > Date.parse(nowIso)
+          ? live.attentionTimestamp
+          : nowIso;
+      target.recovery.dismissedErrors[key] = stamp;
+      if (
+        target.recovery.pendingCheck?.reason === "session_failed" &&
+        this.resolveDismissTargetKey(target, target.recovery.pendingCheck.sessionKey) === key
+      ) {
+        target.recovery.pendingCheck = null;
+        target.recovery.attempts = 0;
+      }
     }
 
     if (patch.status !== undefined && patch.status !== target.status) {
@@ -998,6 +1074,7 @@ export class GoalTrackerEngine {
         target.progress = 100;
         target.recovery.pendingCheck = null;
         target.recovery.attempts = 0;
+        target.recovery.dismissedErrors = {};
       } else if (prev === "done") {
         target.completedAt = null;
         if (target.progress === 100) target.progress = 80;
@@ -1474,6 +1551,7 @@ export class GoalTrackerEngine {
 
       const activities: GoalActivityEntry[] = [];
       if (isNewBinding) {
+        this.clearDismissedError(target, serverId, input.agentId);
         activities.push(
           this.makeActivity(
             target.id,
@@ -1610,7 +1688,10 @@ export class GoalTrackerEngine {
       }
 
       const allRemoved = [...directRemoved, ...cascaded];
-      for (const s of allRemoved) detached.push({ serverId: s.serverId, agentId: s.agentId });
+      for (const s of allRemoved) {
+        detached.push({ serverId: s.serverId, agentId: s.agentId });
+        this.clearDismissedError(target, s.serverId, s.agentId);
+      }
 
       if (mutated) {
         const nowIso = this.now().toISOString();
@@ -1666,6 +1747,12 @@ export class GoalTrackerEngine {
       `请继续推进目标「${target.title}」(${idRef})。${target.tasks.some((task) => makeSessionKey(task.serverId, task.agentId) === makeSessionKey(serverId, agentId) && task.attentionAt && !task.acknowledgedAt) ? "请先调用 goal_list 检查后台计算状态和结果，避免重复启动仍在运行或已完成的计算。" : ""}推进过程中的关键结论、卡点或交接说明请用 \`goal_comment\` 记录；完成后请调用 \`goal_save\` 将状态更新为 \`in_review\`（待人审）或 \`done\`（已完成），并同步最新进度。`;
 
     await this.fleet.sendPrompt(serverId, agentId, prompt);
+    await this.enqueueWrite(async () => {
+      const current = this.resolveGoal(target.id);
+      if (current && this.clearDismissedError(current, serverId, agentId)) {
+        await this.store.write(this.goals, this.nextIssueNumber);
+      }
+    });
     await this.patchGoal({
       id: target.id,
       status: target.status === "in_review" || target.status === "todo" ? "in_progress" : target.status,
@@ -1784,10 +1871,12 @@ export class GoalTrackerEngine {
       status: prev?.status ?? agent.status ?? "idle",
       requiresAttention: prev?.requiresAttention ?? false,
       attentionReason: prev?.attentionReason ?? null,
+      attentionTimestamp: prev?.attentionTimestamp ?? null,
       pendingPermissionId: prev?.pendingPermissionId ?? null,
       pendingPermissionTitle: prev?.pendingPermissionTitle ?? null,
       turnStartedAt: prev?.turnStartedAt ?? null,
       lastActivityAt: prev?.lastActivityAt ?? nowIso,
+      lastError: prev?.lastError ?? null,
       lastUserMessage: prev?.lastUserMessage ?? null,
       lastUserMessageAt: prev?.lastUserMessageAt ?? null,
       lastSummary: prev?.lastSummary ?? null,
@@ -1857,6 +1946,7 @@ export class GoalTrackerEngine {
           fresh.status === "running" || fresh.status === "initializing"
             ? fresh.turnStartedAt ?? prev?.turnStartedAt ?? nowIso
             : null;
+        const isError = fresh.status === "error" || fresh.attentionReason === "error";
         nextMap.set(key, {
           ...fresh,
           workspaceName: remote.workspaceName ?? fresh.workspaceName ?? prev?.workspaceName ?? null,
@@ -1865,6 +1955,12 @@ export class GoalTrackerEngine {
           title: remote.title || fresh.title,
           branch: fresh.branch ?? remote.branch ?? prev?.branch ?? null,
           turnStartedAt,
+          attentionTimestamp: isError
+            ? fresh.attentionTimestamp ?? remote.attentionTimestamp ?? prev?.attentionTimestamp ?? null
+            : fresh.attentionTimestamp ?? remote.attentionTimestamp ?? null,
+          lastError: isError
+            ? fresh.lastError ?? remote.lastError ?? prev?.lastError ?? null
+            : null,
           lastUserMessage: fresh.lastUserMessage ?? remote.lastUserMessage ?? prev?.lastUserMessage ?? null,
           lastUserMessageAt: fresh.lastUserMessageAt ?? remote.lastUserMessageAt ?? prev?.lastUserMessageAt ?? null,
           lastSummary: prev?.lastSummary ?? fresh.lastSummary,
@@ -1901,9 +1997,13 @@ export class GoalTrackerEngine {
         if (prev.serverId === selfHost.serverId) continue; // Local host handled directly by hooks
         const curr = nextMap.get(key);
         const wasRunning = prev.status === "running" || prev.status === "initializing";
+        const wasError = prev.status === "error" || prev.attentionReason === "error";
+        const isError = Boolean(curr && curr.hostOnline && (curr.status === "error" || curr.attentionReason === "error"));
         if (wasRunning && curr && curr.hostOnline && curr.status !== "running" && curr.status !== "initializing") {
-          const outcome = curr.status === "error" ? "failed" : curr.status === "closed" ? "closed" : "completed";
+          const outcome = isError ? "failed" : curr.status === "closed" ? "closed" : "completed";
           remoteEndedEvents.push({ session: curr, outcome });
+        } else if (!wasError && isError && curr) {
+          remoteEndedEvents.push({ session: curr, outcome: "failed" });
         }
       }
 
@@ -1926,6 +2026,25 @@ export class GoalTrackerEngine {
             if (normalizedExcluded.some((k, idx) => k !== g.excludedSessions[idx])) {
               g.excludedSessions = [...new Set(normalizedExcluded)];
               dirty = true;
+            }
+          }
+          if (selfHost.serverId !== "local" && g.recovery.dismissedErrors) {
+            for (const [dKey, dVal] of Object.entries(g.recovery.dismissedErrors)) {
+              if (dKey.startsWith("local:")) {
+                const nextKey = `${selfHost.serverId}:${dKey.slice(6)}`;
+                delete g.recovery.dismissedErrors[dKey];
+                g.recovery.dismissedErrors[nextKey] = dVal;
+                dirty = true;
+              }
+            }
+          }
+          if (g.recovery.dismissedErrors) {
+            for (const dKey of Object.keys(g.recovery.dismissedErrors)) {
+              const live = this.liveSessions.get(dKey);
+              if (live && live.hostOnline && !isLiveSessionError(live)) {
+                delete g.recovery.dismissedErrors[dKey];
+                dirty = true;
+              }
             }
           }
           for (const bs of g.sessions) {
@@ -2009,7 +2128,7 @@ export class GoalTrackerEngine {
               background: ev.session.background,
             },
             ev.outcome,
-            null,
+            ev.outcome === "failed" ? (ev.session.lastError ?? null) : null,
           );
         }
       }
@@ -2079,10 +2198,12 @@ export class GoalTrackerEngine {
       status: "running",
       requiresAttention: false,
       attentionReason: null,
+      attentionTimestamp: null,
       pendingPermissionId: null,
       pendingPermissionTitle: null,
       turnStartedAt: nowIso,
       lastActivityAt: nowIso,
+      lastError: null,
       lastUserMessage: prev?.lastUserMessage ?? null,
       lastUserMessageAt: nowIso,
       lastSummary: prev?.lastSummary ?? null,
@@ -2106,7 +2227,8 @@ export class GoalTrackerEngine {
             }
           }
         }
-        if (g.sessions.some((s) => boundSessionKey(s) === key)) {
+        if (g.sessions.some((s) => this.matchesBoundSession(s, serverId, agent.id))) {
+          if (this.clearDismissedError(g, serverId, agent.id)) dirty = true;
           for (const task of g.tasks) {
             if (makeSessionKey(task.serverId, task.agentId) === key) {
               task.lastAgentTurnAt = nowIso;
@@ -2199,10 +2321,12 @@ export class GoalTrackerEngine {
       status: outcome === "failed" ? "error" : "idle",
       requiresAttention: outcome === "failed",
       attentionReason: outcome === "failed" ? "error" : null,
+      attentionTimestamp: outcome === "failed" ? nowIso : null,
       pendingPermissionId: null,
       pendingPermissionTitle: null,
       turnStartedAt: null,
       lastActivityAt: nowIso,
+      lastError: outcome === "failed" ? (lastSummary ?? prev?.lastError ?? null) : null,
       lastUserMessage: prev?.lastUserMessage ?? null,
       lastUserMessageAt: prev?.lastUserMessageAt ?? null,
       lastSummary: lastSummary ?? prev?.lastSummary ?? null,
@@ -2219,8 +2343,11 @@ export class GoalTrackerEngine {
 
       for (const g of this.goals) {
         if (g.archivedAt) continue;
-        const boundSession = g.sessions.find((s) => boundSessionKey(s) === key);
+        const boundSession = g.sessions.find((s) => this.matchesBoundSession(s, serverId, agent.id));
         if (!boundSession) continue;
+        if (outcome === "failed" && this.clearDismissedError(g, serverId, agent.id)) {
+          dirty = true;
+        }
 
         if (deltaMs > 0) {
           g.activeMs += deltaMs;
@@ -2496,10 +2623,12 @@ export class GoalTrackerEngine {
         status: "running",
         requiresAttention: true,
         attentionReason: "permission",
+        attentionTimestamp: this.now().toISOString(),
         pendingPermissionId: requestId ?? null,
         pendingPermissionTitle: title ?? null,
         turnStartedAt: this.now().toISOString(),
         lastActivityAt: this.now().toISOString(),
+        lastError: null,
         lastUserMessage: null,
         lastUserMessageAt: null,
         lastSummary: null,
@@ -2554,6 +2683,8 @@ export class GoalTrackerEngine {
         status: "closed",
         requiresAttention: false,
         attentionReason: null,
+        attentionTimestamp: null,
+        lastError: null,
         turnStartedAt: null,
         lastActivityAt: nowIso,
       });
@@ -2565,7 +2696,7 @@ export class GoalTrackerEngine {
       let dirty = false;
       for (const g of this.goals) {
         if (g.archivedAt) continue;
-        const boundSession = g.sessions.find((s) => boundSessionKey(s) === key);
+        const boundSession = g.sessions.find((s) => this.matchesBoundSession(s, serverId, agentId));
         if (!boundSession) continue;
         if (deltaMs > 0) {
           g.activeMs += deltaMs;

@@ -1,6 +1,12 @@
 import type { PluginWorkspaceRowBadgeItemProps } from "@getpaseo/plugin/client";
 import { WorkspaceRowBadge } from "@getpaseo/plugin/client/ui";
-import { boundSessionKey, getEffectiveBoundSessions, hasActiveGoalSession } from "../shared/health";
+import {
+  boundSessionKey,
+  getEffectiveBoundSessions,
+  hasActiveGoalSession,
+  isLiveSessionError,
+  isSessionErrorDismissed,
+} from "../shared/health";
 import { getTaskAttention } from "../shared/computation";
 import { useSharedTrackerSnapshot } from "./goal-store";
 
@@ -29,6 +35,19 @@ export function GoalWorkspaceBadge({ workspaceId, host }: PluginWorkspaceRowBadg
   );
   if (hasPermission) {
     return <WorkspaceRowBadge icon="AlertTriangle" accessibilityLabel="目标待审批" tone="warning" />;
+  }
+
+  const hasError = matched.some(
+    (g) =>
+      g.recovery.pendingCheck?.reason === "session_failed" ||
+      getEffectiveBoundSessions(g, snapshot.liveSessions).some((s) => {
+        const key = boundSessionKey(s);
+        const live = snapshot.liveSessions[key];
+        return isLiveSessionError(live) && !isSessionErrorDismissed(g, key, live);
+      }),
+  );
+  if (hasError) {
+    return <WorkspaceRowBadge icon="AlertTriangle" accessibilityLabel="目标会话报错" tone="danger" />;
   }
 
   const hasReview = matched.some(

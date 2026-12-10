@@ -330,19 +330,23 @@ export function GoalDetail({
 
   const firstAttn = openAttentions[0] ?? null;
   const anchorColor =
-    firstAttn?.kind === "permission" || firstAttn?.kind === "session_stopped"
-      ? colors.statusWarning
-      : firstAttn?.kind === "review"
-        ? colors.statusSuccess
-        : colors.accent;
+    firstAttn?.kind === "session_error"
+      ? colors.statusDanger
+      : firstAttn?.kind === "permission" || firstAttn?.kind === "session_stopped"
+        ? colors.statusWarning
+        : firstAttn?.kind === "review"
+          ? colors.statusSuccess
+          : colors.accent;
   const anchorVerb =
     firstAttn?.kind === "permission"
       ? "待你审批"
-      : firstAttn?.kind === "review"
-        ? "待你验收"
-        : firstAttn?.kind === "session_stopped"
-          ? "待你确认"
-          : "待你回复";
+      : firstAttn?.kind === "session_error"
+        ? "运行报错待处理"
+        : firstAttn?.kind === "review"
+          ? "待你验收"
+          : firstAttn?.kind === "session_stopped"
+            ? "待你确认"
+            : "待你回复";
 
   const backHandler = onBack ?? onCloseMobile;
   const effectiveShowProps = onToggleProps ? showProps : compact ? localPropsOpen : showProps;

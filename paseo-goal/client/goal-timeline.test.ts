@@ -15,6 +15,7 @@ async function mountTimeline(options?: {
   goal?: Goal;
   entries?: GoalTimelineListOutput["entries"];
   liveAttentions?: LiveInboxItem[];
+  onPatchGoal?: (patch: unknown) => Promise<unknown>;
 }) {
   const require = createRequire(import.meta.url);
   const slots: any[] = [];
@@ -117,6 +118,8 @@ async function mountTimeline(options?: {
           return {};
         },
         onResolveAttention: async () => ({}),
+        onResumeSession: async () => ({}),
+        onPatchGoal: options?.onPatchGoal,
       });
       nodes = [];
       function visit(node: any) {
@@ -246,6 +249,52 @@ describe("goal timeline Markdown and inline reply", () => {
         resolveAttentionId: "cmt_q",
         notifyAgent: false,
       },
+    );
+  });
+
+  it("renders session_error live cards with retry and dismisses with dismissErrorSessionKey", async () => {
+    const goal = goalSchema.parse({
+      id: "goal_error_test",
+      title: "测试会话报错卡片",
+      createdAt: "2026-12-07T00:00:00Z",
+      updatedAt: "2026-12-07T00:00:00Z",
+    });
+    const patches: any[] = [];
+    const errorAttention: LiveInboxItem = {
+      key: `${goal.id}::live:error:srv_1:agt_err`,
+      source: "live",
+      virtualId: "live:error:srv_1:agt_err",
+      goal,
+      kind: "session_error",
+      status: "open",
+      author: { kind: "agent", label: "Codex", serverId: "srv_1", agentId: "agt_err", provider: "codex" },
+      snippet: "API 500 Internal Server Error",
+      createdAt: "2026-12-07T00:02:00Z",
+      serverId: "srv_1",
+      agentId: "agt_err",
+    };
+
+    const view = await mountTimeline({
+      goal,
+      entries: [],
+      liveAttentions: [errorAttention],
+      onPatchGoal: async (patch) => {
+        patches.push(patch);
+        return {};
+      },
+    });
+
+    view.find("label", "重试恢复");
+    await view.find("label", "忽略本次提醒").onPress();
+    assert.deepEqual(
+      patches.map((p) => ({ ...p })),
+      [
+        {
+          id: "goal_error_test",
+          clearPendingCheck: true,
+          dismissErrorSessionKey: "srv_1:agt_err",
+        },
+      ],
     );
   });
 });

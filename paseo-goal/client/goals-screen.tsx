@@ -46,6 +46,8 @@ function attentionPrefixText(item: InboxItem): string {
       return "@我 待回复";
     case "permission":
       return "待审批";
+    case "session_error":
+      return "会话报错";
     case "session_stopped":
       return "会话已停";
   }
@@ -59,6 +61,8 @@ function attentionBadgeColor(kind: InboxItem["kind"], colors: Colors): string {
       return colors.accent;
     case "permission":
       return colors.statusWarning;
+    case "session_error":
+      return colors.statusDanger;
     case "session_stopped":
       return colors.statusWarning;
   }
@@ -69,11 +73,14 @@ function rowAttentionHint(
   liveSessions: Readonly<Record<string, LiveSession>>,
   radar: ReadonlyMap<string, GoalHealth>,
   hasCapsulePermission: boolean,
+  hasCapsuleError: boolean,
 ): { text: string; tone: "danger" | "warning" | "accent" | "success" } | null {
   const items = getGoalOpenAttentions(goal, liveSessions, radar);
   if (items.length === 0) return null;
   const top = items[0];
   if (top.kind === "permission" && hasCapsulePermission) return null;
+  if (top.kind === "session_error" && hasCapsuleError) return null;
+  if (top.kind === "session_error") return { text: "会话报错", tone: "danger" };
   if (top.kind === "review") return { text: "待验收", tone: "success" };
   if (top.kind === "question") return { text: "@我 待回复", tone: "accent" };
   if (top.kind === "permission") return { text: "待审批", tone: "warning" };
@@ -275,7 +282,7 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
     if (inboxKindFilter === "human") {
       return allInboxItems.filter((item) => item.kind === "question" || item.kind === "review");
     }
-    return allInboxItems.filter((item) => item.kind === "permission" || item.kind === "session_stopped");
+    return allInboxItems.filter((item) => item.kind === "permission" || item.kind === "session_error" || item.kind === "session_stopped");
   }, [allInboxItems, inboxKindFilter]);
 
   const activeInboxItem = useMemo(
@@ -763,7 +770,8 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
     const hasUnread = openGoalIds.has(g.id);
     const sessions = pickPrimarySessions(g, liveSessions);
     const hasCapsulePermission = sessions.some((s) => s.status === "permission");
-    const hint = rowAttentionHint(g, liveSessions, radar, hasCapsulePermission);
+    const hasCapsuleError = sessions.some((s) => s.status === "error");
+    const hint = rowAttentionHint(g, liveSessions, radar, hasCapsulePermission, hasCapsuleError);
     const childGoals = getChildren(allGoals, g.id, false);
     const childDone = childGoals.filter((c) => c.status === "done").length;
     const due = formatDueShort(g.dueAt, g.status, nowMs);
@@ -1340,7 +1348,7 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
                   },
                   {
                     id: "runtime",
-                    label: `运行时审批与中断 (${allInboxItems.filter((x) => x.kind === "permission" || x.kind === "session_stopped").length})`,
+                    label: `运行时审批与异常 (${allInboxItems.filter((x) => x.kind === "permission" || x.kind === "session_error" || x.kind === "session_stopped").length})`,
                   },
                 ] as { id: InboxKindFilter; label: string }[]
               ).map((opt) => {

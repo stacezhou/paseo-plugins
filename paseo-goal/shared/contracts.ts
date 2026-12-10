@@ -162,6 +162,7 @@ export const goalRecoverySchema = z.object({
   attempts: z.number().int().min(0).default(0),
   lastAttemptAt: z.string().nullable().default(null),
   pendingCheck: goalPendingCheckSchema.nullable().default(null),
+  dismissedErrors: z.record(z.string(), z.string()).default({}),
 });
 
 export const goalActivityEventSchema = z.discriminatedUnion("type", [
@@ -314,6 +315,7 @@ export const goalSchema = z.object({
     attempts: 0,
     lastAttemptAt: null,
     pendingCheck: null,
+    dismissedErrors: {},
   }),
 });
 
@@ -346,6 +348,7 @@ export const goalPatchSchema = z.object({
   dueAt: dueAtInputSchema.optional(),
   recoveryMode: recoveryModeSchema.optional(),
   clearPendingCheck: z.boolean().optional(),
+  dismissErrorSessionKey: z.string().trim().min(1).optional(),
   taskAutoNudge: z.boolean().optional(),
   removeTaskId: z.string().trim().min(1).optional(),
   dismissTaskId: z.string().trim().min(1).optional(),
@@ -380,10 +383,12 @@ export const liveSessionSchema = z.object({
   status: liveSessionStatusSchema,
   requiresAttention: z.boolean().default(false),
   attentionReason: z.enum(["finished", "error", "permission"]).nullable().default(null),
+  attentionTimestamp: z.string().nullable().default(null),
   pendingPermissionId: z.string().nullable().default(null),
   pendingPermissionTitle: z.string().nullable().default(null),
   turnStartedAt: z.string().nullable().default(null),
   lastActivityAt: z.string().nullable().default(null),
+  lastError: z.string().nullable().default(null),
   lastUserMessage: z.string().nullable().default(null),
   lastUserMessageAt: z.string().nullable().default(null),
   lastSummary: z.string().nullable().default(null),

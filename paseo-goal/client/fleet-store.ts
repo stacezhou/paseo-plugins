@@ -90,6 +90,9 @@ export function scopeSnapshot(hostId: string, snapshot: TrackerSnapshot): Tracke
       recovery: {
         ...g.recovery,
         pendingCheck: g.recovery.pendingCheck ? { ...g.recovery.pendingCheck, sessionKey: sessionKey(g.recovery.pendingCheck.sessionKey) } : null,
+        dismissedErrors: Object.fromEntries(
+          Object.entries(g.recovery.dismissedErrors ?? {}).map(([k, v]) => [sessionKey(k), v]),
+        ),
       },
     })),
     liveSessions: Object.fromEntries(Object.values(snapshot.liveSessions).map((s) => {

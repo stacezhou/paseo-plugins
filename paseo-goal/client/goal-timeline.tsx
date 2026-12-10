@@ -13,7 +13,7 @@ import type {
 } from "../shared/contracts";
 import { formatDeadlineAt } from "../shared/deadline";
 import { COMPUTATION_STATUS_LABEL } from "../shared/computation";
-import { stripMarkdownPreview, type LiveInboxItem } from "./linear-view-model";
+import { stripMarkdownPreview, type AttentionKind, type LiveInboxItem } from "./linear-view-model";
 import { ActionBtn, MONO_FONT, ProviderBadge } from "./primitives";
 import { formatShortRelativeTime, hairline, STATUS_META, type Colors, type GoalPalette } from "./theme";
 import { borderlessInputStyle } from "./web";
@@ -91,13 +91,15 @@ export function formatActivitySummary(event: GoalActivityEvent): string {
 }
 
 function attentionTone(
-  kind: CommentAttentionKind,
+  kind: AttentionKind,
   colors: Colors,
   palette: GoalPalette,
 ): { tag: string; color: string; bg: string; border: string } {
   switch (kind) {
     case "permission":
       return { tag: "@我 · 待审批", color: colors.statusWarning, bg: palette.warningSoft, border: palette.warningBorder };
+    case "session_error":
+      return { tag: "@我 · 会话报错", color: colors.statusDanger, bg: palette.dangerSoft, border: palette.dangerBorder };
     case "review":
       return { tag: "@我 · 待验收", color: colors.statusSuccess, bg: palette.successSoft, border: palette.successBorder };
     case "session_stopped":
@@ -397,7 +399,7 @@ export function GoalTimeline({
 
       {loadError ? (
         <Text style={{ fontSize: 12, color: colors.statusDanger }}>加载时间线失败：{loadError}</Text>
-      ) : loading && entries.length === 0 ? (
+      ) : loading && entries.length === 0 && openLiveCards.length === 0 ? (
         <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>正在加载动态与评论…</Text>
       ) : visibleEntries.length === 0 && openLiveCards.length === 0 ? (
         <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>
@@ -773,7 +775,7 @@ export function GoalTimeline({
                       <>
                         {item.serverId && item.agentId && onResumeSession ? (
                           <ActionBtn
-                            label="发送续推指令"
+                            label={item.kind === "session_error" ? "重试恢复" : "发送续推指令"}
                             size="xs"
                             variant="primary"
                             disabled={busy}
@@ -810,7 +812,16 @@ export function GoalTimeline({
                               disabled={busy}
                               colors={colors}
                               palette={palette}
-                              onPress={() => void onPatchGoal({ id: goal.id, ...(item.taskId ? { dismissTaskId: item.taskId } : { clearPendingCheck: true }) })}
+                              onPress={() =>
+                                void onPatchGoal({
+                                  id: goal.id,
+                                  ...(item.taskId
+                                    ? { dismissTaskId: item.taskId }
+                                    : item.kind === "session_error" && item.serverId && item.agentId
+                                      ? { clearPendingCheck: true, dismissErrorSessionKey: `${item.serverId}:${item.agentId}` }
+                                      : { clearPendingCheck: true }),
+                                })
+                              }
                             />
                           </>
                         ) : null}

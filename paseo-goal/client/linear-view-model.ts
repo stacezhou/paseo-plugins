@@ -7,11 +7,18 @@ import type {
   LiveSession,
   TimelineActor,
 } from "../shared/contracts.ts";
-import { boundSessionKey, getEffectiveBoundSessions, hasActiveGoalSession, type GoalHealth } from "../shared/health.ts";
+import {
+  boundSessionKey,
+  getEffectiveBoundSessions,
+  hasActiveGoalSession,
+  isLiveSessionError,
+  isSessionErrorDismissed,
+  type GoalHealth,
+} from "../shared/health.ts";
 
 export const LINEAR_STATUS_ORDER: readonly GoalStatus[] = ["in_review", "in_progress", "todo", "done"];
 
-export type AttentionKind = CommentAttentionKind;
+export type AttentionKind = CommentAttentionKind | "session_error";
 export type IssueScope = "active" | "all" | "archived";
 
 export interface IssueFilters {
@@ -104,9 +111,10 @@ const STATUS_GROUP_LABEL: Record<GoalStatus, string> = {
 
 const ATTENTION_PRIORITY: Record<AttentionKind, number> = {
   permission: 0,
-  review: 1,
-  question: 2,
-  session_stopped: 3,
+  session_error: 1,
+  review: 2,
+  question: 3,
+  session_stopped: 4,
 };
 
 const SESSION_PRIORITY: Record<SessionDisplayStatus, number> = {
@@ -165,7 +173,7 @@ export function pickPrimarySessions(
         provider: live?.provider || bs.provider || "",
         hostLabel: live?.hostLabel || bs.hostLabel || bs.serverId,
         workspaceName: live?.workspaceName || bs.workspaceName || "",
-        summary: live?.pendingPermissionTitle || live?.lastSummary || null,
+        summary: live?.pendingPermissionTitle || live?.lastError || live?.lastSummary || null,
       };
     })
     .sort((a, b) => SESSION_PRIORITY[a.status] - SESSION_PRIORITY[b.status] || roleRank(a.bound.role) - roleRank(b.bound.role));
@@ -228,6 +236,66 @@ export function getGoalOpenAttentions(
       }
     }
 
+    if (!coveredKinds.has("session_error")) {
+      const errBound = effectiveSessions.find((bs) => {
+        const key = boundSessionKey(bs);
+        const live = liveSessions[key];
+        return isLiveSessionError(live) && !isSessionErrorDismissed(goal, key, live);
+      });
+      if (errBound) {
+        const key = boundSessionKey(errBound);
+        const live = liveSessions[key]!;
+        const pc = goal.recovery.pendingCheck;
+        const matchingPc = pc?.reason === "session_failed" && pc.sessionKey === key ? pc : null;
+        const label = live.title || errBound.title || errBound.agentId.slice(0, 8);
+        coveredKinds.add("session_error");
+        items.push({
+          key: `${goal.id}::live:error:${key}`,
+          source: "live",
+          virtualId: `live:error:${key}`,
+          goal,
+          kind: "session_error",
+          status: "open",
+          author: {
+            kind: "agent",
+            label,
+            serverId: errBound.serverId,
+            agentId: errBound.agentId,
+            provider: live.provider || errBound.provider,
+          },
+          snippet: live.lastError || matchingPc?.summary || live.lastSummary || `会话「${label}」运行报错，请检查或重试恢复`,
+          createdAt: live.attentionTimestamp || matchingPc?.at || live.lastActivityAt || goal.updatedAt,
+          serverId: errBound.serverId,
+          agentId: errBound.agentId,
+        });
+      } else if (goal.recovery.pendingCheck?.reason === "session_failed") {
+        const pc = goal.recovery.pendingCheck;
+        const [sid, aid] = pc.sessionKey.split(":");
+        const boundMatch = goal.sessions.find((bs) => boundSessionKey(bs) === pc.sessionKey);
+        const live = liveSessions[pc.sessionKey];
+        coveredKinds.add("session_error");
+        items.push({
+          key: `${goal.id}::live:error`,
+          source: "live",
+          virtualId: "live:error",
+          goal,
+          kind: "session_error",
+          status: "open",
+          author: {
+            kind: "agent",
+            label: pc.sessionTitle || live?.title || boundMatch?.title || aid || "Agent",
+            serverId: sid,
+            agentId: aid,
+            provider: live?.provider || boundMatch?.provider,
+          },
+          snippet: pc.summary || live?.lastError || `会话「${pc.sessionTitle || aid}」执行失败，目标仍未完成`,
+          createdAt: pc.at || goal.updatedAt,
+          serverId: sid,
+          agentId: aid,
+        });
+      }
+    }
+
     if (!coveredKinds.has("review") && goal.status === "in_review") {
       const primary =
         goal.sessions.find((s) => s.role === "primary") ??
@@ -283,7 +351,11 @@ export function getGoalOpenAttentions(
           agentId: taskAttention.agentId,
           taskId: taskAttention.id,
         });
-      } else if (goal.recovery.pendingCheck && (info ? info.ownRunning === 0 : !hasActiveGoalSession(goal, liveSessions))) {
+      } else if (
+        goal.recovery.pendingCheck &&
+        goal.recovery.pendingCheck.reason !== "session_failed" &&
+        (info ? info.ownRunning === 0 : !hasActiveGoalSession(goal, liveSessions))
+      ) {
         const pc = goal.recovery.pendingCheck;
         const [sid, aid] = pc.sessionKey.split(":");
         coveredKinds.add("session_stopped");

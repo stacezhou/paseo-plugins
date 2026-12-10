@@ -82,6 +82,7 @@ export interface GoalDetailProps {
   onApprovePermission: (serverId: string, agentId: string, requestId?: string) => Promise<unknown>;
   onResumeSession: (goalId: string, serverId: string, agentId: string, prompt?: string) => Promise<unknown>;
   onDispatchSession: (goalId: string, serverId?: string, provider?: string) => Promise<unknown>;
+  onRefreshSessions?: () => Promise<unknown> | void;
   onLoadTimeline?: (goalId: string) => Promise<GoalTimelineListOutput>;
   onAddComment?: (input: {
     goalId: string;
@@ -129,6 +130,7 @@ export function GoalDetail({
   onApprovePermission,
   onResumeSession,
   onDispatchSession,
+  onRefreshSessions,
   onLoadTimeline,
   onAddComment,
   onResolveAttention,
@@ -727,8 +729,12 @@ export function GoalDetail({
             <Pressable
               disabled={busy}
               onPress={() => {
-                if (activePanel === "dispatch" || activePanel === "session") setActivePanel("none");
-                else setActivePanel("dispatch");
+                if (activePanel === "dispatch" || activePanel === "session") {
+                  setActivePanel("none");
+                } else {
+                  setActivePanel("dispatch");
+                  void onRefreshSessions?.();
+                }
               }}
               style={({ pressed }) => ({
                 flex: 1,

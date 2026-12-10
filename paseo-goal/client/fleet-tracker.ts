@@ -63,6 +63,18 @@ export function createFleetGoalActions(store: FleetStore, defaultHostId: string,
       const failed = results.find((r) => r.status === "rejected");
       if (failed?.status === "rejected") throw failed.reason;
     },
+    refreshSessionsQuietly: async () => {
+      await Promise.allSettled(
+        hosts
+          .filter((h) => h.client && (!hostFilter || h.hostId === hostFilter))
+          .map(async (h) => {
+            const client = h.client;
+            if (!client) return;
+            const next = await client.rpc(refreshSessions, {});
+            store.apply(h.hostId, client, next);
+          }),
+      );
+    },
     listTimeline: async (
       key: string,
       options?: { limit?: number; kind?: "all" | "comment" | "activity" },

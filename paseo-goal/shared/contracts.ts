@@ -369,6 +369,8 @@ export const liveSessionSchema = z.object({
   agentId: z.string(),
   workspaceId: z.string().nullable().default(null),
   workspaceName: z.string().nullable().default(null),
+  workspaceTitle: z.string().nullable().default(null),
+  agentTitle: z.string().nullable().default(null),
   branch: z.string().nullable().default(null),
   title: z.string().default(""),
   provider: z.string().default(""),

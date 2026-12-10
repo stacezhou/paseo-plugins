@@ -483,4 +483,59 @@ describe("GoalTrackerEngine + Health Radar + Cross-Host Handoff + Recovery", () 
       await tracker.dispose();
     }
   });
+
+  it("preserves workspaceTitle across turn hooks instead of reverting to stale agent.title", async () => {
+    const store = new MemoryGoalStore();
+    const { fleet: baseFleet } = createFakeFleet();
+    const fleet = Object.assign({}, baseFleet, {
+      syncAllHosts: async () => ({
+        selfHost: { serverId: "srv-mac", label: "MacBook Pro" },
+        hosts: [{ serverId: "srv-mac", label: "MacBook Pro", self: true, status: "online" as const }],
+        discovered: [],
+        liveSessions: {
+          "srv-mac:ag-1": {
+            key: "srv-mac:ag-1",
+            serverId: "srv-mac",
+            hostLabel: "MacBook Pro",
+            hostOnline: true,
+            agentId: "ag-1",
+            workspaceId: "ws-1",
+            workspaceName: "全链路测试",
+            workspaceTitle: "全链路测试",
+            agentTitle: "旧的首条 prompt",
+            branch: "main",
+            title: "全链路测试",
+            provider: "codex",
+            status: "idle" as const,
+            requiresAttention: false,
+            attentionReason: null,
+            pendingPermissionId: null,
+            pendingPermissionTitle: null,
+            turnStartedAt: null,
+            lastActivityAt: "2026-12-10T10:00:00Z",
+            lastUserMessage: "开始跑回归",
+            lastUserMessageAt: "2026-12-10T10:00:00Z",
+            lastSummary: null,
+            parentSessionKey: null,
+            background: false,
+          },
+        },
+      }),
+    }) as unknown as FleetBridge;
+    const { notifier } = createFakeNotifier();
+    const tracker = new GoalTrackerEngine({ store, fleet, notifier });
+    await tracker.initialize();
+    try {
+      await tracker.syncFleet();
+      assert.equal(tracker.snapshot().liveSessions["srv-mac:ag-1"].title, "全链路测试");
+
+      await tracker.onTurnBefore({ serverId: "srv-mac", id: "ag-1", title: "旧的首条 prompt", provider: "codex" });
+      assert.equal(tracker.snapshot().liveSessions["srv-mac:ag-1"].title, "全链路测试");
+
+      await tracker.onTurnAfter({ serverId: "srv-mac", id: "ag-1", title: "旧的首条 prompt", provider: "codex" }, "completed");
+      assert.equal(tracker.snapshot().liveSessions["srv-mac:ag-1"].title, "全链路测试");
+    } finally {
+      await tracker.dispose();
+    }
+  });
 });

@@ -166,6 +166,7 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
     resumeSession,
     dispatchSession,
     refreshSessions,
+    refreshSessionsQuietly,
     listTimeline,
     addComment,
     resolveAttention,
@@ -731,6 +732,9 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
       }}
       onDispatchSession={async (goalId, serverId, provider) => {
         await dispatchSession({ goalId, serverId, provider });
+      }}
+      onRefreshSessions={() => {
+        void refreshSessionsQuietly();
       }}
       onOpenSession={(serverId, agentId) => openGoalSession(navigation, serverId, agentId)}
       onLoadTimeline={listTimeline}

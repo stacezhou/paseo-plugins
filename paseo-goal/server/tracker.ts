@@ -34,6 +34,7 @@ import {
   getChildren,
   getDescendants,
   makeSessionKey,
+  resolveSessionDisplayTitle,
   toDateOnlyString,
   wouldCreateDepCycle,
   wouldCreateParentCycle,
@@ -1689,6 +1690,10 @@ export class GoalTrackerEngine {
             : null;
         nextMap.set(key, {
           ...fresh,
+          workspaceName: remote.workspaceName ?? fresh.workspaceName ?? prev?.workspaceName ?? null,
+          workspaceTitle: remote.workspaceTitle ?? fresh.workspaceTitle ?? prev?.workspaceTitle ?? null,
+          agentTitle: remote.agentTitle ?? fresh.agentTitle ?? prev?.agentTitle ?? null,
+          title: remote.title || fresh.title,
           branch: fresh.branch ?? remote.branch ?? prev?.branch ?? null,
           turnStartedAt,
           lastUserMessage: fresh.lastUserMessage ?? remote.lastUserMessage ?? prev?.lastUserMessage ?? null,
@@ -1818,6 +1823,24 @@ export class GoalTrackerEngine {
 
     this.activeTurnStarts.set(key, now.getTime());
     const prev = this.liveSessions.get(key);
+    const nextAgentTitle = agent.title?.trim() || prev?.agentTitle || null;
+    const nextProvider = agent.provider || prev?.provider || "";
+    const resolvedTitle = prev?.workspaceTitle
+      ? prev.title ||
+        resolveSessionDisplayTitle({
+          workspaceTitle: prev.workspaceTitle,
+          agentTitle: nextAgentTitle,
+          workspaceName: prev.workspaceName,
+          provider: nextProvider,
+          agentId: agent.id,
+        })
+      : resolveSessionDisplayTitle({
+          workspaceTitle: prev?.workspaceTitle,
+          agentTitle: nextAgentTitle,
+          workspaceName: prev?.workspaceName,
+          provider: nextProvider,
+          agentId: agent.id,
+        });
     this.liveSessions.set(key, {
       key,
       serverId,
@@ -1826,9 +1849,11 @@ export class GoalTrackerEngine {
       agentId: agent.id,
       workspaceId: agent.workspaceId ?? prev?.workspaceId ?? null,
       workspaceName: prev?.workspaceName ?? null,
+      workspaceTitle: prev?.workspaceTitle ?? null,
+      agentTitle: nextAgentTitle,
       branch: prev?.branch ?? null,
-      title: agent.title || prev?.title || agent.id.slice(0, 8),
-      provider: agent.provider || prev?.provider || "",
+      title: resolvedTitle,
+      provider: nextProvider,
       status: "running",
       requiresAttention: false,
       attentionReason: null,
@@ -1897,7 +1922,24 @@ export class GoalTrackerEngine {
     this.activeTurnStarts.delete(key);
 
     const prev = this.liveSessions.get(key);
-    const sessionTitle = agent.title || prev?.title || agent.id.slice(0, 8);
+    const nextAgentTitle = agent.title?.trim() || prev?.agentTitle || null;
+    const nextProvider = agent.provider || prev?.provider || "";
+    const sessionTitle = prev?.workspaceTitle
+      ? prev.title ||
+        resolveSessionDisplayTitle({
+          workspaceTitle: prev.workspaceTitle,
+          agentTitle: nextAgentTitle,
+          workspaceName: prev.workspaceName,
+          provider: nextProvider,
+          agentId: agent.id,
+        })
+      : resolveSessionDisplayTitle({
+          workspaceTitle: prev?.workspaceTitle,
+          agentTitle: nextAgentTitle,
+          workspaceName: prev?.workspaceName,
+          provider: nextProvider,
+          agentId: agent.id,
+        });
     this.liveSessions.set(key, {
       key,
       serverId,
@@ -1906,9 +1948,11 @@ export class GoalTrackerEngine {
       agentId: agent.id,
       workspaceId: agent.workspaceId ?? prev?.workspaceId ?? null,
       workspaceName: prev?.workspaceName ?? null,
+      workspaceTitle: prev?.workspaceTitle ?? null,
+      agentTitle: nextAgentTitle,
       branch: prev?.branch ?? null,
       title: sessionTitle,
-      provider: agent.provider || prev?.provider || "",
+      provider: nextProvider,
       status: outcome === "failed" ? "error" : "idle",
       requiresAttention: outcome === "failed",
       attentionReason: outcome === "failed" ? "error" : null,
@@ -2165,6 +2209,8 @@ export class GoalTrackerEngine {
         agentId,
         workspaceId: null,
         workspaceName: null,
+        workspaceTitle: null,
+        agentTitle: null,
         branch: null,
         title: agentId.slice(0, 8),
         provider: "",

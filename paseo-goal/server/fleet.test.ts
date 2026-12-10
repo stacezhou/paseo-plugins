@@ -23,8 +23,8 @@ describe("FleetBridge session metadata sync", () => {
       workspaces: {
         list: async () => ({
           entries: [
-            { id: "ws_1", title: "paseo-plugins", name: "paseo-plugins", gitRuntime: { currentBranch: "main" } },
-            { id: "ws_2", title: "infra", name: "infra", gitRuntime: { currentBranch: "feat/ws-fallback" } },
+            { id: "ws_1", title: null, name: "paseo-plugins", projectDisplayName: "paseo-plugins", gitRuntime: { currentBranch: "main" } },
+            { id: "ws_2", title: null, name: "infra", projectDisplayName: "infra", gitRuntime: { currentBranch: "feat/ws-fallback" } },
           ],
         }),
       },
@@ -128,5 +128,111 @@ describe("FleetBridge session metadata sync", () => {
     const third = await bridge.syncAllHosts(mockPaseo);
     assert.deepEqual(timelineCalls, ["ag_1"]);
     assert.equal(third.liveSessions["mac_1:ag_1"].lastUserMessage, "收口合入并重载插件");
+  });
+
+  it("prefers latest workspace title over stale initial agent title and handles multi-agent workspaces", async () => {
+    let ws1Title: string | null = "全链路测试";
+    const mockPaseo = {
+      hosts: {
+        list: async () => ({
+          self: { serverId: "mac_pro", label: "MacBook Pro" },
+          hosts: [],
+        }),
+      },
+      workspaces: {
+        list: async () => ({
+          entries: [
+            { id: "ws_1", title: ws1Title, name: "agent_general", projectDisplayName: "agent_general", gitRuntime: { currentBranch: "main" } },
+            { id: "ws_multi", title: "Goal UI 重构", name: "paseo-plugins", projectDisplayName: "paseo-plugins", gitRuntime: { currentBranch: "scrawny-piranha" } },
+            { id: "ws_default", title: null, name: "zhouh", projectDisplayName: "zhouh", gitRuntime: null },
+          ],
+        }),
+      },
+      agents: {
+        list: async () => ({
+          entries: [
+            {
+              agent: {
+                id: "ag_renamed",
+                workspaceId: "ws_1",
+                title: "https://example.com/repo 这个仓库中有说怎么测试吗？",
+                provider: "traecli",
+                status: "idle",
+                updatedAt: "2026-12-10T11:00:00Z",
+                lastUserMessageAt: null,
+                background: false,
+                pendingPermissions: [],
+                labels: {},
+                metadata: {},
+              },
+            },
+            {
+              agent: {
+                id: "ag_m1",
+                workspaceId: "ws_multi",
+                title: "优化 Inbox 样式",
+                provider: "codex",
+                status: "running",
+                updatedAt: "2026-12-10T11:01:00Z",
+                lastUserMessageAt: null,
+                background: false,
+                pendingPermissions: [],
+                labels: {},
+                metadata: {},
+              },
+            },
+            {
+              agent: {
+                id: "ag_m2",
+                workspaceId: "ws_multi",
+                title: "适配移动端",
+                provider: "codex",
+                status: "idle",
+                updatedAt: "2026-12-10T11:00:00Z",
+                lastUserMessageAt: null,
+                background: false,
+                pendingPermissions: [],
+                labels: {},
+                metadata: {},
+              },
+            },
+            {
+              agent: {
+                id: "ag_default",
+                workspaceId: "ws_default",
+                title: "排查 nginx 502",
+                provider: "claude",
+                status: "idle",
+                updatedAt: "2026-12-10T10:59:00Z",
+                lastUserMessageAt: null,
+                background: false,
+                pendingPermissions: [],
+                labels: {},
+                metadata: {},
+              },
+            },
+          ],
+        }),
+        ref: () => ({
+          timeline: {
+            refetch: async () => ({ entries: [] }),
+          },
+        }),
+      },
+    } as unknown as PaseoApi;
+
+    const bridge = new FleetBridge();
+    const first = await bridge.syncAllHosts(mockPaseo);
+    assert.equal(first.liveSessions["mac_pro:ag_renamed"].title, "全链路测试");
+    assert.equal(first.liveSessions["mac_pro:ag_renamed"].workspaceTitle, "全链路测试");
+    assert.equal(first.liveSessions["mac_pro:ag_m1"].title, "Goal UI 重构 · 优化 Inbox 样式");
+    assert.equal(first.liveSessions["mac_pro:ag_m2"].title, "Goal UI 重构 · 适配移动端");
+    assert.equal(first.liveSessions["mac_pro:ag_default"].title, "排查 nginx 502");
+
+    // Renaming the workspace updates the session title on the very next sync
+    ws1Title = "在线链路回归验证";
+    const second = await bridge.syncAllHosts(mockPaseo);
+    assert.equal(second.liveSessions["mac_pro:ag_renamed"].title, "在线链路回归验证");
+    assert.equal(second.liveSessions["mac_pro:ag_renamed"].workspaceTitle, "在线链路回归验证");
   });
 });

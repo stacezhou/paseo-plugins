@@ -1,6 +1,6 @@
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import type { HostInfo, LiveSession, LiveSessionStatus } from "../shared/contracts.ts";
-import { makeSessionKey } from "../shared/health.ts";
+import { makeSessionKey, resolveSessionDisplayTitle } from "../shared/health.ts";
 
 export type PaseoApi = PluginHandlerContext["paseo"];
 
@@ -10,6 +10,8 @@ export interface DiscoveredAgent {
   agentId: string;
   workspaceId: string | null;
   workspaceName: string | null;
+  workspaceTitle: string | null;
+  agentTitle: string | null;
   branch: string | null;
   title: string;
   provider: string;
@@ -40,6 +42,22 @@ function normalizeStatus(status: unknown): LiveSessionStatus {
 
 function readString(val: unknown): string | null {
   return typeof val === "string" && val.trim().length > 0 ? val.trim() : null;
+}
+
+function extractWorkspaceTitle(ws: {
+  title?: unknown;
+  name?: unknown;
+  projectDisplayName?: unknown;
+  worktreeSlug?: unknown;
+}): string | null {
+  const explicit = readString(ws.title);
+  if (explicit) return explicit;
+  const name = readString(ws.name);
+  if (!name) return null;
+  const proj = readString(ws.projectDisplayName);
+  const slug = readString(ws.worktreeSlug);
+  if (name !== proj && name !== slug) return name;
+  return null;
 }
 
 function formatPreviewLine(text: string, maxLen = 160): string {
@@ -197,10 +215,20 @@ export class FleetBridge {
           scannedServerIds.add(host.serverId);
 
           const wsNames = new Map<string, string>();
+          const wsTitles = new Map<string, string | null>();
           const wsBranches = new Map<string, string | null>();
           for (const ws of wsRes.entries ?? []) {
-            wsNames.set(ws.id, ws.title || ws.name || ws.id);
+            const explicitTitle = extractWorkspaceTitle(ws);
+            wsTitles.set(ws.id, explicitTitle);
+            wsNames.set(ws.id, explicitTitle ?? readString(ws.name) ?? ws.id);
             wsBranches.set(ws.id, readString(ws.gitRuntime?.currentBranch));
+          }
+
+          const wsAgentCounts = new Map<string, number>();
+          for (const entry of agentRes.entries ?? []) {
+            const ag = entry.agent;
+            if (!ag?.id || ag.background || !ag.workspaceId) continue;
+            wsAgentCounts.set(ag.workspaceId, (wsAgentCounts.get(ag.workspaceId) ?? 0) + 1);
           }
 
           for (const entry of agentRes.entries ?? []) {
@@ -213,7 +241,18 @@ export class FleetBridge {
             const metadata = (ag.metadata ?? {}) as Record<string, unknown>;
             const parentKey = extractParentSessionKey(host.serverId, null, labels);
             const wsId = ag.workspaceId ?? null;
-            const wsName = wsId ? (wsNames.get(wsId) ?? null) : null;
+            const wsTitle = wsId ? (wsTitles.get(wsId) ?? null) : null;
+            const wsName = (wsId ? (wsNames.get(wsId) ?? null) : null) ?? readString(entry.project?.workspaceName);
+            const agTitle = readString(ag.title);
+            const sameWorkspaceAgentCount = wsId ? (wsAgentCounts.get(wsId) ?? 1) : 1;
+            const title = resolveSessionDisplayTitle({
+              workspaceTitle: wsTitle,
+              agentTitle: agTitle,
+              workspaceName: wsName,
+              sameWorkspaceAgentCount,
+              provider: ag.provider,
+              agentId: ag.id,
+            });
             const branch =
               readString(entry.project?.checkout?.currentBranch) ??
               (wsId ? (wsBranches.get(wsId) ?? null) : null);
@@ -230,8 +269,10 @@ export class FleetBridge {
               agentId: ag.id,
               workspaceId: wsId,
               workspaceName: wsName,
+              workspaceTitle: wsTitle,
+              agentTitle: agTitle,
               branch,
-              title: ag.title || `${ag.provider} · ${ag.id.slice(0, 6)}`,
+              title,
               provider: ag.provider || "",
               status: rawStatus,
               requiresAttention: Boolean(ag.requiresAttention || hasPerm),
@@ -257,6 +298,8 @@ export class FleetBridge {
               agentId: rec.agentId,
               workspaceId: rec.workspaceId,
               workspaceName: rec.workspaceName,
+              workspaceTitle: rec.workspaceTitle,
+              agentTitle: rec.agentTitle,
               branch: rec.branch,
               title: rec.title,
               provider: rec.provider,

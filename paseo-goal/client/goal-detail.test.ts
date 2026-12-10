@@ -12,7 +12,7 @@ import * as labels from "../shared/labels.ts";
 import * as linearViewModel from "./linear-view-model.ts";
 
 // Exercise the real component's handlers and effect dependencies without a native UI runtime.
-function mountDetail(description: string, options?: { compact?: boolean; autoOpenEdit?: boolean; liveSessions?: Record<string, LiveSession> }) {
+function mountDetail(description: string, options?: { compact?: boolean; autoOpenEdit?: boolean; liveSessions?: Record<string, LiveSession>; onRefreshSessions?: () => void }) {
   const require = createRequire(import.meta.url);
   const slots: any[] = [];
   let cursor = 0;
@@ -80,7 +80,7 @@ function mountDetail(description: string, options?: { compact?: boolean; autoOpe
       pending = [];
       changed = false;
       const nowMs = Date.parse("2026-12-07T00:00:00Z");
-      const tree = GoalDetail({ goal, allGoals: [goal], radar: health.evaluateGoalRadar([goal], options?.liveSessions ?? {}, nowMs), liveSessions: options?.liveSessions ?? {}, hosts: [], compact: options?.compact ?? false, nowMs, colors: {}, palette: {}, onPatchGoal: async (patch: unknown) => { patches.push(patch); } });
+      const tree = GoalDetail({ goal, allGoals: [goal], radar: health.evaluateGoalRadar([goal], options?.liveSessions ?? {}, nowMs), liveSessions: options?.liveSessions ?? {}, hosts: [], compact: options?.compact ?? false, nowMs, colors: {}, palette: {}, onPatchGoal: async (patch: unknown) => { patches.push(patch); }, onRefreshSessions: options?.onRefreshSessions });
       nodes = [];
       function visit(node: any, insidePressable = false) {
         if (Array.isArray(node)) node.forEach((child) => visit(child, insidePressable));
@@ -179,7 +179,12 @@ describe("goal description Markdown editing", () => {
       lastUserMessage: "请优先展示标题、分支名、主机和最新一次用户消息",
       lastUserMessageAt: "2026-12-07T00:00:00Z",
     });
-    const view = mountDetail("正文", { autoOpenEdit: false, liveSessions: { [session.key]: session } });
+    let refreshCount = 0;
+    const view = mountDetail("正文", {
+      autoOpenEdit: false,
+      liveSessions: { [session.key]: session },
+      onRefreshSessions: () => { refreshCount++; },
+    });
 
     // Open the Assign session panel
     const assignTrigger = view.nodes().find((node) =>
@@ -188,6 +193,7 @@ describe("goal description Markdown editing", () => {
     assert.ok(assignTrigger, "Expected Assign session trigger button");
     assignTrigger.props.onPress();
     view.render();
+    assert.equal(refreshCount, 1);
 
     const row = view.nodes().find((node) => node.props.accessibilityLabel === "绑定会话 修复 Inbox 排序问题");
     assert.ok(row, "Expected bindable session row");

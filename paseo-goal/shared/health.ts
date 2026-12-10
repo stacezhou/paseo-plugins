@@ -14,6 +14,29 @@ export function boundSessionKey(session: Pick<BoundSession, "serverId" | "agentI
   return makeSessionKey(session.serverId, session.agentId);
 }
 
+export function resolveSessionDisplayTitle(input: {
+  workspaceTitle?: string | null;
+  agentTitle?: string | null;
+  workspaceName?: string | null;
+  sameWorkspaceAgentCount?: number;
+  provider?: string | null;
+  agentId: string;
+}): string {
+  const wsTitle = input.workspaceTitle?.trim() || null;
+  const agTitle = input.agentTitle?.trim() || null;
+  const wsName = input.workspaceName?.trim() || null;
+  if (wsTitle) {
+    if ((input.sameWorkspaceAgentCount ?? 1) > 1 && agTitle && agTitle !== wsTitle) {
+      return `${wsTitle} · ${agTitle}`;
+    }
+    return wsTitle;
+  }
+  if (agTitle) return agTitle;
+  if (wsName) return wsName;
+  const prov = input.provider?.trim();
+  return prov ? `${prov} · ${input.agentId.slice(0, 6)}` : input.agentId.slice(0, 8);
+}
+
 export function toDateOnlyString(date: Date): string {
   const y = date.getFullYear();
   const m = String(date.getMonth() + 1).padStart(2, "0");

@@ -387,6 +387,14 @@ export function getDisplayedIssueIds(
   return ids;
 }
 
+export function resolveInitialView(
+  inboxCount: number,
+  hasInitialGoalParam = false,
+): "inbox" | "issues" {
+  if (hasInitialGoalParam) return "issues";
+  return inboxCount > 0 ? "inbox" : "issues";
+}
+
 export function stripMarkdownPreview(raw: string): string {
   return raw
     .replace(/```[^\n]*\n?([\s\S]*?)```/g, "$1")

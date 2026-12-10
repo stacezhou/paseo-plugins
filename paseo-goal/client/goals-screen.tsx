@@ -18,6 +18,7 @@ import {
   getDisplayedIssueIds,
   getGoalOpenAttentions,
   pickPrimarySessions,
+  resolveInitialView,
   resolveViewportMode,
   stripMarkdownPreview,
   type InboxItem,
@@ -182,7 +183,7 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
     return goalKey(params.hostId ?? host.id, params.goalId);
   }, [params?.goalId, params?.hostId, host.id]);
 
-  const [view, setView] = useState<"inbox" | "issues">(paramGoalKey ? "issues" : "inbox");
+  const [selectedView, setView] = useState<"inbox" | "issues" | null>(paramGoalKey ? "issues" : null);
   const [selectedId, setSelectedId] = useState<string | null>(paramGoalKey);
 
   // Inbox state
@@ -245,7 +246,7 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
     () =>
       Boolean(
         selectedId ||
-          view === "inbox" ||
+          selectedView === "inbox" ||
           allGoals.some(
             (g) => !g.archivedAt && (g.status === "in_progress" || g.status === "in_review" || g.tasks.length > 0),
           ) ||
@@ -253,13 +254,19 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
             (s) => s.status === "running" || s.status === "initializing" || s.attentionReason === "permission" || Boolean(s.pendingPermissionId),
           ),
       ),
-    [selectedId, view, allGoals, liveSessions],
+    [selectedId, selectedView, allGoals, liveSessions],
   );
   const nowMs = useLiveClock(hasLiveClockNeed);
 
   const radar = useMemo(() => evaluateGoalRadar(allGoals, liveSessions, nowMs), [allGoals, liveSessions, nowMs]);
 
   const allInboxItems = useMemo(() => buildInboxItems(allGoals, liveSessions, radar), [allGoals, liveSessions, radar]);
+  const view: "inbox" | "issues" = selectedView ?? resolveInitialView(allInboxItems.length, Boolean(paramGoalKey));
+
+  useEffect(() => {
+    if (selectedView !== null || !snapshot) return;
+    setView(resolveInitialView(allInboxItems.length, Boolean(paramGoalKey)));
+  }, [selectedView, snapshot, allInboxItems.length, paramGoalKey]);
   const openGoalIds = useMemo(() => new Set(allInboxItems.map((item) => item.goal.id)), [allInboxItems]);
 
   const visibleInboxItems = useMemo(() => {

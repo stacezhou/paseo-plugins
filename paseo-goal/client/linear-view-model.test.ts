@@ -8,6 +8,7 @@ import {
   computeRangeSelection,
   getDisplayedIssueIds,
   getGoalOpenAttentions,
+  resolveInitialView,
   resolveViewportMode,
   stripMarkdownPreview,
 } from "./linear-view-model.ts";
@@ -234,5 +235,13 @@ describe("linear-view-model", () => {
       "架构设计说明 关键结论：先完成 schema 校验，再查看 设计文档。 第一项：支持 旧字段 迁移 const secret = 42;",
     );
     assert.equal(stripMarkdownPreview("   "), "");
+  });
+
+  it("defaults to issues when Inbox is empty, prioritizes Inbox when non-empty, and respects initial goal deep link", () => {
+    assert.equal(resolveInitialView(0, false), "issues");
+    assert.equal(resolveInitialView(1, false), "inbox");
+    assert.equal(resolveInitialView(5, false), "inbox");
+    assert.equal(resolveInitialView(3, true), "issues");
+    assert.equal(resolveInitialView(0, true), "issues");
   });
 });

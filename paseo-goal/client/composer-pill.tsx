@@ -6,33 +6,24 @@ import {
   getComputationStatusLabel,
   getComputationTiming,
   getTaskAttention,
-  isSessionActive,
 } from "../shared/computation";
-import type { ComputationTask, Goal, LiveSession } from "../shared/contracts";
+import type { ComputationTask, Goal } from "../shared/contracts";
 import {
   boundSessionKey,
-  evaluateGoalRadar,
   formatDuration,
   getEffectiveBoundSessions,
   makeSessionKey,
-  type GoalHealth,
 } from "../shared/health";
 import { useFleetGoalTracker } from "./fleet-tracker";
 import { fleetScreen } from "./fleet-screen";
 import { useLiveClock } from "./goal-store";
-import { ActionBtn, LiveDot, MONO_FONT, PaceBar, StatusRing } from "./primitives";
-import { buildPalette, hairline, healthColor } from "./theme";
+import { ActionBtn, MONO_FONT } from "./primitives";
+import { buildPalette, hairline } from "./theme";
 
 export interface ComposerPillSummary {
-  icon: "Target" | "Cpu" | "AlertTriangle" | "AlertCircle" | "CheckCircle2" | "Eye";
+  icon: "Cpu" | "AlertTriangle" | "CheckCircle2";
   label: string;
   title: string;
-}
-
-function goalShortPrefix(goal: Pick<Goal, "identifier" | "title">): string {
-  if (goal.identifier?.trim()) return goal.identifier.trim();
-  const compact = goal.title.trim();
-  return compact.length > 10 ? `${compact.slice(0, 9)}…` : compact;
 }
 
 function findSessionTasks(goal: Goal, myKey: string): ComputationTask[] {
@@ -42,90 +33,26 @@ function findSessionTasks(goal: Goal, myKey: string): ComputationTask[] {
 
 export function resolveComposerPillSummary(
   boundGoals: readonly Goal[],
-  liveSessions: Readonly<Record<string, LiveSession>>,
-  radar: ReadonlyMap<string, GoalHealth>,
   myKey: string,
 ): ComposerPillSummary | null {
-  if (boundGoals.length === 0) return null;
+  const tasks = boundGoals.flatMap((goal) => findSessionTasks(goal, myKey));
+  if (tasks.length === 0) return null;
 
-  // 1. Attention-needing non-completed computation fault (e.g. 疑似假活, 心跳超时, 计算失败)
-  for (const goal of boundGoals) {
-    const attn = getTaskAttention(goal);
-    if (attn && attn.status !== "completed") {
-      const tag = getComputationStatusLabel(attn);
-      const prefix = goalShortPrefix(goal);
-      return {
-        icon: "AlertTriangle",
-        label: `${prefix} · ${tag}`,
-        title: `${goal.title}：${attn.title} ${tag}`,
-      };
-    }
-  }
-
-  // 2. Permission / error / interruption / partial exception
-  for (const goal of boundGoals) {
-    const info = radar.get(goal.id);
-    if (!info) continue;
-    const prefix = goalShortPrefix(goal);
-    if (info.ownPerm > 0) {
-      return { icon: "AlertTriangle", label: `${prefix} · 待审批`, title: `${goal.title}：等待权限审批` };
-    }
-    if (info.decision?.kind === "session_stopped" && !info.decision.taskId) {
-      return {
-        icon: info.level === "risk" ? "AlertCircle" : "AlertTriangle",
-        label: `${prefix} · ${info.decision.tag}`,
-        title: `${goal.title}：${info.decision.why}`,
-      };
-    }
-  }
-
-  // 3. Completed computation awaiting Agent follow-up
-  for (const goal of boundGoals) {
-    const attn = getTaskAttention(goal);
-    if (attn && attn.status === "completed") {
-      const prefix = goalShortPrefix(goal);
-      return {
-        icon: "CheckCircle2",
-        label: `${prefix} · 计算完成`,
-        title: `${goal.title}：${attn.title} 已完成，待跟进`,
-      };
-    }
-  }
-
-  // 4. Running background computation
-  for (const goal of boundGoals) {
-    const tasks = findSessionTasks(goal, myKey);
-    const running = tasks.find((t) => t.status === "running");
-    if (running) {
-      const prefix = goalShortPrefix(goal);
-      const pct = running.progress === null ? "" : ` ${Math.round(running.progress)}%`;
-      const extra = tasks.filter((t) => t.status === "running").length > 1 ? ` · ${tasks.filter((t) => t.status === "running").length}项` : "";
-      return {
-        icon: "Cpu",
-        label: `${prefix} · 计算中${pct}${extra}`,
-        title: `${goal.title}：${running.title} 计算中${pct}`,
-      };
-    }
-  }
-
-  // 5. Review or normal active Issue
-  const primary = boundGoals[0];
-  const prefix = goalShortPrefix(primary);
-  const countSuffix = boundGoals.length > 1 ? ` (+${boundGoals.length - 1})` : "";
-  if (primary.status === "in_review") {
-    return {
-      icon: "Eye",
-      label: `${prefix} · 待人审${countSuffix}`,
-      title: `${primary.title}：等待人工验收`,
-    };
-  }
-  const myLive = liveSessions[myKey];
-  const info = radar.get(primary.id);
-  const statusWord = isSessionActive(myLive) ? "推进中" : (info?.verdictText || "已关联");
+  const attention = boundGoals
+    .map((goal) => getTaskAttention({ ...goal, tasks: findSessionTasks(goal, myKey) }))
+    .filter((task): task is ComputationTask => task !== undefined);
+  const task = attention.find((t) => t.status !== "completed")
+    ?? attention[0]
+    ?? tasks.find((t) => t.status === "running")
+    ?? tasks[0];
+  const tag = getComputationStatusLabel(task);
+  const progress = task.status === "running" && task.progress !== null ? ` ${Math.round(task.progress)}%` : "";
+  const runningCount = tasks.filter((t) => t.status === "running").length;
+  const count = runningCount || tasks.length;
   return {
-    icon: "Target",
-    label: `${prefix} · ${statusWord}${countSuffix}`,
-    title: `${primary.title}（${statusWord}）`,
+    icon: task.status === "running" ? "Cpu" : task.status === "completed" ? "CheckCircle2" : "AlertTriangle",
+    label: `后台计算 · ${tag}${progress}${count > 1 ? ` · ${count}项` : ""}`,
+    title: `${task.title}：${tag}${progress}`,
   };
 }
 
@@ -143,28 +70,25 @@ export function IssueComputationPopover({ agentId, host, theme, close }: PluginC
   const colors = theme.colors;
   const palette = useMemo(() => buildPalette(colors), [colors]);
   const toast = useToast();
-  const { snapshot, busy, patchGoal, resumeSession } = useFleetGoalTracker(host.id, null);
+  const { snapshot, busy, resumeSession } = useFleetGoalTracker(host.id, null);
 
   const goals = snapshot?.goals ?? [];
   const liveSessions = snapshot?.liveSessions ?? {};
   const myKey = makeSessionKey(host.id, agentId);
-  const myLive = liveSessions[myKey];
 
   const boundGoals = useMemo(
     () =>
       goals.filter(
         (g) =>
           !g.archivedAt &&
+          findSessionTasks(g, myKey).length > 0 &&
           getEffectiveBoundSessions(g, liveSessions).some((s) => boundSessionKey(s) === myKey),
       ),
     [goals, liveSessions, myKey],
   );
 
-  const hasClockNeed =
-    isSessionActive(myLive) ||
-    boundGoals.some((g) => g.status !== "done" || g.tasks.length > 0);
-  const nowMs = useLiveClock(hasClockNeed);
-  const radar = useMemo(() => evaluateGoalRadar(goals, liveSessions, nowMs), [goals, liveSessions, nowMs]);
+  const nowMs = useLiveClock(boundGoals.some((g) => findSessionTasks(g, myKey).some((t) => t.status === "running" || t.status === "stalled")));
+  const taskCount = boundGoals.reduce((count, goal) => count + findSessionTasks(goal, myKey).length, 0);
 
   const openGoal = (goalId: string) => {
     close();
@@ -186,9 +110,9 @@ export function IssueComputationPopover({ agentId, host, theme, close }: PluginC
         }}
       >
         <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flex: 1, minWidth: 0 }}>
-          <Icon name="Target" size={14} color={colors.accent} />
+          <Icon name="Cpu" size={14} color={colors.accent} />
           <Text numberOfLines={1} style={{ fontSize: 13, fontWeight: "700", color: colors.foreground }}>
-            关联 Issue 与后台计算 ({boundGoals.length})
+            后台计算 ({taskCount})
           </Text>
         </View>
         <Pressable onPress={close} accessibilityRole="button" accessibilityLabel="关闭">
@@ -198,11 +122,10 @@ export function IssueComputationPopover({ agentId, host, theme, close }: PluginC
 
       <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: 12, gap: 10 }}>
         {boundGoals.length === 0 ? (
-          <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>当前会话暂无关联 Issue。</Text>
+          <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>当前会话暂无后台计算。</Text>
         ) : (
           boundGoals.map((goal) => {
-            const info = radar.get(goal.id);
-            const hc = info ? healthColor(info.level, colors) : colors.foregroundMuted;
+            const tasks = findSessionTasks(goal, myKey);
             return (
               <View
                 key={goal.id}
@@ -219,7 +142,6 @@ export function IssueComputationPopover({ agentId, host, theme, close }: PluginC
                   onPress={() => openGoal(goal.id)}
                   style={{ flexDirection: "row", alignItems: "center", gap: 7 }}
                 >
-                  <StatusRing status={goal.status} level={info?.level ?? "idle"} colors={colors} size={14} />
                   {goal.identifier ? (
                     <Text style={{ fontSize: 10.5, fontFamily: MONO_FONT, color: colors.foregroundMuted }}>
                       {goal.identifier}
@@ -231,41 +153,12 @@ export function IssueComputationPopover({ agentId, host, theme, close }: PluginC
                   <Icon name="ChevronRight" size={13} color={colors.foregroundMuted} />
                 </Pressable>
 
-                {info ? (
-                  <>
-                    <PaceBar
-                      progress={info.progress}
-                      timePct={info.timePct}
-                      level={info.level}
-                      done={goal.status === "done"}
-                      colors={colors}
-                      palette={palette}
-                    />
-                    <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                      <View style={{ flexDirection: "row", alignItems: "center", gap: 5, flex: 1, minWidth: 0 }}>
-                        <LiveDot color={hc} size={6} />
-                        <Text numberOfLines={1} style={{ fontSize: 11, fontWeight: "600", color: hc }}>
-                          {info.verdictText}
-                        </Text>
-                      </View>
-                      <Text style={{ fontSize: 10.5, fontFamily: MONO_FONT, color: colors.foregroundMuted }}>
-                        投入 {formatDuration(info.subtreeActiveMs)} · {info.dueLabel}
-                      </Text>
-                    </View>
-                    {info.decision ? (
-                      <Text numberOfLines={2} style={{ fontSize: 11, color: colors.foregroundMuted, lineHeight: 15 }}>
-                        {info.decision.why}
-                      </Text>
-                    ) : null}
-                  </>
-                ) : null}
-
-                {goal.tasks.length > 0 ? (
+                {tasks.length > 0 ? (
                   <View style={{ gap: 6, paddingTop: 4, borderTopWidth: hairline(), borderTopColor: palette.border }}>
                     <Text style={{ fontSize: 10.5, fontWeight: "700", color: colors.foregroundMuted }}>
-                      后台计算 ({goal.tasks.length})
+                      后台计算 ({tasks.length})
                     </Text>
-                    {goal.tasks.map((task) => {
+                    {tasks.map((task) => {
                       const statusLabel = getComputationStatusLabel(task);
                       const tone =
                         task.status === "running" || task.status === "completed"
@@ -347,37 +240,6 @@ export function IssueComputationPopover({ agentId, host, theme, close }: PluginC
                   </View>
                 ) : null}
 
-                <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
-                  {goal.status !== "in_review" && goal.status !== "done" ? (
-                    <ActionBtn
-                      label="送人审"
-                      size="xs"
-                      disabled={busy}
-                      colors={colors}
-                      palette={palette}
-                      onPress={() => void patchGoal({ id: goal.id, status: "in_review" })}
-                    />
-                  ) : null}
-                  {goal.status !== "done" ? (
-                    <ActionBtn
-                      label="标记完成"
-                      size="xs"
-                      variant="primary"
-                      disabled={busy}
-                      colors={colors}
-                      palette={palette}
-                      onPress={() => void patchGoal({ id: goal.id, status: "done" })}
-                    />
-                  ) : null}
-                  <ActionBtn
-                    label="打开详情"
-                    size="xs"
-                    variant="ghost"
-                    colors={colors}
-                    palette={palette}
-                    onPress={() => openGoal(goal.id)}
-                  />
-                </View>
               </View>
             );
           })
@@ -398,15 +260,15 @@ export function IssueComposerPill({ agentId, host, openPopover }: PluginComposer
       goals.filter(
         (g) =>
           !g.archivedAt &&
+          findSessionTasks(g, myKey).length > 0 &&
           getEffectiveBoundSessions(g, liveSessions).some((s) => boundSessionKey(s) === myKey),
       ),
     [goals, liveSessions, myKey],
   );
 
-  const radar = useMemo(() => evaluateGoalRadar(goals, liveSessions), [goals, liveSessions]);
   const summary = useMemo(
-    () => resolveComposerPillSummary(boundGoals, liveSessions, radar, myKey),
-    [boundGoals, liveSessions, radar, myKey],
+    () => resolveComposerPillSummary(boundGoals, myKey),
+    [boundGoals, myKey],
   );
 
   if (!summary) return null;

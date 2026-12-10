@@ -33,6 +33,7 @@ function loadIssueCombobox(env: {
   composer?: Record<string, unknown>;
   newWorkspace?: Record<string, unknown>;
   rpcGetSnapshot?: () => Promise<TrackerSnapshot>;
+  rpcRefreshSessions?: () => Promise<TrackerSnapshot>;
   fleetStore: fleetStoreModule.FleetStore;
   sharedSnapshot: TrackerSnapshot | null;
 }) {
@@ -60,14 +61,24 @@ function loadIssueCombobox(env: {
         return {
           useComposer: () => env.composer,
           useNewWorkspace: () => env.newWorkspace,
-          useRpc: () => env.rpcGetSnapshot ?? (async () => makeSnapshot("host-a", "Host A", [])),
+          useRpc: (contract: { name?: string }) => {
+            if (contract?.name === "goal.sessions.refresh") {
+              return env.rpcRefreshSessions ?? (async () => makeSnapshot("host-a", "Host A", []));
+            }
+            return env.rpcGetSnapshot ?? (async () => makeSnapshot("host-a", "Host A", []));
+          },
         };
       }
       if (id === "@getpaseo/plugin/client/ui") {
         return { Combobox: "Combobox" };
       }
       if (id === "../shared/binding-metadata") return bindingMetadata;
-      if (id === "../shared/contracts") return { getSnapshot: { name: "goal.snapshot" } };
+      if (id === "../shared/contracts") {
+        return {
+          getSnapshot: { name: "goal.snapshot" },
+          refreshSessions: { name: "goal.sessions.refresh" },
+        };
+      }
       if (id === "./fleet-store") return { ...fleetStoreModule, fleetStore: env.fleetStore };
       if (id === "./goal-store") {
         return {
@@ -233,16 +244,33 @@ describe("issue combobox picker", () => {
     assert.equal(bindingMetadata.parseWorkspacePendingBinding(workspaceMetadata), null);
   });
 
-  it("renders ComposerIssueField only for draft agents (or new-workspace fallback) and writes agent metadata", async () => {
+  it("renders ComposerIssueField for both draft and running agents, and syncs live switches and unbinds", async () => {
     const store = new fleetStoreModule.FleetStore();
-    const reg = store.register("host-a", "MacBook", null);
-    reg.update(
-      makeSnapshot("host-a", "MacBook", [
-        { id: "goal-7", identifier: "G-7", title: "优化对话框体验", status: "todo" },
-      ]),
-    );
+    const refreshCalls: string[] = [];
+    const snapA = makeSnapshot("host-a", "MacBook", [
+      { id: "goal-7", identifier: "G-7", title: "优化对话框体验", status: "todo", updatedAt: "2026-12-10T09:00:00Z" },
+      { id: "goal-8", identifier: "G-8", title: "支持随时切换绑定", status: "in_progress", updatedAt: "2026-12-10T10:00:00Z" },
+    ]);
+    const snapB = makeSnapshot("host-b", "GPU Server", [
+      { id: "goal-9", identifier: "G-9", title: "远端训练任务", status: "in_progress", updatedAt: "2026-12-10T11:00:00Z" },
+    ]);
+    const regA = store.register("host-a", "MacBook", {
+      rpc: async () => {
+        refreshCalls.push("host-a");
+        return snapA;
+      },
+    } as any);
+    regA.update(snapA);
+    const regB = store.register("host-b", "GPU Server", {
+      rpc: async () => {
+        refreshCalls.push("host-b");
+        return snapB;
+      },
+    } as any);
+    regB.update(snapB);
 
     let agentMetadata: Record<string, unknown> = {};
+    let metadataWrites = 0;
     const makeComposer = (context: "agent" | "draft" | "new-workspace") => ({
       context,
       agent: {
@@ -256,6 +284,7 @@ describe("issue combobox picker", () => {
         },
       },
       async setMetadata(patch: Record<string, unknown>) {
+        metadataWrites += 1;
         agentMetadata = { ...agentMetadata, ...patch };
         for (const [k, v] of Object.entries(agentMetadata)) {
           if (v === null) delete agentMetadata[k];
@@ -263,13 +292,7 @@ describe("issue combobox picker", () => {
       },
     });
 
-    const { ComposerIssueField: RunningField } = loadIssueCombobox({
-      composer: makeComposer("agent"),
-      fleetStore: store,
-      sharedSnapshot: null,
-    });
-    assert.equal(RunningField({ host: { id: "host-a", label: "MacBook" } }), null);
-
+    // Hidden on new-workspace by default because NewWorkspaceIssueField owns that screen.
     const { ComposerIssueField: NewWsHiddenField } = loadIssueCombobox({
       composer: makeComposer("new-workspace"),
       fleetStore: store,
@@ -281,6 +304,7 @@ describe("issue combobox picker", () => {
       "Combobox",
     );
 
+    // Draft composer writes agent metadata without calling refreshSessions yet.
     const { ComposerIssueField: DraftField } = loadIssueCombobox({
       composer: makeComposer("draft"),
       fleetStore: store,
@@ -288,27 +312,68 @@ describe("issue combobox picker", () => {
     });
     const draftEl = DraftField({ host: { id: "host-a", label: "MacBook" } });
     assert.equal(draftEl.type, "Combobox");
-    const items = await draftEl.props.search({ query: "G-7" });
-    assert.equal(items.length, 1);
-    await draftEl.props.onSelect({ item: items[0] });
+    const draftItems = await draftEl.props.search({ query: "G-7" });
+    assert.equal(draftItems.length, 1);
+    await draftEl.props.onSelect({ item: draftItems[0] });
+    assert.equal(refreshCalls.length, 0);
 
-    const parsed = bindingMetadata.parseAgentGoalBinding(agentMetadata);
-    assert.deepEqual(parsed, {
-      goalId: "goal-7",
-      hubServerId: "host-a",
-      label: "G-7 优化对话框体验",
-      pendingBind: true,
+    const parsedDraft = bindingMetadata.parseAgentGoalBinding(agentMetadata);
+    assert.ok(parsedDraft);
+    assert.equal(parsedDraft.goalId, "goal-7");
+    assert.equal(parsedDraft.hubServerId, "host-a");
+    assert.equal(parsedDraft.pendingBind, true);
+    assert.equal(parsedDraft.pendingIntent?.action, "bind");
+
+    // Running agent continuously shows the bound Issue and supports no-op re-select, switch, and unbind.
+    const { ComposerIssueField: RunningField } = loadIssueCombobox({
+      composer: makeComposer("agent"),
+      fleetStore: store,
+      sharedSnapshot: null,
     });
-
-    const selectedDraftEl = DraftField({ host: { id: "host-a", label: "MacBook" } });
-    assert.deepEqual(selectedDraftEl.props.value, {
+    const runningEl = RunningField({ host: { id: "host-a", label: "MacBook" } });
+    assert.equal(runningEl.type, "Combobox");
+    assert.deepEqual(runningEl.props.value, {
       id: "host-a:goal-7",
       label: "G-7 优化对话框体验",
     });
 
-    const withClear = await selectedDraftEl.props.search({ query: "" });
-    assert.equal(withClear[0].clear, true);
-    await selectedDraftEl.props.onSelect({ item: withClear[0] });
+    // Re-selecting the same issue is a no-op.
+    const writesBeforeNoop = metadataWrites;
+    await runningEl.props.onSelect({ item: draftItems[0] });
+    assert.equal(metadataWrites, writesBeforeNoop);
+    assert.equal(refreshCalls.length, 0);
+
+    // Switching from host-a:goal-7 to host-b:goal-9 refreshes previous hub FIRST, then target hub SECOND.
+    const remoteItems = await runningEl.props.search({ query: "G-9" });
+    assert.equal(remoteItems.length, 1);
+    await runningEl.props.onSelect({ item: remoteItems[0] });
+    const switchedIntent = bindingMetadata.parseAgentPendingBindingIntent(agentMetadata);
+    assert.ok(switchedIntent);
+    assert.equal(switchedIntent.action, "bind");
+    assert.equal(switchedIntent.goalId, "goal-9");
+    assert.equal(switchedIntent.hubServerId, "host-b");
+    assert.equal(switchedIntent.previousGoalId, "goal-7");
+    assert.equal(switchedIntent.previousHubServerId, "host-a");
+    assert.deepEqual(refreshCalls, ["host-a", "host-b"]);
+
+    // Running agent displays the switched issue immediately.
+    const afterSwitchEl = RunningField({ host: { id: "host-a", label: "MacBook" } });
+    assert.deepEqual(afterSwitchEl.props.value, {
+      id: "host-b:goal-9",
+      label: "G-9 远端训练任务",
+    });
+
+    // Clearing on a running agent writes an unbind intent and refreshes the owning hub.
+    refreshCalls.length = 0;
+    const clearList = await afterSwitchEl.props.search({ query: "" });
+    assert.equal(clearList[0].clear, true);
+    await afterSwitchEl.props.onSelect({ item: clearList[0] });
     assert.equal(bindingMetadata.parseAgentGoalBinding(agentMetadata), null);
+    const unbindIntent = bindingMetadata.parseAgentPendingBindingIntent(agentMetadata);
+    assert.ok(unbindIntent);
+    assert.equal(unbindIntent.action, "unbind");
+    assert.equal(unbindIntent.previousGoalId, "goal-9");
+    assert.equal(unbindIntent.previousHubServerId, "host-b");
+    assert.deepEqual(refreshCalls, ["host-b", "host-a"]);
   });
 });

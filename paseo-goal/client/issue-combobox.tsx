@@ -9,12 +9,13 @@ import {
 import { Combobox } from "@getpaseo/plugin/client/ui";
 import {
   buildAgentGoalBindingPatch,
+  buildAgentGoalUnbindPatch,
   buildWorkspacePendingBindingPatch,
   parseAgentGoalBinding,
   parseWorkspacePendingBinding,
   type GoalBindingSelection,
 } from "../shared/binding-metadata";
-import { getSnapshot, type TrackerSnapshot } from "../shared/contracts";
+import { getSnapshot, refreshSessions, type TrackerSnapshot } from "../shared/contracts";
 import { fleetStore } from "./fleet-store";
 import { setTrackerSnapshot, useSharedTrackerSnapshot } from "./goal-store";
 import {
@@ -114,14 +115,17 @@ export function NewWorkspaceIssueField({ host }: PluginNewWorkspaceItemProps) {
 }
 
 /**
- * Composer control for creating a new draft agent inside an existing workspace
- * (and fallback for New workspace when addNewWorkspaceItem is unavailable).
+ * Composer control for:
+ * - Running agents (`context === "agent"`): continuously shows bound Issue and allows switching or unbinding at any time.
+ * - Draft new agents (`context === "draft"`): chooses an Issue to bind on creation.
+ * - New workspace fallback (`includeNewWorkspace && context === "new-workspace"`): when addNewWorkspaceItem is unavailable.
  */
 export function ComposerIssueField({
   host,
   includeNewWorkspace = false,
 }: PluginComposerItemProps & { includeNewWorkspace?: boolean }) {
   const composer = useComposer();
+  const rpcRefreshSessions = useRpc(refreshSessions);
   const sharedSnapshot = useSharedTrackerSnapshot();
   const currentHostId = host?.id || sharedSnapshot?.selfHostId || null;
   const binding = useMemo(
@@ -131,24 +135,95 @@ export function ComposerIssueField({
 
   const { value, search } = useIssueComboboxController({ currentHostId, binding });
 
+  const syncHubs = useCallback(
+    async (hubIds: ReadonlyArray<string | null | undefined>) => {
+      const uniqueTargets: string[] = [];
+      for (const raw of hubIds) {
+        const id = raw && raw !== "local" ? raw : currentHostId;
+        if (id && !uniqueTargets.includes(id)) uniqueTargets.push(id);
+      }
+      let syncedAny = false;
+      const liveHosts = fleetStore.read();
+      for (const targetId of uniqueTargets) {
+        const targetHost = liveHosts.find((h) => h.hostId === targetId && h.client);
+        if (targetHost?.client) {
+          try {
+            const snap = await targetHost.client.rpc(refreshSessions, {});
+            fleetStore.apply(targetHost.hostId, targetHost.client, snap);
+            if (targetHost.hostId === currentHostId) setTrackerSnapshot(snap);
+            syncedAny = true;
+          } catch {
+            // Fall through so secondary offline hubs do not block primary sync
+          }
+        }
+      }
+      if (!syncedAny) {
+        try {
+          const snap = await rpcRefreshSessions({});
+          setTrackerSnapshot(snap);
+        } catch {
+          // Daemon periodic sync will still pick up persisted agent metadata
+        }
+      }
+    },
+    [currentHostId, rpcRefreshSessions],
+  );
+
   const onSelect = useCallback(
     async ({ item }: { item: IssueComboboxItem }) => {
-      if (item.clear) {
-        await composer.setMetadata(buildAgentGoalBindingPatch(null));
+      const currentBinding = parseAgentGoalBinding(composer.agent.metadata);
+
+      if (composer.context !== "agent") {
+        if (item.clear) {
+          await composer.setMetadata(buildAgentGoalBindingPatch(null));
+          return;
+        }
+        await composer.setMetadata(
+          buildAgentGoalBindingPatch({
+            goalId: item.goalId,
+            hubServerId: item.hubServerId,
+            label: item.goalLabel,
+          }),
+        );
         return;
       }
+
+      if (item.clear) {
+        if (!currentBinding) return;
+        await composer.setMetadata(buildAgentGoalUnbindPatch(currentBinding));
+        await syncHubs([currentBinding.hubServerId, currentHostId]);
+        return;
+      }
+
+      const currentHub =
+        currentBinding?.hubServerId && currentBinding.hubServerId !== "local"
+          ? currentBinding.hubServerId
+          : currentHostId;
+      if (
+        currentBinding &&
+        currentBinding.goalId === item.goalId &&
+        (!currentHub || !item.hubServerId || currentHub === item.hubServerId)
+      ) {
+        return;
+      }
+
       await composer.setMetadata(
-        buildAgentGoalBindingPatch({
-          goalId: item.goalId,
-          hubServerId: item.hubServerId,
-          label: item.goalLabel,
-        }),
+        buildAgentGoalBindingPatch(
+          {
+            goalId: item.goalId,
+            hubServerId: item.hubServerId,
+            label: item.goalLabel,
+          },
+          { previous: currentBinding },
+        ),
       );
+      await syncHubs([currentBinding?.hubServerId, item.hubServerId]);
     },
-    [composer],
+    [composer, currentHostId, syncHubs],
   );
 
   const visible =
+    composer.context === "agent" ||
     composer.context === "draft" ||
     (includeNewWorkspace && composer.context === "new-workspace");
   if (!visible) return null;

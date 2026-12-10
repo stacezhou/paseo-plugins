@@ -1,6 +1,11 @@
 import { createHash, randomUUID } from "node:crypto";
 import { isAbsolute } from "node:path";
-import { isBindingForHost, parseAgentGoalBinding } from "../shared/binding-metadata.ts";
+import {
+  formatGoalComboboxLabel,
+  isBindingForHost,
+  parseAgentGoalBinding,
+  parseAgentPendingBindingIntent,
+} from "../shared/binding-metadata.ts";
 import { computationRegistrationSchema, goalSchema } from "../shared/contracts.ts";
 import type {
   BoundSession,
@@ -198,6 +203,21 @@ export class GoalTrackerEngine {
 
   private allocateIdentifier(): string {
     return `G-${this.nextIssueNumber++}`;
+  }
+
+  private syncAgentMetadataForSession(serverId: string, agentId: string): void {
+    const remaining = this.findGoalsForSession(serverId, agentId);
+    if (remaining.length === 0) {
+      void this.fleet?.setAgentGoalMetadata(serverId, agentId, null);
+      return;
+    }
+    const primary = remaining[0];
+    void this.fleet?.setAgentGoalMetadata(
+      serverId,
+      agentId,
+      primary.id,
+      formatGoalComboboxLabel(primary),
+    );
   }
 
   private resolveGoal(idOrIdentifier: string): Goal | undefined {
@@ -1383,12 +1403,18 @@ export class GoalTrackerEngine {
   }
 
   async archiveGoal(id: string, archived: boolean, actor: TimelineActor = HUMAN_ACTOR): Promise<TrackerSnapshot> {
-    return this.enqueueWrite(async () => {
+    const affectedSessions: Array<{ serverId: string; agentId: string }> = [];
+    const snap = await this.enqueueWrite(async () => {
       const target = this.resolveGoal(id);
       if (!target) throw new Error(`找不到目标 ${id}`);
       const nowIso = this.now().toISOString();
       const nowMs = this.now().getTime();
       const subtree = [target, ...getDescendants(this.goals, target.id, true)];
+      for (const item of subtree) {
+        for (const bs of item.sessions) {
+          affectedSessions.push({ serverId: bs.serverId, agentId: bs.agentId });
+        }
+      }
 
       if (archived) {
         for (const item of subtree) {
@@ -1423,6 +1449,11 @@ export class GoalTrackerEngine {
       await this.persist();
       return this.snapshot();
     });
+
+    for (const s of affectedSessions) {
+      this.syncAgentMetadataForSession(s.serverId, s.agentId);
+    }
+    return snap;
   }
 
   async removeGoal(id: string, cascade = false): Promise<TrackerSnapshot> {
@@ -1467,11 +1498,9 @@ export class GoalTrackerEngine {
       return this.snapshot();
     });
 
-    // Clear metadata tags on detached agents best-effort
+    // Clear or re-point metadata tags on detached agents best-effort
     for (const s of detachedSessions) {
-      if (this.findGoalsForSession(s.serverId, s.agentId).length === 0) {
-        void this.fleet?.setAgentGoalMetadata(s.serverId, s.agentId, null);
-      }
+      this.syncAgentMetadataForSession(s.serverId, s.agentId);
     }
     return snap;
   }
@@ -1496,12 +1525,14 @@ export class GoalTrackerEngine {
     const hostLabel = input.hostLabel?.trim() || this.fleet?.getHostLabel(serverId) || this.getSelfHostLabel();
     const key = makeSessionKey(serverId, input.agentId);
     let resolvedGoalId = input.goalId;
+    let resolvedGoalLabel: string | null = null;
     const autoBoundSessions: Array<{ serverId: string; agentId: string }> = [];
 
     const snap = await this.enqueueWrite(async () => {
       const target = this.resolveGoal(input.goalId);
       if (!target) throw new Error(`找不到目标 ${input.goalId}`);
       resolvedGoalId = target.id;
+      resolvedGoalLabel = formatGoalComboboxLabel(target);
       const now = this.now();
       const nowIso = now.toISOString();
       const nowMs = now.getTime();
@@ -1586,9 +1617,9 @@ export class GoalTrackerEngine {
       return this.snapshot();
     });
 
-    void this.fleet?.setAgentGoalMetadata(serverId, input.agentId, resolvedGoalId);
+    void this.fleet?.setAgentGoalMetadata(serverId, input.agentId, resolvedGoalId, resolvedGoalLabel);
     for (const s of autoBoundSessions) {
-      void this.fleet?.setAgentGoalMetadata(s.serverId, s.agentId, resolvedGoalId);
+      void this.fleet?.setAgentGoalMetadata(s.serverId, s.agentId, resolvedGoalId, resolvedGoalLabel);
     }
     return snap;
   }
@@ -1598,6 +1629,7 @@ export class GoalTrackerEngine {
     agentId: string,
     serverIdInput?: string,
     actor: TimelineActor = HUMAN_ACTOR,
+    options?: { skipMetadataSync?: boolean },
   ): Promise<TrackerSnapshot> {
     const detached: Array<{ serverId: string; agentId: string }> = [];
     const snap = await this.enqueueWrite(async () => {
@@ -1721,11 +1753,11 @@ export class GoalTrackerEngine {
       return this.snapshot();
     });
 
-    const targetsToClear =
-      detached.length > 0 ? detached : [{ serverId: serverIdInput || this.getSelfHostId(), agentId }];
-    for (const s of targetsToClear) {
-      if (this.findGoalsForSession(s.serverId, s.agentId).length === 0) {
-        void this.fleet?.setAgentGoalMetadata(s.serverId, s.agentId, null);
+    if (!options?.skipMetadataSync) {
+      const targetsToClear =
+        detached.length > 0 ? detached : [{ serverId: serverIdInput || this.getSelfHostId(), agentId }];
+      for (const s of targetsToClear) {
+        this.syncAgentMetadataForSession(s.serverId, s.agentId);
       }
     }
     return snap;
@@ -2013,7 +2045,7 @@ export class GoalTrackerEngine {
         selfHost.serverId !== "local" && sessionKey.startsWith("local:")
           ? `${selfHost.serverId}:${sessionKey.slice(6)}`
           : sessionKey;
-      const autoBoundMetadataTargets: Array<{ serverId: string; agentId: string; goalId: string }> = [];
+      const autoBoundMetadataTargets: Array<{ serverId: string; agentId: string; goalId: string; goalLabel: string }> = [];
 
       await this.enqueueWrite(async () => {
         for (const g of this.goals) {
@@ -2088,7 +2120,12 @@ export class GoalTrackerEngine {
               g.updatedAt = nowIso;
               dirty = true;
               for (const s of subSync.added) {
-                autoBoundMetadataTargets.push({ serverId: s.serverId, agentId: s.agentId, goalId: g.id });
+                autoBoundMetadataTargets.push({
+                  serverId: s.serverId,
+                  agentId: s.agentId,
+                  goalId: g.id,
+                  goalLabel: formatGoalComboboxLabel(g),
+                });
               }
             }
             if (g.sessions.some((bs) => this.isSessionLiveInFlight(boundSessionKey(bs)))) {
@@ -2111,45 +2148,114 @@ export class GoalTrackerEngine {
       });
 
       for (const item of autoBoundMetadataTargets) {
-        void this.fleet?.setAgentGoalMetadata(item.serverId, item.agentId, item.goalId);
+        void this.fleet?.setAgentGoalMetadata(item.serverId, item.agentId, item.goalId, item.goalLabel);
       }
 
-      // Auto-bind agents created with a pending goal binding (e.g. remote host -> hub goal).
+      // Process pending bind / switch / unbind intents written from composer controls (local or remote).
       for (const d of discovered) {
         if (d.background) continue;
-        const binding = parseAgentGoalBinding(d.metadata);
-        if (!binding?.pendingBind) continue;
-        if (!isBindingForHost(binding.hubServerId, selfHost.serverId)) continue;
-        const pendingKey = `${d.serverId}:${d.agentId}:${binding.goalId}`;
+        const intent = parseAgentPendingBindingIntent(d.metadata);
+        if (!intent) {
+          // Backfill missing metadata for already-bound agents so the composer shows their bound Issue.
+          if (!parseAgentGoalBinding(d.metadata)) {
+            const existingBound = this.findGoalsForSession(d.serverId, d.agentId);
+            if (existingBound.length > 0) {
+              const primary = existingBound[0];
+              void this.fleet?.setAgentGoalMetadata(
+                d.serverId,
+                d.agentId,
+                primary.id,
+                formatGoalComboboxLabel(primary),
+              );
+            }
+          }
+          continue;
+        }
+
+        const pendingKey = `${d.serverId}:${d.agentId}:${
+          intent.nonce ?? `${intent.action}:${intent.goalId ?? ""}:${intent.previousGoalId ?? ""}`
+        }`;
         if (this.consumedPendingBinds.has(pendingKey)) continue;
+
+        if (intent.action === "unbind") {
+          if (!isBindingForHost(intent.previousHubServerId, selfHost.serverId)) continue;
+          this.consumedPendingBinds.add(pendingKey);
+          if (this.consumedPendingBinds.size > 500) {
+            const oldest = this.consumedPendingBinds.values().next().value;
+            if (oldest !== undefined) this.consumedPendingBinds.delete(oldest);
+          }
+          try {
+            if (intent.previousGoalId) {
+              await this.unbindSession(intent.previousGoalId, d.agentId, d.serverId);
+            } else {
+              const currentlyBound = this.findGoalsForSession(d.serverId, d.agentId);
+              if (currentlyBound.length === 0) {
+                void this.fleet?.setAgentGoalMetadata(d.serverId, d.agentId, null);
+              } else {
+                for (const g of currentlyBound) {
+                  await this.unbindSession(g.id, d.agentId, d.serverId);
+                }
+              }
+            }
+          } catch {
+            // Best-effort unbind; never abort fleet sync
+          }
+          continue;
+        }
+
+        const ownsPrevious =
+          Boolean(intent.previousGoalId) &&
+          intent.previousGoalId !== intent.goalId &&
+          isBindingForHost(intent.previousHubServerId, selfHost.serverId);
+        const ownsTarget = Boolean(intent.goalId) && isBindingForHost(intent.hubServerId, selfHost.serverId);
+        if (!ownsPrevious && !ownsTarget) continue;
+
         this.consumedPendingBinds.add(pendingKey);
         if (this.consumedPendingBinds.size > 500) {
           const oldest = this.consumedPendingBinds.values().next().value;
           if (oldest !== undefined) this.consumedPendingBinds.delete(oldest);
         }
-        const target = this.resolveGoal(binding.goalId);
-        if (!target || target.archivedAt) {
-          void this.fleet?.setAgentGoalMetadata(d.serverId, d.agentId, null);
-          continue;
+
+        if (ownsPrevious && intent.previousGoalId) {
+          try {
+            await this.unbindSession(intent.previousGoalId, d.agentId, d.serverId, HUMAN_ACTOR, {
+              skipMetadataSync: true,
+            });
+          } catch {
+            // Best-effort switch unbind
+          }
         }
-        const sessionKey = makeSessionKey(d.serverId, d.agentId);
-        if (target.sessions.some((s) => boundSessionKey(s) === sessionKey)) {
-          void this.fleet?.setAgentGoalMetadata(d.serverId, d.agentId, target.id);
-          continue;
-        }
-        try {
-          await this.bindSession({
-            goalId: target.id,
-            serverId: d.serverId,
-            hostLabel: d.hostLabel,
-            agentId: d.agentId,
-            workspaceId: d.workspaceId,
-            workspaceName: d.workspaceName,
-            title: d.title,
-            provider: d.provider,
-          });
-        } catch {
-          // Best-effort remote auto-bind; never abort fleet sync
+
+        if (ownsTarget && intent.goalId) {
+          const target = this.resolveGoal(intent.goalId);
+          if (!target || target.archivedAt) {
+            void this.fleet?.setAgentGoalMetadata(d.serverId, d.agentId, null);
+            continue;
+          }
+          const sessionKey = makeSessionKey(d.serverId, d.agentId);
+          if (target.sessions.some((s) => boundSessionKey(s) === sessionKey)) {
+            void this.fleet?.setAgentGoalMetadata(
+              d.serverId,
+              d.agentId,
+              target.id,
+              formatGoalComboboxLabel(target),
+            );
+            continue;
+          }
+          try {
+            await this.bindSession({
+              goalId: target.id,
+              serverId: d.serverId,
+              hostLabel: d.hostLabel,
+              agentId: d.agentId,
+              workspaceId: d.workspaceId,
+              workspaceName: d.workspaceName,
+              title: d.title,
+              provider: d.provider,
+            });
+          } catch {
+            // Best-effort auto-bind; never abort fleet sync
+          }
         }
       }
 

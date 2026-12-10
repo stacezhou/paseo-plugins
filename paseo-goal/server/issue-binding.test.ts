@@ -5,8 +5,10 @@ import { join } from "node:path";
 import { describe, it } from "node:test";
 import {
   buildAgentGoalBindingPatch,
+  buildAgentGoalUnbindPatch,
   buildWorkspacePendingBindingPatch,
   GOAL_ID_METADATA_KEY,
+  GOAL_LABEL_METADATA_KEY,
   HUB_SERVER_ID_METADATA_KEY,
   PENDING_BIND_METADATA_KEY,
   WORKSPACE_PENDING_BIND_METADATA_KEY,
@@ -36,6 +38,14 @@ function createFakeServer() {
 function createMockPaseo(options: {
   selfServerId: string;
   selfLabel?: string;
+  localAgents?: Array<{
+    id: string;
+    workspaceId: string | null;
+    title: string | null;
+    provider: string;
+    status: string;
+    metadata: Record<string, unknown>;
+  }>;
   workspaces?: Record<string, { id: string; metadata: Record<string, unknown> }>;
   agentMetadataWrites?: Array<{ agentId: string; patch: Record<string, unknown> }>;
   workspaceMetadataWrites?: Array<{ workspaceId: string; patch: Record<string, unknown> }>;
@@ -53,6 +63,7 @@ function createMockPaseo(options: {
     agentMetadataWrites?: Array<{ agentId: string; patch: Record<string, unknown> }>;
   }>;
 }): PaseoApi {
+  const localAgents = options.localAgents ?? [];
   const workspaces = options.workspaces ?? {};
   const agentMetadataWrites = options.agentMetadataWrites ?? [];
   const workspaceMetadataWrites = options.workspaceMetadataWrites ?? [];
@@ -118,10 +129,30 @@ function createMockPaseo(options: {
       }),
     },
     agents: {
-      list: async () => ({ entries: [] }),
+      list: async () => ({
+        entries: localAgents.map((ag) => ({
+          agent: {
+            id: ag.id,
+            workspaceId: ag.workspaceId,
+            title: ag.title,
+            provider: ag.provider,
+            status: ag.status,
+            metadata: ag.metadata,
+            labels: {},
+            background: false,
+          },
+        })),
+      }),
       ref: (agentId: string) => ({
         setMetadata: async (patch: Record<string, unknown>) => {
           agentMetadataWrites.push({ agentId, patch });
+          const target = localAgents.find((a) => a.id === agentId);
+          if (target) {
+            target.metadata = { ...target.metadata, ...patch };
+            for (const [k, v] of Object.entries(target.metadata)) {
+              if (v === null) delete target.metadata[k];
+            }
+          }
         },
       }),
     },
@@ -462,7 +493,10 @@ describe("new agent & new workspace issue binding", () => {
       assert.ok(propagated);
       assert.equal(propagated.patch[GOAL_ID_METADATA_KEY], hubGoal.id);
       assert.equal(propagated.patch[HUB_SERVER_ID_METADATA_KEY], "hub-1");
-      assert.equal(propagated.patch[PENDING_BIND_METADATA_KEY], true);
+      assert.equal(
+        (propagated.patch[PENDING_BIND_METADATA_KEY] as { action?: string } | null)?.action,
+        "bind",
+      );
 
       // 2. Hub discovers the worker agent via syncFleet and auto-binds it once, clearing pendingBind.
       const remoteWrites: Array<{ agentId: string; patch: Record<string, unknown> }> = [];
@@ -515,6 +549,105 @@ describe("new agent & new workspace issue binding", () => {
     } finally {
       rmSync(hubDir, { recursive: true, force: true });
       rmSync(workerDir, { recursive: true, force: true });
+    }
+  });
+
+  it("supports live switching, unbinding, re-binding, and metadata backfill on existing running agents", async () => {
+    const dir = makeTempDir();
+    try {
+      const store = await openGoalStore(dir);
+      const fleet = new FleetBridge();
+      const tracker = new GoalTrackerEngine({ store, fleet });
+      await tracker.initialize();
+      const snap1 = await tracker.saveGoal({ title: "目标 A", description: "" });
+      const goalA = snap1.goals[0];
+      const snap2 = await tracker.saveGoal({ title: "目标 B", description: "" });
+      const goalB = snap2.goals[1];
+
+      const liveAgent = {
+        id: "agent-live-1",
+        workspaceId: "ws-1",
+        title: "持续对话",
+        provider: "codex",
+        status: "idle",
+        metadata: {} as Record<string, unknown>,
+      };
+      const writes: Array<{ agentId: string; patch: Record<string, unknown> }> = [];
+      const paseo = createMockPaseo({
+        selfServerId: "host-a",
+        selfLabel: "MacBook",
+        localAgents: [liveAgent],
+        agentMetadataWrites: writes,
+      });
+      fleet.setLocalPaseo(paseo);
+
+      // 1. Backfill metadata for an already-bound agent missing metadata.
+      await tracker.bindSession({ goalId: goalA.id, serverId: "host-a", agentId: "agent-live-1" });
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      liveAgent.metadata = {}; // Simulate legacy agent created before metadata existed
+      await tracker.syncFleet(paseo);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      assert.equal(liveAgent.metadata[GOAL_ID_METADATA_KEY], goalA.id);
+      assert.equal(liveAgent.metadata[GOAL_LABEL_METADATA_KEY], `${goalA.identifier} 目标 A`);
+
+      // 2. Switch from Goal A -> Goal B via composer metadata patch.
+      Object.assign(
+        liveAgent.metadata,
+        buildAgentGoalBindingPatch(
+          { goalId: goalB.id, hubServerId: "host-a", label: `${goalB.identifier} 目标 B` },
+          { previous: { goalId: goalA.id, hubServerId: "host-a" } },
+        ),
+      );
+      await tracker.syncFleet(paseo);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      assert.deepEqual(
+        tracker.findGoalsForSession("host-a", "agent-live-1").map((g) => g.id),
+        [goalB.id],
+      );
+      assert.equal(liveAgent.metadata[GOAL_ID_METADATA_KEY], goalB.id);
+      assert.equal(liveAgent.metadata[GOAL_LABEL_METADATA_KEY], `${goalB.identifier} 目标 B`);
+      assert.equal(liveAgent.metadata[PENDING_BIND_METADATA_KEY], undefined);
+
+      // 3. Unbind from composer -> clears Goal B and metadata.
+      const unbindPatch = buildAgentGoalUnbindPatch({ goalId: goalB.id, hubServerId: "host-a" });
+      liveAgent.metadata = { ...liveAgent.metadata, ...unbindPatch };
+      for (const [k, v] of Object.entries(liveAgent.metadata)) {
+        if (v === null) delete liveAgent.metadata[k];
+      }
+      await tracker.syncFleet(paseo);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      assert.deepEqual(tracker.findGoalsForSession("host-a", "agent-live-1"), []);
+      assert.equal(liveAgent.metadata[GOAL_ID_METADATA_KEY], undefined);
+      assert.equal(liveAgent.metadata[PENDING_BIND_METADATA_KEY], undefined);
+
+      // 4. Re-bind back to Goal A with a fresh nonce -> succeeds cleanly!
+      Object.assign(
+        liveAgent.metadata,
+        buildAgentGoalBindingPatch({
+          goalId: goalA.id,
+          hubServerId: "host-a",
+          label: `${goalA.identifier} 目标 A`,
+        }),
+      );
+      await tracker.syncFleet(paseo);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      assert.deepEqual(
+        tracker.findGoalsForSession("host-a", "agent-live-1").map((g) => g.id),
+        [goalA.id],
+      );
+      assert.equal(liveAgent.metadata[GOAL_ID_METADATA_KEY], goalA.id);
+
+      // 5. If bound to BOTH A and B, unbinding A from panel updates agent metadata to B (not null).
+      await tracker.bindSession({ goalId: goalB.id, serverId: "host-a", agentId: "agent-live-1" });
+      await tracker.unbindSession(goalA.id, "agent-live-1", "host-a");
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      assert.equal(liveAgent.metadata[GOAL_ID_METADATA_KEY], goalB.id);
+      assert.equal(liveAgent.metadata[GOAL_LABEL_METADATA_KEY], `${goalB.identifier} 目标 B`);
+
+      await tracker.dispose();
+      await store.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });

@@ -10,8 +10,18 @@ export interface GoalBindingSelection {
   label: string | null;
 }
 
+export type AgentPendingBindingIntent = {
+  action: "bind" | "unbind";
+  goalId: string | null;
+  hubServerId: string | null;
+  previousGoalId: string | null;
+  previousHubServerId: string | null;
+  nonce: string | null;
+};
+
 export interface AgentGoalBindingMetadata extends GoalBindingSelection {
   pendingBind: boolean;
+  pendingIntent: AgentPendingBindingIntent | null;
 }
 
 export type PendingWorkspaceGoalBinding = {
@@ -43,23 +53,65 @@ export function isBindingForHost(hubServerId: string | null | undefined, selfHos
   return !normalized || normalized === "local" || normalized === selfHostId;
 }
 
+export function parseAgentPendingBindingIntent(
+  metadata: Readonly<Record<string, unknown>> | null | undefined,
+): AgentPendingBindingIntent | null {
+  if (!metadata || typeof metadata !== "object") return null;
+  const raw = metadata[PENDING_BIND_METADATA_KEY];
+  if (raw === true) {
+    const goalId = readNonEmptyString(metadata[GOAL_ID_METADATA_KEY]);
+    if (!goalId) return null;
+    return {
+      action: "bind",
+      goalId,
+      hubServerId: readNonEmptyString(metadata[HUB_SERVER_ID_METADATA_KEY]),
+      previousGoalId: null,
+      previousHubServerId: null,
+      nonce: null,
+    };
+  }
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const record = raw as Record<string, unknown>;
+  const action = record.action === "bind" || record.action === "unbind" ? record.action : null;
+  if (!action) return null;
+  const goalId = readNonEmptyString(record.goalId) ?? (action === "bind" ? readNonEmptyString(metadata[GOAL_ID_METADATA_KEY]) : null);
+  const hubServerId =
+    readNonEmptyString(record.hubServerId) ??
+    (action === "bind" ? readNonEmptyString(metadata[HUB_SERVER_ID_METADATA_KEY]) : null);
+  if (action === "bind" && !goalId) return null;
+  return {
+    action,
+    goalId,
+    hubServerId,
+    previousGoalId: readNonEmptyString(record.previousGoalId),
+    previousHubServerId: readNonEmptyString(record.previousHubServerId),
+    nonce: readNonEmptyString(record.nonce),
+  };
+}
+
 export function parseAgentGoalBinding(
   metadata: Readonly<Record<string, unknown>> | null | undefined,
 ): AgentGoalBindingMetadata | null {
   if (!metadata || typeof metadata !== "object") return null;
   const goalId = readNonEmptyString(metadata[GOAL_ID_METADATA_KEY]);
   if (!goalId) return null;
+  const pendingIntent = parseAgentPendingBindingIntent(metadata);
   return {
     goalId,
     hubServerId: readNonEmptyString(metadata[HUB_SERVER_ID_METADATA_KEY]),
     label: readNonEmptyString(metadata[GOAL_LABEL_METADATA_KEY]),
-    pendingBind: metadata[PENDING_BIND_METADATA_KEY] === true,
+    pendingBind: pendingIntent?.action === "bind",
+    pendingIntent,
   };
 }
 
 export function buildAgentGoalBindingPatch(
   selection: GoalBindingSelection | null,
-): Record<string, string | boolean | null> {
+  options?: {
+    previous?: Pick<GoalBindingSelection, "goalId" | "hubServerId"> | null;
+    nonce?: string;
+  },
+): Record<string, string | boolean | AgentPendingBindingIntent | null> {
   if (!selection) {
     return {
       [GOAL_ID_METADATA_KEY]: null,
@@ -68,11 +120,38 @@ export function buildAgentGoalBindingPatch(
       [PENDING_BIND_METADATA_KEY]: null,
     };
   }
+  const nonce = options?.nonce ?? createBindingNonce();
   return {
     [GOAL_ID_METADATA_KEY]: selection.goalId,
     [HUB_SERVER_ID_METADATA_KEY]: selection.hubServerId,
     [GOAL_LABEL_METADATA_KEY]: selection.label,
-    [PENDING_BIND_METADATA_KEY]: true,
+    [PENDING_BIND_METADATA_KEY]: {
+      action: "bind",
+      goalId: selection.goalId,
+      hubServerId: selection.hubServerId,
+      previousGoalId: options?.previous?.goalId ?? null,
+      previousHubServerId: options?.previous?.hubServerId ?? null,
+      nonce,
+    },
+  };
+}
+
+export function buildAgentGoalUnbindPatch(
+  previous: Pick<GoalBindingSelection, "goalId" | "hubServerId"> | null,
+  nonce = createBindingNonce(),
+): Record<string, string | AgentPendingBindingIntent | null> {
+  return {
+    [GOAL_ID_METADATA_KEY]: null,
+    [HUB_SERVER_ID_METADATA_KEY]: null,
+    [GOAL_LABEL_METADATA_KEY]: null,
+    [PENDING_BIND_METADATA_KEY]: {
+      action: "unbind",
+      goalId: null,
+      hubServerId: null,
+      previousGoalId: previous?.goalId ?? null,
+      previousHubServerId: previous?.hubServerId ?? null,
+      nonce,
+    },
   };
 }
 

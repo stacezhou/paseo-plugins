@@ -480,14 +480,19 @@ export class FleetBridge {
     return null;
   }
 
-  async setAgentGoalMetadata(serverId: string, agentId: string, goalId: string | null): Promise<void> {
+  async setAgentGoalMetadata(
+    serverId: string,
+    agentId: string,
+    goalId: string | null,
+    goalLabel?: string | null,
+  ): Promise<void> {
     const client = await this.getClient(serverId);
     if (!client) return;
     try {
       await client.agents.ref(agentId).setMetadata({
         [GOAL_ID_METADATA_KEY]: goalId,
         [HUB_SERVER_ID_METADATA_KEY]: goalId ? this.selfHost.serverId : null,
-        [GOAL_LABEL_METADATA_KEY]: null,
+        [GOAL_LABEL_METADATA_KEY]: goalId ? (goalLabel ?? null) : null,
         [PENDING_BIND_METADATA_KEY]: null,
       });
     } catch {

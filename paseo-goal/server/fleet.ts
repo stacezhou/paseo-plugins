@@ -228,6 +228,13 @@ export class FleetBridge {
           for (const entry of agentRes.entries ?? []) {
             const ag = entry.agent;
             if (!ag?.id || ag.background || !ag.workspaceId) continue;
+            const labels = (ag.labels ?? {}) as Record<string, string>;
+            const parentKey = extractParentSessionKey(
+              host.serverId,
+              (ag as { parentAgentId?: string | null }).parentAgentId,
+              labels,
+            );
+            if (parentKey) continue;
             wsAgentCounts.set(ag.workspaceId, (wsAgentCounts.get(ag.workspaceId) ?? 0) + 1);
           }
 
@@ -239,7 +246,11 @@ export class FleetBridge {
             const hasPerm = Boolean(firstPerm) || ag.attentionReason === "permission";
             const labels = (ag.labels ?? {}) as Record<string, string>;
             const metadata = (ag.metadata ?? {}) as Record<string, unknown>;
-            const parentKey = extractParentSessionKey(host.serverId, null, labels);
+            const parentKey = extractParentSessionKey(
+              host.serverId,
+              (ag as { parentAgentId?: string | null }).parentAgentId,
+              labels,
+            );
             const wsId = ag.workspaceId ?? null;
             const wsTitle = wsId ? (wsTitles.get(wsId) ?? null) : null;
             const wsName = (wsId ? (wsNames.get(wsId) ?? null) : null) ?? readString(entry.project?.workspaceName);
@@ -250,6 +261,7 @@ export class FleetBridge {
               agentTitle: agTitle,
               workspaceName: wsName,
               sameWorkspaceAgentCount,
+              isSubagent: parentKey !== null,
               provider: ag.provider,
               agentId: ag.id,
             });

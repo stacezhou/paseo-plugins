@@ -45,11 +45,17 @@ describe("multi-host goals", () => {
 
   it("normalizes local session references including recovery actions on remote owners", () => {
     const raw = snapshot();
-    raw.goals[0].sessions = [{ serverId: "local", hostLabel: "B", agentId: "agent", workspaceId: null, workspaceName: null, title: "Agent", provider: "codex", role: "primary", boundAt: "2026-12-07" }];
+    raw.goals[0].sessions = [
+      { serverId: "local", hostLabel: "B", agentId: "agent", workspaceId: null, workspaceName: null, title: "Agent", provider: "codex", role: "primary", boundAt: "2026-12-07" },
+      { serverId: "local", hostLabel: "B", agentId: "sub", workspaceId: null, workspaceName: null, title: "Sub", provider: "codex", role: "subagent", parentSessionKey: "local:agent", boundAt: "2026-12-07" },
+    ];
+    raw.goals[0].excludedSessions = ["local:ignored-sub"];
     raw.goals[0].recovery.pendingCheck = { reason: "session_failed", sessionKey: "local:agent", sessionTitle: "Agent", summary: "Failed", at: "2026-12-07" };
     raw.liveSessions["local:agent"] = liveSessionSchema.parse({ key: "local:agent", serverId: "local", agentId: "agent", status: "idle", parentSessionKey: "local:parent" });
     const scoped = scopeSnapshot("B", raw);
     assert.equal(scoped.goals[0].sessions[0].serverId, "B");
+    assert.equal(scoped.goals[0].sessions[1].parentSessionKey, "B:agent");
+    assert.deepEqual(scoped.goals[0].excludedSessions, ["B:ignored-sub"]);
     assert.equal(scoped.liveSessions["B:agent"].parentSessionKey, "B:parent");
     const radar = evaluateGoalRadar(scoped.goals, scoped.liveSessions, Date.parse("2026-12-07"));
     assert.equal(radar.get(goalKey("B", "root"))?.decision?.serverId, "B");

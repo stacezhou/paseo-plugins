@@ -127,7 +127,7 @@ export const computationTaskSchema = z.object({
   lastAgentTurnAt: z.string().nullable().default(null),
 });
 
-export const boundSessionRoleSchema = z.enum(["primary", "handoff", "helper"]);
+export const boundSessionRoleSchema = z.enum(["primary", "handoff", "helper", "subagent"]);
 
 export const boundSessionSchema = z.object({
   serverId: z.string().trim().min(1),
@@ -138,6 +138,7 @@ export const boundSessionSchema = z.object({
   title: z.string().default(""),
   provider: z.string().default(""),
   role: boundSessionRoleSchema.default("primary"),
+  parentSessionKey: z.string().nullable().optional(),
   boundAt: z.string(),
 });
 
@@ -281,6 +282,8 @@ export const goalSchema = z.object({
 
   // Cross-host bound Paseo Agent sessions
   sessions: z.array(boundSessionSchema).default([]),
+  // Subagent session keys explicitly unbound by the user so auto-binding respects opt-out
+  excludedSessions: z.array(z.string()).default([]),
   tasks: z.array(computationTaskSchema).default([]),
   // Separate user consent; intentionally absent from Agent goal_save input.
   taskAutoNudge: z.boolean().default(false),

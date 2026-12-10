@@ -48,6 +48,7 @@ describe("GoalStore", () => {
                 boundAt: now,
               },
             ],
+            excludedSessions: [],
             startAt: "2026-12-04",
             dueAt: "2026-12-15",
             createdAt: now,

@@ -14,17 +14,82 @@ export function boundSessionKey(session: Pick<BoundSession, "serverId" | "agentI
   return makeSessionKey(session.serverId, session.agentId);
 }
 
+export function isSessionInFlight(live: LiveSession | undefined): boolean {
+  if (!live || !live.hostOnline) return false;
+  return isSessionActive(live) || live.attentionReason === "permission" || Boolean(live.pendingPermissionId);
+}
+
+/**
+ * Returns a goal's explicitly bound sessions plus any live non-background,
+ * non-closed descendant subagents reachable via `parentSessionKey` (excluding
+ * sessions the user explicitly unbound).
+ */
+export function getEffectiveBoundSessions(
+  goal: Pick<Goal, "sessions"> & { excludedSessions?: readonly string[] },
+  liveSessions: Readonly<Record<string, LiveSession>>,
+): BoundSession[] {
+  const result: BoundSession[] = [...goal.sessions];
+  if (result.length === 0) return result;
+
+  const seenKeys = new Set(result.map(boundSessionKey));
+  const excluded = new Set(goal.excludedSessions ?? []);
+  const childrenByParent = new Map<string, LiveSession[]>();
+  for (const live of Object.values(liveSessions)) {
+    if (!live.parentSessionKey || live.background || live.status === "closed") continue;
+    const list = childrenByParent.get(live.parentSessionKey) ?? [];
+    list.push(live);
+    childrenByParent.set(live.parentSessionKey, list);
+  }
+
+  const queue = [...seenKeys];
+  while (queue.length > 0) {
+    const parentKey = queue.shift()!;
+    const children = childrenByParent.get(parentKey);
+    if (!children) continue;
+    for (const child of children) {
+      if (seenKeys.has(child.key) || excluded.has(child.key)) continue;
+      seenKeys.add(child.key);
+      queue.push(child.key);
+      result.push({
+        serverId: child.serverId,
+        hostLabel: child.hostLabel,
+        agentId: child.agentId,
+        workspaceId: child.workspaceId,
+        workspaceName: child.workspaceName,
+        title: child.title,
+        provider: child.provider,
+        role: "subagent",
+        parentSessionKey: child.parentSessionKey,
+        boundAt: child.lastActivityAt ?? "",
+      });
+    }
+  }
+
+  return result;
+}
+
+export function hasActiveGoalSession(
+  goal: Pick<Goal, "sessions"> & { excludedSessions?: readonly string[] },
+  liveSessions: Readonly<Record<string, LiveSession>>,
+): boolean {
+  return getEffectiveBoundSessions(goal, liveSessions).some((bs) => isSessionActive(liveSessions[boundSessionKey(bs)]));
+}
+
 export function resolveSessionDisplayTitle(input: {
   workspaceTitle?: string | null;
   agentTitle?: string | null;
   workspaceName?: string | null;
   sameWorkspaceAgentCount?: number;
+  isSubagent?: boolean;
   provider?: string | null;
   agentId: string;
 }): string {
   const wsTitle = input.workspaceTitle?.trim() || null;
   const agTitle = input.agentTitle?.trim() || null;
   const wsName = input.workspaceName?.trim() || null;
+  if (input.isSubagent && agTitle) {
+    return agTitle;
+  }
   if (wsTitle) {
     if ((input.sameWorkspaceAgentCount ?? 1) > 1 && agTitle && agTitle !== wsTitle) {
       return `${wsTitle} · ${agTitle}`;
@@ -330,13 +395,14 @@ export function evaluateGoalRadar(
     let ownOffline = 0;
     let firstRunningTurnMs: number | null = null;
 
-    for (const bs of g.sessions) {
+    const ownSessions = getEffectiveBoundSessions(g, liveSessions);
+    for (const bs of ownSessions) {
       const live = liveSessions[boundSessionKey(bs)];
       if (!live || !live.hostOnline) {
         ownOffline += 1;
         continue;
       }
-      if (live.attentionReason === "permission") ownPerm += 1;
+      if (live.attentionReason === "permission" || Boolean(live.pendingPermissionId)) ownPerm += 1;
       if (isSessionActive(live)) {
         ownRunning += 1;
         if (live.status === "running" || live.status === "initializing") {
@@ -356,10 +422,10 @@ export function evaluateGoalRadar(
     for (const c of desc) {
       if (c.status === "done") childDone += 1;
       let cLive = 0;
-      for (const bs of c.sessions) {
+      for (const bs of getEffectiveBoundSessions(c, liveSessions)) {
         const live = liveSessions[boundSessionKey(bs)];
         if (!live || !live.hostOnline) continue;
-        if (live.attentionReason === "permission") subtreePerm += 1;
+        if (live.attentionReason === "permission" || Boolean(live.pendingPermissionId)) subtreePerm += 1;
         if (isSessionActive(live)) {
           subtreeRunning += 1;
           if (live.status === "running" || live.status === "initializing") cLive += liveSessionTurnMs(live, nowMs);
@@ -434,7 +500,11 @@ export function evaluateGoalRadar(
     const taskAttention = getTaskAttention(g);
 
     if (info.ownPerm > 0) {
-      const permBound = g.sessions.find((bs) => liveSessions[boundSessionKey(bs)]?.attentionReason === "permission");
+      const ownSessions = getEffectiveBoundSessions(g, liveSessions);
+      const permBound = ownSessions.find((bs) => {
+        const live = liveSessions[boundSessionKey(bs)];
+        return Boolean(live?.hostOnline && (live.attentionReason === "permission" || live.pendingPermissionId));
+      });
       const permLive = permBound ? liveSessions[boundSessionKey(permBound)] : undefined;
       info.level = "blocker";
       info.verdictText = "需决策 · 等待审批";
@@ -451,7 +521,10 @@ export function evaluateGoalRadar(
         why,
       };
     } else if (g.status === "in_review") {
-      const primary = g.sessions[0];
+      const primary =
+        g.sessions.find((s) => s.role === "primary") ??
+        g.sessions.find((s) => s.role !== "subagent") ??
+        g.sessions[0];
       const why = g.recovery.pendingCheck?.summary || "会话已提交阶段成果，等待人工验收确认完成或打回继续";
       info.level = "blocker";
       info.verdictText = "需决策 · 待人审";

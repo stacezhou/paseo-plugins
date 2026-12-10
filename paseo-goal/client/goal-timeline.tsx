@@ -75,7 +75,7 @@ export function formatActivitySummary(event: GoalActivityEvent): string {
     case "kr_changed":
       return event.summary;
     case "session_bound":
-      return `绑定会话「${event.sessionTitle}」`;
+      return event.role === "subagent" ? `自动绑定子会话「${event.sessionTitle}」` : `绑定会话「${event.sessionTitle}」`;
     case "session_unbound":
       return `解绑会话「${event.sessionTitle}」`;
     case "recovery_event":

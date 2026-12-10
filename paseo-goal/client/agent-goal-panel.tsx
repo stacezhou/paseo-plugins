@@ -2,7 +2,7 @@ import { useMemo, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import type { PluginAgentPanelProps } from "@getpaseo/plugin/client";
 import { Icon, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
-import { boundSessionKey, evaluateGoalRadar, formatDuration, makeSessionKey } from "../shared/health";
+import { boundSessionKey, evaluateGoalRadar, formatDuration, getEffectiveBoundSessions, makeSessionKey } from "../shared/health";
 import { computationSummary, isSessionActive } from "../shared/computation";
 import { useGoalTracker, useLiveClock } from "./goal-store";
 import { ActionBtn, LiveDot, MONO_FONT, PaceBar, StatusRing } from "./primitives";
@@ -34,16 +34,16 @@ export function AgentGoalPanel({ agentId, host, theme, onOpenGoal }: AgentGoalPa
   const radar = useMemo(() => evaluateGoalRadar(goals, liveSessions, nowMs), [goals, liveSessions, nowMs]);
 
   const boundGoals = useMemo(
-    () => goals.filter((g) => !g.archivedAt && g.sessions.some((s) => boundSessionKey(s) === myKey)),
-    [goals, myKey],
+    () => goals.filter((g) => !g.archivedAt && getEffectiveBoundSessions(g, liveSessions).some((s) => boundSessionKey(s) === myKey)),
+    [goals, liveSessions, myKey],
   );
 
   const unboundGoals = useMemo(() => {
     const q = search.trim().toLowerCase();
     return goals
-      .filter((g) => !g.archivedAt && g.status !== "done" && !g.sessions.some((s) => boundSessionKey(s) === myKey))
+      .filter((g) => !g.archivedAt && g.status !== "done" && !getEffectiveBoundSessions(g, liveSessions).some((s) => boundSessionKey(s) === myKey))
       .filter((g) => !q || g.title.toLowerCase().includes(q));
-  }, [goals, myKey, search]);
+  }, [goals, liveSessions, myKey, search]);
 
   const createAndBind = async () => {
     const title = newTitle.trim();

@@ -251,86 +251,263 @@ describe("GoalTrackerEngine + Health Radar + Cross-Host Handoff + Recovery", () 
     assert.deepEqual(afterRemove.find((g) => g.id === "ui")?.dependencies, []);
   });
 
-  it("auto-adapts cross-host Paseo handoff into nested sub-goals with sequential dependencies & idempotency", async () => {
+  it("binds all existing and future subagents (including multi-level & cross-host) to the parent issue and keeps overall state active while any subagent runs", async () => {
     let clock = Date.parse("2026-12-07T09:00:00.000Z");
     const store = new MemoryGoalStore();
-    const { fleet } = createFakeFleet();
+    const { fleet: baseFleet, sentPrompts, metadataWrites } = createFakeFleet();
+    let syncedLiveSessions: Record<string, any> = {
+      "srv-mac:ag-parent": {
+        key: "srv-mac:ag-parent",
+        serverId: "srv-mac",
+        hostLabel: "MacBook",
+        hostOnline: true,
+        agentId: "ag-parent",
+        workspaceId: "ws-1",
+        workspaceName: "主工作区",
+        workspaceTitle: "跨主机模型评测",
+        agentTitle: "Orchestrator",
+        branch: "main",
+        title: "跨主机模型评测",
+        provider: "claude",
+        status: "idle",
+        requiresAttention: false,
+        attentionReason: null,
+        pendingPermissionId: null,
+        pendingPermissionTitle: null,
+        turnStartedAt: null,
+        lastActivityAt: "2026-12-07T09:00:00.000Z",
+        lastUserMessage: null,
+        lastUserMessageAt: null,
+        lastSummary: null,
+        parentSessionKey: null,
+        background: false,
+      },
+      "srv-gpu:ag-gpu-1": {
+        key: "srv-gpu:ag-gpu-1",
+        serverId: "srv-gpu",
+        hostLabel: "Linux-GPU",
+        hostOnline: true,
+        agentId: "ag-gpu-1",
+        workspaceId: "ws-gpu",
+        workspaceName: "GPU",
+        workspaceTitle: null,
+        agentTitle: "在 GPU 跑基准测试",
+        branch: "exp/bench",
+        title: "在 GPU 跑基准测试",
+        provider: "codex",
+        status: "running",
+        requiresAttention: false,
+        attentionReason: null,
+        pendingPermissionId: null,
+        pendingPermissionTitle: null,
+        turnStartedAt: "2026-12-07T09:00:00.000Z",
+        lastActivityAt: "2026-12-07T09:00:00.000Z",
+        lastUserMessage: null,
+        lastUserMessageAt: null,
+        lastSummary: null,
+        parentSessionKey: "srv-mac:ag-parent",
+        background: false,
+      },
+      "srv-gpu:ag-gpu-nested": {
+        key: "srv-gpu:ag-gpu-nested",
+        serverId: "srv-gpu",
+        hostLabel: "Linux-GPU",
+        hostOnline: true,
+        agentId: "ag-gpu-nested",
+        workspaceId: "ws-gpu",
+        workspaceName: "GPU",
+        workspaceTitle: null,
+        agentTitle: "二级子代理采集指标",
+        branch: "exp/bench",
+        title: "二级子代理采集指标",
+        provider: "codex",
+        status: "idle",
+        requiresAttention: false,
+        attentionReason: null,
+        pendingPermissionId: null,
+        pendingPermissionTitle: null,
+        turnStartedAt: null,
+        lastActivityAt: "2026-12-07T09:00:00.000Z",
+        lastUserMessage: null,
+        lastUserMessageAt: null,
+        lastSummary: null,
+        parentSessionKey: "srv-gpu:ag-gpu-1",
+        background: false,
+      },
+      "srv-mac:ag-bg": {
+        key: "srv-mac:ag-bg",
+        serverId: "srv-mac",
+        hostLabel: "MacBook",
+        hostOnline: true,
+        agentId: "ag-bg",
+        workspaceId: "ws-1",
+        workspaceName: "主工作区",
+        workspaceTitle: null,
+        agentTitle: "internal helper",
+        branch: "main",
+        title: "internal helper",
+        provider: "codex",
+        status: "running",
+        requiresAttention: false,
+        attentionReason: null,
+        pendingPermissionId: null,
+        pendingPermissionTitle: null,
+        turnStartedAt: "2026-12-07T09:00:00.000Z",
+        lastActivityAt: "2026-12-07T09:00:00.000Z",
+        lastUserMessage: null,
+        lastUserMessageAt: null,
+        lastSummary: null,
+        parentSessionKey: "srv-mac:ag-parent",
+        background: true,
+      },
+    };
+    const fleet = Object.assign({}, baseFleet, {
+      syncAllHosts: async () => ({
+        selfHost: { serverId: "srv-mac", label: "MacBook" },
+        hosts: [
+          { serverId: "srv-mac", label: "MacBook", self: true, status: "online" as const },
+          { serverId: "srv-gpu", label: "Linux-GPU", self: false, status: "online" as const },
+        ],
+        discovered: [],
+        liveSessions: syncedLiveSessions,
+      }),
+    }) as unknown as FleetBridge;
+    const { notifier, notifications } = createFakeNotifier();
     const tracker = new GoalTrackerEngine({
       store,
       fleet,
+      notifier,
       now: () => new Date(clock),
-      sequentialHandoffGapMs: 5_000,
     });
     await tracker.initialize();
+    try {
+      await tracker.syncFleet();
+      await tracker.saveGoal({
+        id: "g-root",
+        title: "跨主机模型评测",
+        description: "",
+        status: "todo",
+        dueAt: "2026-12-10",
+        recoveryMode: "auto_continue",
+      });
 
-    await tracker.saveGoal({ id: "g-root", title: "跨主机模型评测", description: "", status: "in_progress", dueAt: "2026-12-10" });
-    await tracker.bindSession({ goalId: "g-root", serverId: "srv-mac", agentId: "ag-parent", title: "Orchestrator" });
+      // Cross-host parent key resolution from Paseo native labels
+      const parentKey = extractParentSessionKey("srv-gpu", null, {
+        "paseo.parent-server-id": "srv-mac",
+        "paseo.parent-agent-id": "ag-parent",
+      });
+      assert.equal(parentKey, "srv-mac:ag-parent");
 
-    // Cross-host parent key resolution from Paseo native labels
-    const parentKey = extractParentSessionKey("srv-gpu", null, {
-      "paseo.parent-server-id": "srv-mac",
-      "paseo.parent-agent-id": "ag-parent",
-    });
-    assert.equal(parentKey, "srv-mac:ag-parent");
+      // 1. Binding the parent immediately binds existing descendant subagents (excluding background helpers)
+      //    and marks the issue in_progress because a subagent is already running!
+      const boundSnap = await tracker.bindSession({
+        goalId: "g-root",
+        serverId: "srv-mac",
+        agentId: "ag-parent",
+        title: "Orchestrator",
+      });
+      assert.equal(boundSnap.goals.length, 1, "subagents bind to the same issue instead of creating extra sub-goals");
+      const g = boundSnap.goals[0];
+      assert.equal(g.status, "in_progress");
+      assert.deepEqual(
+        g.sessions.map((s) => `${s.serverId}:${s.agentId}:${s.role}`),
+        [
+          "srv-mac:ag-parent:primary",
+          "srv-gpu:ag-gpu-1:subagent",
+          "srv-gpu:ag-gpu-nested:subagent",
+        ],
+      );
+      assert.ok(metadataWrites.some((m) => m.agentId === "ag-gpu-1" && m.goalId === "g-root"));
+      assert.ok(metadataWrites.some((m) => m.agentId === "ag-gpu-nested" && m.goalId === "g-root"));
 
-    // 1st handoff to remote GPU host -> creates sub-goal #1
-    const sub1 = await tracker.handleHandoffDiscovered({
-      serverId: "srv-gpu",
-      hostLabel: "Linux-GPU",
-      agentId: "ag-gpu-1",
-      title: "在 GPU 跑基准测试",
-      provider: "codex",
-      parentSessionKey: parentKey,
-      background: false,
-    });
-    assert.ok(sub1);
-    assert.equal(sub1.parentId, "g-root");
-    assert.equal(sub1.dueAt, "2026-12-10");
-    assert.equal(sub1.sessions[0].serverId, "srv-gpu");
-    assert.equal(sub1.sessions[0].role, "handoff");
+      // Overall health radar sees the issue as active even though the parent is idle
+      const radar1 = evaluateGoalRadar(boundSnap.goals, boundSnap.liveSessions, clock);
+      assert.equal(radar1.get("g-root")?.ownRunning, 1);
+      assert.equal(radar1.get("g-root")?.level, "on_track");
 
-    // Duplicate discovery is idempotent
-    const dup = await tracker.handleHandoffDiscovered({
-      serverId: "srv-gpu",
-      agentId: "ag-gpu-1",
-      title: "在 GPU 跑基准测试",
-      parentSessionKey: parentKey,
-    });
-    assert.equal(dup, null);
+      // 2. Parent starts and finishes a turn while subagent is still active -> NO unfinished check, NO auto_continue, NO notification
+      await tracker.onTurnBefore({ serverId: "srv-mac", id: "ag-parent" });
+      clock += 5_000;
+      await tracker.onTurnAfter({ serverId: "srv-mac", id: "ag-parent" }, "completed", "已派发子代理，等待结果");
+      assert.equal(tracker.snapshot().goals[0].recovery.pendingCheck, null);
+      assert.equal(sentPrompts.length, 0);
+      assert.equal(notifications.length, 0);
 
-    // Parallel handoff within 2s -> sibling WITHOUT fake dependency
-    clock += 2_000;
-    const subParallel = await tracker.handleHandoffDiscovered({
-      serverId: "srv-gpu",
-      agentId: "ag-gpu-2",
-      title: "并行拉取数据集",
-      provider: "codex",
-      parentSessionKey: parentKey,
-    });
-    assert.ok(subParallel);
-    assert.deepEqual(subParallel.dependencies, []);
+      // 3. Newly spawned subagent is automatically bound to the same issue (idempotent, background ignored)
+      const affected = await tracker.handleSubagentDiscovered({
+        serverId: "srv-mac",
+        hostLabel: "MacBook",
+        agentId: "ag-mac-3",
+        title: "汇总评测报告",
+        provider: "claude",
+        parentSessionKey: "srv-mac:ag-parent",
+        background: false,
+      });
+      assert.equal(affected.length, 1);
+      assert.equal(affected[0].id, "g-root");
+      assert.equal(tracker.snapshot().goals.length, 1);
+      assert.ok(tracker.snapshot().goals[0].sessions.some((s) => s.agentId === "ag-mac-3" && s.role === "subagent"));
+      assert.deepEqual(
+        await tracker.handleSubagentDiscovered({
+          serverId: "srv-mac",
+          agentId: "ag-mac-3",
+          title: "汇总评测报告",
+          parentSessionKey: "srv-mac:ag-parent",
+        }),
+        [],
+      );
+      assert.deepEqual(
+        await tracker.handleSubagentDiscovered({
+          serverId: "srv-mac",
+          agentId: "ag-bg-2",
+          title: "internal helper",
+          parentSessionKey: "srv-mac:ag-parent",
+          background: true,
+        }),
+        [],
+      );
 
-    // Sequential handoff 10s later -> automatically depends on prior unfinished handoff sibling!
-    clock += 10_000;
-    const subSeq = await tracker.handleHandoffDiscovered({
-      serverId: "srv-mac",
-      agentId: "ag-mac-3",
-      title: "汇总评测报告",
-      provider: "claude",
-      parentSessionKey: parentKey,
-    });
-    assert.ok(subSeq);
-    assert.deepEqual(subSeq.dependencies, [subParallel.id]);
+      // 4. Subagent finishing its turn or archiving while parent is alive does NOT spam unfinished/closed or auto-continue subagent
+      await tracker.onTurnBefore({ serverId: "srv-mac", id: "ag-mac-3", parentSessionKey: "srv-mac:ag-parent" });
+      clock += 5_000;
+      await tracker.onTurnAfter({ serverId: "srv-gpu", id: "ag-gpu-1" }, "completed", "GPU 基准完成");
+      assert.equal(tracker.snapshot().goals[0].recovery.pendingCheck, null);
+      assert.equal(sentPrompts.length, 0);
+      clock += 5_000;
+      await tracker.onTurnAfter({ serverId: "srv-mac", id: "ag-mac-3" }, "completed", "汇总完成");
+      await tracker.onSessionClosed("srv-mac", "ag-mac-3", true);
+      assert.equal(tracker.snapshot().goals[0].recovery.pendingCheck, null);
+      assert.equal(sentPrompts.length, 0);
+      assert.equal(notifications.length, 0);
 
-    // Background internal helpers are ignored
-    const bg = await tracker.handleHandoffDiscovered({
-      serverId: "srv-mac",
-      agentId: "ag-bg",
-      title: "internal helper",
-      parentSessionKey: parentKey,
-      background: true,
-    });
-    assert.equal(bg, null);
+      // 5. Subagent permission request surfaces as blocker targeting the subagent
+      await tracker.onPermissionBefore("srv-gpu", "ag-gpu-nested", "perm-sub-1", "Run benchmark script");
+      const permSnap = tracker.snapshot();
+      const radarPerm = evaluateGoalRadar(permSnap.goals, permSnap.liveSessions, clock);
+      assert.equal(radarPerm.get("g-root")?.level, "blocker");
+      assert.equal(radarPerm.get("g-root")?.decision?.kind, "approval");
+      assert.equal(radarPerm.get("g-root")?.decision?.agentId, "ag-gpu-nested");
+      await tracker.onPermissionAfter("srv-gpu", "ag-gpu-nested");
+
+      // 6. Explicitly unbinding a subagent records opt-out (and cascades its nested children) so syncFleet does not re-bind it
+      await tracker.unbindSession("g-root", "ag-gpu-1", "srv-gpu");
+      assert.equal(tracker.snapshot().goals[0].sessions.some((s) => s.agentId === "ag-gpu-1"), false);
+      assert.equal(tracker.snapshot().goals[0].sessions.some((s) => s.agentId === "ag-gpu-nested"), false);
+      assert.ok(tracker.snapshot().goals[0].excludedSessions.includes("srv-gpu:ag-gpu-1"));
+      await tracker.syncFleet();
+      assert.equal(tracker.snapshot().goals[0].sessions.some((s) => s.agentId === "ag-gpu-1"), false);
+      assert.equal(tracker.snapshot().goals[0].sessions.some((s) => s.agentId === "ag-gpu-nested"), false);
+
+      // 7. Unbinding parent cascades to remaining auto-bound subagents while keeping manually bound primary sessions
+      await tracker.bindSession({ goalId: "g-root", serverId: "srv-mac", agentId: "ag-manual", title: "Manual", role: "primary" });
+      await tracker.unbindSession("g-root", "ag-parent", "srv-mac");
+      assert.deepEqual(
+        tracker.snapshot().goals[0].sessions.map((s) => s.agentId),
+        ["ag-manual"],
+      );
+    } finally {
+      await tracker.dispose();
+    }
   });
 
   it("handles unfinished session auto-recovery with circuit breaker and human notifications", async () => {

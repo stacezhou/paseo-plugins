@@ -9,6 +9,7 @@ import {
   filterBindableSessions,
   getDisplayedIssueIds,
   getGoalOpenAttentions,
+  pickPrimarySessions,
   resolveInitialView,
   resolveViewportMode,
   stripMarkdownPreview,
@@ -325,5 +326,94 @@ describe("linear-view-model", () => {
       filterBindableSessions(live, bound, "gpu-node").map((s) => s.key),
       ["h2:a2"],
     );
+  });
+
+  it("treats active descendant subagents as active overall in pickPrimarySessions, radar, and inbox", () => {
+    const goal = makeGoal({
+      id: "g-sub",
+      identifier: "G-9",
+      title: "Subagent active test",
+      status: "in_progress",
+      sessions: [
+        { serverId: "srv-a", agentId: "ag-parent", hostLabel: "MacBook", role: "primary", boundAt: "2026-12-08T00:00:00.000Z" },
+      ],
+      recovery: {
+        mode: "retry_errors",
+        maxAttempts: 2,
+        attempts: 0,
+        lastAttemptAt: null,
+        pendingCheck: {
+          reason: "session_completed_unfinished",
+          sessionKey: "srv-a:ag-parent",
+          sessionTitle: "Parent",
+          summary: "父会话暂停等待子代理",
+          at: "2026-12-08T00:50:00.000Z",
+        },
+      },
+    });
+    const live = {
+      "srv-a:ag-parent": makeLive({ serverId: "srv-a", agentId: "ag-parent", title: "Parent", status: "idle" }),
+      "srv-b:ag-sub": makeLive({
+        serverId: "srv-b",
+        agentId: "ag-sub",
+        hostLabel: "GPU",
+        title: "Subagent Worker",
+        status: "running",
+        parentSessionKey: "srv-a:ag-parent",
+      }),
+      "srv-b:ag-sub-excluded": makeLive({
+        serverId: "srv-b",
+        agentId: "ag-sub-excluded",
+        title: "Excluded Sub",
+        status: "running",
+        parentSessionKey: "srv-a:ag-parent",
+      }),
+    };
+    goal.excludedSessions = ["srv-b:ag-sub-excluded"];
+
+    // Whole-goal pickPrimarySessions surfaces running subagent first while respecting excludedSessions
+    const sessions = pickPrimarySessions(goal, live);
+    assert.deepEqual(
+      sessions.map((s) => `${s.bound.agentId}:${s.status}:${s.bound.role}`),
+      ["ag-sub:running:subagent", "ag-parent:idle:primary"],
+    );
+
+    // Per-session lookup (includeLiveSubagents: false) reflects only the parent's own idle status
+    const parentOnly = pickPrimarySessions(goal, live, { includeLiveSubagents: false });
+    assert.deepEqual(
+      parentOnly.map((s) => `${s.bound.agentId}:${s.status}`),
+      ["ag-parent:idle"],
+    );
+
+    // Health radar and Inbox both suppress session_stopped while subagent is active
+    const radar = evaluateGoalRadar([goal], live, Date.parse("2026-12-08T01:00:00.000Z"));
+    assert.equal(radar.get("g-sub")?.ownRunning, 1);
+    assert.equal(radar.get("g-sub")?.level, "on_track");
+    assert.deepEqual(getGoalOpenAttentions(goal, live, radar), []);
+    assert.deepEqual(getGoalOpenAttentions(goal, live), []);
+
+    // When subagent requests permission, Inbox surfaces it with subagent's target IDs
+    const permLive = {
+      ...live,
+      "srv-b:ag-sub": makeLive({
+        serverId: "srv-b",
+        agentId: "ag-sub",
+        title: "Subagent Worker",
+        status: "running",
+        attentionReason: "permission",
+        pendingPermissionId: "perm-99",
+        pendingPermissionTitle: "Execute build",
+        parentSessionKey: "srv-a:ag-parent",
+      }),
+    };
+    const permInbox = getGoalOpenAttentions(goal, permLive);
+    assert.equal(permInbox.length, 1);
+    assert.equal(permInbox[0].kind, "permission");
+    assert.equal(permInbox[0].source, "live");
+    if (permInbox[0].source === "live") {
+      assert.equal(permInbox[0].serverId, "srv-b");
+      assert.equal(permInbox[0].agentId, "ag-sub");
+      assert.equal(permInbox[0].requestId, "perm-99");
+    }
   });
 });

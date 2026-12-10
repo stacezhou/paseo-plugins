@@ -235,4 +235,69 @@ describe("FleetBridge session metadata sync", () => {
     assert.equal(second.liveSessions["mac_pro:ag_renamed"].title, "在线链路回归验证");
     assert.equal(second.liveSessions["mac_pro:ag_renamed"].workspaceTitle, "在线链路回归验证");
   });
+
+  it("keeps subagent titles distinct and does not count subagents toward parent workspace ambiguity", async () => {
+    const mockPaseo = {
+      hosts: {
+        list: async () => ({
+          self: { serverId: "mac_pro", label: "MacBook Pro" },
+          hosts: [],
+        }),
+      },
+      workspaces: {
+        list: async () => ({
+          entries: [
+            { id: "ws_1", title: "重构目标引擎", name: "paseo-plugins", projectDisplayName: "paseo-plugins", gitRuntime: { currentBranch: "main" } },
+          ],
+        }),
+      },
+      agents: {
+        list: async () => ({
+          entries: [
+            {
+              agent: {
+                id: "ag_parent",
+                workspaceId: "ws_1",
+                title: "初始很长的提示词",
+                provider: "claude",
+                status: "idle",
+                updatedAt: "2026-12-10T11:00:00Z",
+                lastUserMessageAt: null,
+                background: false,
+                pendingPermissions: [],
+                labels: {},
+                metadata: {},
+              },
+            },
+            {
+              agent: {
+                id: "ag_sub",
+                workspaceId: "ws_1",
+                title: "调研子代理行为",
+                provider: "codex",
+                status: "running",
+                updatedAt: "2026-12-10T11:01:00Z",
+                lastUserMessageAt: null,
+                background: false,
+                pendingPermissions: [],
+                labels: { "paseo.parent-agent-id": "ag_parent" },
+                metadata: {},
+              },
+            },
+          ],
+        }),
+        ref: () => ({
+          timeline: {
+            refetch: async () => ({ entries: [] }),
+          },
+        }),
+      },
+    } as unknown as PaseoApi;
+
+    const bridge = new FleetBridge();
+    const res = await bridge.syncAllHosts(mockPaseo);
+    assert.equal(res.liveSessions["mac_pro:ag_parent"].title, "重构目标引擎");
+    assert.equal(res.liveSessions["mac_pro:ag_sub"].title, "调研子代理行为");
+    assert.equal(res.liveSessions["mac_pro:ag_sub"].parentSessionKey, "mac_pro:ag_parent");
+  });
 });

@@ -18,6 +18,7 @@ import {
   getChildren,
   getDescendants,
   getDownstream,
+  getEffectiveBoundSessions,
   wouldCreateDepCycle,
   type GoalHealth,
 } from "../shared/health";
@@ -312,8 +313,8 @@ export function GoalDetail({
   );
 
   const availableSessions = useMemo(
-    () => filterBindableSessions(liveSessions, goal.sessions, sessionSearch),
-    [liveSessions, goal.sessions, sessionSearch],
+    () => filterBindableSessions(liveSessions, getEffectiveBoundSessions(goal, liveSessions), sessionSearch),
+    [liveSessions, goal, sessionSearch],
   );
 
   const onlineHosts = useMemo(() => hosts.filter((h) => h.self || h.status === "online"), [hosts]);
@@ -680,10 +681,10 @@ export function GoalDetail({
                   <Text numberOfLines={1} style={{ fontSize: 12.5, fontWeight: "500", color: colors.foreground, flexShrink: 1 }}>
                     {item.title}
                   </Text>
-                  {resolvedSessions.length > 1 ? (
+                  {resolvedSessions.length > 1 || s.role === "subagent" ? (
                     <View style={{ paddingHorizontal: 5, paddingVertical: 1, borderRadius: 4, backgroundColor: palette.elevated }}>
                       <Text style={{ fontSize: 10, fontWeight: "600", color: colors.foregroundMuted }}>
-                        {s.role === "helper" ? "协助" : "主"}
+                        {s.role === "subagent" ? "子" : s.role === "helper" ? "协助" : s.role === "handoff" ? "交接" : "主"}
                       </Text>
                     </View>
                   ) : null}
@@ -694,6 +695,7 @@ export function GoalDetail({
                     goal={{ ...goal, sessions: [s] }}
                     liveSessions={liveSessions}
                     compact
+                    includeLiveSubagents={false}
                     colors={colors}
                     palette={palette}
                     onPress={onOpenSession ? () => onOpenSession(s.serverId, s.agentId) : undefined}

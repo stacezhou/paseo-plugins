@@ -161,6 +161,7 @@ export function WorkingCapsule({
   colors,
   palette,
   compact = false,
+  includeLiveSubagents = true,
   onPress,
 }: {
   goal: Goal;
@@ -168,9 +169,10 @@ export function WorkingCapsule({
   colors: Colors;
   palette: GoalPalette;
   compact?: boolean;
+  includeLiveSubagents?: boolean;
   onPress?: () => void;
 }) {
-  const sessions = pickPrimarySessions(goal, liveSessions);
+  const sessions = pickPrimarySessions(goal, liveSessions, { includeLiveSubagents });
   if (sessions.length === 0) return null;
   const primary = sessions[0];
 

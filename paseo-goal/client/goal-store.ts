@@ -125,7 +125,7 @@ export function useGoalTracker() {
         workspaceName?: string | null;
         title?: string;
         provider?: string;
-        role?: "primary" | "handoff" | "helper";
+        role?: "primary" | "handoff" | "helper" | "subagent";
       }) => run(() => rpcBindSession(input).then(apply)),
       [rpcBindSession, run, apply],
     ),

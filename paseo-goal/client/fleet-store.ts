@@ -74,7 +74,12 @@ export function scopeSnapshot(hostId: string, snapshot: TrackerSnapshot): Tracke
       id: goalKey(hostId, g.id),
       parentId: g.parentId ? goalKey(hostId, g.parentId) : null,
       dependencies: g.dependencies.map((id) => goalKey(hostId, id)),
-      sessions: g.sessions.map((s) => ({ ...s, serverId: sessionHost(s.serverId) })),
+      sessions: g.sessions.map((s) => ({
+        ...s,
+        serverId: sessionHost(s.serverId),
+        ...(s.parentSessionKey ? { parentSessionKey: sessionKey(s.parentSessionKey) } : {}),
+      })),
+      excludedSessions: (g.excludedSessions ?? []).map(sessionKey),
       tasks: g.tasks.map((task) => ({ ...task, serverId: sessionHost(task.serverId) })),
       openAttentions: (g.openAttentions ?? []).map((item) => ({ ...item, author: scopeActor(hostId, item.author) })),
       origin: {

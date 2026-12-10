@@ -22,6 +22,20 @@ export function registerTrackerHooks(
       if (!tracker) return;
 
       const selfId = tracker.getSelfHostId();
+      const openParentKey = extractParentSessionKey(selfId, null, request.labels as Record<string, string>);
+      if (openParentKey && !request.background) {
+        await tracker.handleSubagentDiscovered({
+          serverId: selfId,
+          hostLabel: tracker.getSelfHostLabel(),
+          agentId: request.agentId,
+          workspaceId: request.workspaceId,
+          title: request.title,
+          provider: request.provider,
+          parentSessionKey: openParentKey,
+          background: request.background,
+          status: request.purpose === "history" ? "idle" : "initializing",
+        });
+      }
       const boundGoals = tracker.findGoalsForSession(selfId, request.agentId);
       const sessionActor = {
         kind: "agent" as const,
@@ -236,7 +250,7 @@ The tracker consumes reports while this session is idle. Task completion does no
       const selfId = tracker.getSelfHostId();
       const parentSessionKey = extractParentSessionKey(selfId, agent.parentAgentId, undefined);
       if (parentSessionKey && !agent.background) {
-        await tracker.handleHandoffDiscovered({
+        await tracker.handleSubagentDiscovered({
           serverId: selfId,
           hostLabel: tracker.getSelfHostLabel(),
           agentId: agent.id,
@@ -245,7 +259,6 @@ The tracker consumes reports while this session is idle. Task completion does no
           provider: agent.provider,
           parentSessionKey,
           background: agent.background,
-          metadata: (agent.metadata ?? {}) as Record<string, unknown>,
         });
       }
       void tracker.syncFleet(context.paseo).catch(() => undefined);
@@ -258,12 +271,15 @@ The tracker consumes reports while this session is idle. Task completion does no
       const tracker = await options.getTracker();
       if (!tracker) return;
       const selfId = tracker.getSelfHostId();
+      const parentSessionKey = extractParentSessionKey(selfId, agent.parentAgentId, undefined);
       await tracker.onTurnBefore({
         serverId: selfId,
         id: agent.id,
         workspaceId: agent.workspaceId,
         title: agent.title,
         provider: agent.provider,
+        parentSessionKey,
+        background: agent.background,
       });
       void options.fleet
         .fetchLastUserMessage(selfId, agent.id)
@@ -280,6 +296,7 @@ The tracker consumes reports while this session is idle. Task completion does no
       const tracker = await options.getTracker();
       if (!tracker) return;
       const selfId = tracker.getSelfHostId();
+      const parentSessionKey = extractParentSessionKey(selfId, agent.parentAgentId, undefined);
       const bound = tracker.findGoalsForSession(selfId, agent.id);
       const summary =
         bound.length > 0 && outcome.kind !== "canceled"
@@ -292,6 +309,8 @@ The tracker consumes reports while this session is idle. Task completion does no
           workspaceId: agent.workspaceId,
           title: agent.title,
           provider: agent.provider,
+          parentSessionKey,
+          background: agent.background,
         },
         outcome.kind,
         summary,
@@ -315,11 +334,16 @@ The tracker consumes reports while this session is idle. Task completion does no
       }
       const tracker = await options.getTracker();
       if (!tracker) return;
+      const selfId = tracker.getSelfHostId();
       await tracker.onPermissionBefore(
-        tracker.getSelfHostId(),
+        selfId,
         agent.id,
         request.id,
         typeof (request as { title?: unknown }).title === "string" ? (request as { title: string }).title : undefined,
+        {
+          parentSessionKey: extractParentSessionKey(selfId, agent.parentAgentId, undefined),
+          background: agent.background,
+        },
       );
     }),
   );

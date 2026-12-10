@@ -1,7 +1,7 @@
 import type { PluginWorkspaceRowBadgeItemProps } from "@getpaseo/plugin/client";
 import { WorkspaceRowBadge } from "@getpaseo/plugin/client/ui";
-import { boundSessionKey } from "../shared/health";
-import { getTaskAttention, isSessionActive } from "../shared/computation";
+import { boundSessionKey, getEffectiveBoundSessions, hasActiveGoalSession } from "../shared/health";
+import { getTaskAttention } from "../shared/computation";
 import { useSharedTrackerSnapshot } from "./goal-store";
 
 export function GoalWorkspaceBadge({ workspaceId, host }: PluginWorkspaceRowBadgeItemProps) {
@@ -13,7 +13,7 @@ export function GoalWorkspaceBadge({ workspaceId, host }: PluginWorkspaceRowBadg
     (g) =>
       !g.archivedAt &&
       g.status !== "done" &&
-      g.sessions.some((s) => {
+      getEffectiveBoundSessions(g, snapshot.liveSessions).some((s) => {
         const live = snapshot.liveSessions[boundSessionKey(s)];
         const sameHost = !hostId || s.serverId === hostId || s.serverId === "local";
         return sameHost && (s.workspaceId === workspaceId || live?.workspaceId === workspaceId);
@@ -22,23 +22,27 @@ export function GoalWorkspaceBadge({ workspaceId, host }: PluginWorkspaceRowBadg
   if (matched.length === 0) return null;
 
   const hasPermission = matched.some((g) =>
-    g.sessions.some((s) => snapshot.liveSessions[boundSessionKey(s)]?.attentionReason === "permission"),
+    getEffectiveBoundSessions(g, snapshot.liveSessions).some((s) => {
+      const live = snapshot.liveSessions[boundSessionKey(s)];
+      return Boolean(live?.hostOnline && (live.attentionReason === "permission" || live.pendingPermissionId));
+    }),
   );
   if (hasPermission) {
     return <WorkspaceRowBadge icon="AlertTriangle" accessibilityLabel="目标待审批" tone="warning" />;
   }
 
-  const hasReview = matched.some((g) => g.status === "in_review" || Boolean(g.recovery.pendingCheck) || Boolean(getTaskAttention(g)));
+  const hasReview = matched.some(
+    (g) =>
+      g.status === "in_review" ||
+      Boolean(getTaskAttention(g)) ||
+      (Boolean(g.recovery.pendingCheck) && !hasActiveGoalSession(g, snapshot.liveSessions)),
+  );
   if (hasReview) {
     return <WorkspaceRowBadge icon="AlertCircle" accessibilityLabel="目标待决策" tone="warning" />;
   }
 
-  const hasRunning = matched.some((g) =>
-    g.sessions.some((s) => {
-      const live = snapshot.liveSessions[boundSessionKey(s)];
-      return isSessionActive(live);
-    }),
-  );
+  const hasRunning = matched.some((g) => hasActiveGoalSession(g, snapshot.liveSessions));
+
   if (hasRunning) {
     return <WorkspaceRowBadge icon="Target" accessibilityLabel="目标推进中" tone="success" />;
   }

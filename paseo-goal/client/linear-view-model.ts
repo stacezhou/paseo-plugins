@@ -7,7 +7,7 @@ import type {
   LiveSession,
   TimelineActor,
 } from "../shared/contracts.ts";
-import { boundSessionKey, type GoalHealth } from "../shared/health.ts";
+import { boundSessionKey, getEffectiveBoundSessions, hasActiveGoalSession, type GoalHealth } from "../shared/health.ts";
 
 export const LINEAR_STATUS_ORDER: readonly GoalStatus[] = ["in_review", "in_progress", "todo", "done"];
 
@@ -148,8 +148,12 @@ export function resolveSessionStatus(live: LiveSession | undefined): SessionDisp
 export function pickPrimarySessions(
   goal: Goal,
   liveSessions: Readonly<Record<string, LiveSession>>,
+  options: { includeLiveSubagents?: boolean } = {},
 ): ResolvedSessionItem[] {
-  return goal.sessions
+  const sessions =
+    options.includeLiveSubagents === false ? goal.sessions : getEffectiveBoundSessions(goal, liveSessions);
+  const roleRank = (role: BoundSession["role"]) => (role === "primary" ? 0 : role === "subagent" ? 2 : 1);
+  return sessions
     .map((bs) => {
       const live = liveSessions[boundSessionKey(bs)];
       const status = resolveSessionStatus(live);
@@ -164,7 +168,7 @@ export function pickPrimarySessions(
         summary: live?.pendingPermissionTitle || live?.lastSummary || null,
       };
     })
-    .sort((a, b) => SESSION_PRIORITY[a.status] - SESSION_PRIORITY[b.status]);
+    .sort((a, b) => SESSION_PRIORITY[a.status] - SESSION_PRIORITY[b.status] || roleRank(a.bound.role) - roleRank(b.bound.role));
 }
 
 export function getGoalOpenAttentions(
@@ -192,8 +196,9 @@ export function getGoalOpenAttentions(
   }
 
   if (goal.status !== "done") {
+    const effectiveSessions = getEffectiveBoundSessions(goal, liveSessions);
     if (!coveredKinds.has("permission")) {
-      const permBound = goal.sessions.find((bs) => {
+      const permBound = effectiveSessions.find((bs) => {
         const live = liveSessions[boundSessionKey(bs)];
         return Boolean(live?.hostOnline && (live.attentionReason === "permission" || live.pendingPermissionId));
       });
@@ -224,7 +229,10 @@ export function getGoalOpenAttentions(
     }
 
     if (!coveredKinds.has("review") && goal.status === "in_review") {
-      const primary = goal.sessions[0];
+      const primary =
+        goal.sessions.find((s) => s.role === "primary") ??
+        goal.sessions.find((s) => s.role !== "subagent") ??
+        goal.sessions[0];
       const primaryLive = primary ? liveSessions[boundSessionKey(primary)] : undefined;
       coveredKinds.add("review");
       items.push({
@@ -275,7 +283,7 @@ export function getGoalOpenAttentions(
           agentId: taskAttention.agentId,
           taskId: taskAttention.id,
         });
-      } else if (goal.recovery.pendingCheck && (info ? info.ownRunning === 0 : true)) {
+      } else if (goal.recovery.pendingCheck && (info ? info.ownRunning === 0 : !hasActiveGoalSession(goal, liveSessions))) {
         const pc = goal.recovery.pendingCheck;
         const [sid, aid] = pc.sessionKey.split(":");
         coveredKinds.add("session_stopped");

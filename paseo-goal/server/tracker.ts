@@ -33,6 +33,7 @@ import {
   formatDuration,
   getChildren,
   getDescendants,
+  getEffectiveBoundSessions,
   makeSessionKey,
   resolveSessionDisplayTitle,
   toDateOnlyString,
@@ -58,12 +59,10 @@ export interface TrackerOptions {
   notifier?: GoalNotifier;
   now?: () => Date;
   autoResumeCooldownMs?: number;
-  sequentialHandoffGapMs?: number;
   computationGraceMs?: number;
 }
 
 const DEFAULT_COOLDOWN_MS = 30_000;
-const DEFAULT_SEQ_HANDOFF_GAP_MS = 5_000;
 
 function upgradeLegacyDeadline(raw: string | null): string | null {
   if (!raw || isValidDeadline(raw.trim())) return raw;
@@ -110,27 +109,6 @@ export function formatKeyResults(goal: Pick<Goal, "keyResults">): string[] {
       : " (verified outcome)";
     return `- [${result.completed ? "x" : " "}] KR ${result.title} (id: ${result.id})${metric}${result.dueAt ? ` due:${result.dueAt}` : ""}`;
   });
-}
-
-function parseExplicitDeps(labels?: Record<string, string>, metadata?: Record<string, unknown>): string[] {
-  const out: string[] = [];
-  const fromMeta = metadata?.["paseo-goal.dependsOn"];
-  if (Array.isArray(fromMeta)) {
-    for (const item of fromMeta) {
-      if (typeof item === "string" && item.trim()) out.push(item.trim());
-    }
-  } else if (typeof fromMeta === "string" && fromMeta.trim()) {
-    for (const part of fromMeta.split(",")) {
-      if (part.trim()) out.push(part.trim());
-    }
-  }
-  const fromLabel = labels?.["paseo-goal.depends-on"];
-  if (typeof fromLabel === "string" && fromLabel.trim()) {
-    for (const part of fromLabel.split(",")) {
-      if (part.trim()) out.push(part.trim());
-    }
-  }
-  return out;
 }
 
 const HUMAN_ACTOR: TimelineActor = { kind: "human", label: "我" };
@@ -192,7 +170,6 @@ export class GoalTrackerEngine {
   private readonly notifier: GoalNotifier | null;
   private readonly now: () => Date;
   private readonly autoResumeCooldownMs: number;
-  private readonly sequentialHandoffGapMs: number;
   private readonly computationGraceMs: number;
 
   private goals: Goal[] = [];
@@ -213,7 +190,6 @@ export class GoalTrackerEngine {
     this.notifier = options.notifier ?? null;
     this.now = options.now ?? (() => new Date());
     this.autoResumeCooldownMs = options.autoResumeCooldownMs ?? DEFAULT_COOLDOWN_MS;
-    this.sequentialHandoffGapMs = options.sequentialHandoffGapMs ?? DEFAULT_SEQ_HANDOFF_GAP_MS;
     this.computationGraceMs = options.computationGraceMs ?? 60_000;
   }
 
@@ -425,17 +401,146 @@ export class GoalTrackerEngine {
 
   findGoalsForSession(serverId: string, agentId: string): Goal[] {
     const targetKey = makeSessionKey(serverId, agentId);
+    const liveRecord = Object.fromEntries(this.liveSessions.entries());
     return this.goals.filter(
-      (g) => !g.archivedAt && g.sessions.some((s) => boundSessionKey(s) === targetKey),
+      (g) => !g.archivedAt && getEffectiveBoundSessions(g, liveRecord).some((s) => boundSessionKey(s) === targetKey),
     );
   }
 
-  private findPrimaryGoalForSession(sessionKey: string): Goal | null {
-    const matches = this.goals.filter(
-      (g) => !g.archivedAt && g.status !== "done" && g.sessions.some((s) => boundSessionKey(s) === sessionKey),
-    );
-    if (matches.length === 0) return null;
-    return matches.find((g) => g.sessions.some((s) => boundSessionKey(s) === sessionKey && s.role === "primary")) ?? matches[0];
+  private isSessionLiveInFlight(key: string): boolean {
+    const live = this.liveSessions.get(key);
+    if (!live || !live.hostOnline) return false;
+    if (live.status === "running" || live.status === "initializing") return true;
+    if (live.attentionReason === "permission" || Boolean(live.pendingPermissionId)) return true;
+    if (
+      live.status !== "closed" &&
+      live.status !== "error" &&
+      this.goals.some((goal) =>
+        goal.tasks.some(
+          (task) =>
+            makeSessionKey(task.serverId, task.agentId) === key &&
+            this.computationIsBound(goal, task) &&
+            this.computationIsHealthy(task),
+        ),
+      )
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  private hasOtherActiveSession(goal: Goal, excludeKey: string): boolean {
+    const liveRecord = Object.fromEntries(this.liveSessions.entries());
+    return getEffectiveBoundSessions(goal, liveRecord).some((bs) => {
+      const k = boundSessionKey(bs);
+      return k !== excludeKey && this.isSessionLiveInFlight(k);
+    });
+  }
+
+  private hasAliveNonSubagentSession(goal: Goal, excludeKey: string): boolean {
+    return goal.sessions.some((bs) => {
+      const k = boundSessionKey(bs);
+      if (k === excludeKey || bs.role === "subagent") return false;
+      const live = this.liveSessions.get(k);
+      return !live || live.status !== "closed";
+    });
+  }
+
+  private collectLiveDescendantKeys(rootKeys: Iterable<string>): Set<string> {
+    const childrenByParent = new Map<string, string[]>();
+    for (const live of this.liveSessions.values()) {
+      if (!live.parentSessionKey || live.background) continue;
+      const list = childrenByParent.get(live.parentSessionKey) ?? [];
+      list.push(live.key);
+      childrenByParent.set(live.parentSessionKey, list);
+    }
+    const descendants = new Set<string>();
+    const visited = new Set<string>(rootKeys);
+    const queue = [...rootKeys];
+    while (queue.length > 0) {
+      const cur = queue.shift()!;
+      for (const childKey of childrenByParent.get(cur) ?? []) {
+        if (visited.has(childKey)) continue;
+        visited.add(childKey);
+        descendants.add(childKey);
+        queue.push(childKey);
+      }
+    }
+    return descendants;
+  }
+
+  private syncGoalSubagentsInMemory(
+    goal: Goal,
+    nowIso: string,
+    nowMs: number,
+    actor: TimelineActor,
+  ): { added: BoundSession[]; activities: GoalActivityEntry[] } {
+    const added: BoundSession[] = [];
+    const activities: GoalActivityEntry[] = [];
+    if (goal.sessions.length === 0) return { added, activities };
+
+    const existingKeys = new Set(goal.sessions.map(boundSessionKey));
+    const excluded = new Set(goal.excludedSessions ?? []);
+    const childrenByParent = new Map<string, LiveSession[]>();
+    for (const live of this.liveSessions.values()) {
+      if (!live.parentSessionKey || live.background || live.status === "closed") continue;
+      const list = childrenByParent.get(live.parentSessionKey) ?? [];
+      list.push(live);
+      childrenByParent.set(live.parentSessionKey, list);
+    }
+
+    const queue = [...existingKeys];
+    while (queue.length > 0) {
+      const parentKey = queue.shift()!;
+      const children = childrenByParent.get(parentKey);
+      if (!children) continue;
+      for (const child of children) {
+        if (existingKeys.has(child.key) || excluded.has(child.key)) continue;
+        existingKeys.add(child.key);
+        queue.push(child.key);
+        const nextBound: BoundSession = {
+          serverId: child.serverId,
+          hostLabel: child.hostLabel || this.fleet?.getHostLabel(child.serverId) || this.getSelfHostLabel(),
+          agentId: child.agentId,
+          workspaceId: child.workspaceId ?? null,
+          workspaceName: child.workspaceName ?? null,
+          title: child.title || "",
+          provider: child.provider || "",
+          role: "subagent",
+          parentSessionKey: child.parentSessionKey,
+          boundAt: nowIso,
+        };
+        goal.sessions.push(nextBound);
+        added.push(nextBound);
+
+        if (this.isSessionLiveInFlight(child.key)) {
+          if (goal.status === "todo") goal.status = "in_progress";
+          if (!goal.startedAt) goal.startedAt = nowIso;
+          if (goal.recovery.pendingCheck) goal.recovery.pendingCheck = null;
+          if ((child.status === "running" || child.status === "initializing") && !this.activeTurnStarts.has(child.key)) {
+            const parsed = child.turnStartedAt ? Date.parse(child.turnStartedAt) : NaN;
+            this.activeTurnStarts.set(child.key, Number.isNaN(parsed) ? nowMs : parsed);
+          }
+        }
+
+        activities.push(
+          this.makeActivity(
+            goal.id,
+            {
+              type: "session_bound",
+              serverId: nextBound.serverId,
+              agentId: nextBound.agentId,
+              sessionTitle: nextBound.title || nextBound.agentId.slice(0, 8),
+              role: "subagent",
+            },
+            actor,
+            nowIso,
+          ),
+        );
+      }
+    }
+
+    return { added, activities };
   }
 
   // Computation reports are read on their owning host, without opening an Agent turn.
@@ -729,6 +834,7 @@ export class GoalTrackerEngine {
         parentId,
         dependencies: normalizeDependencies(this.goals, id, depIds),
         sessions: [],
+        excludedSessions: [],
         tasks: [],
         taskAutoNudge: false,
         commentCount: 0,
@@ -1069,7 +1175,10 @@ export class GoalTrackerEngine {
       }
 
       if (input.notifyAgent) {
-        const fallback = target.sessions[0];
+        const fallback =
+          target.sessions.find((s) => s.role === "primary") ??
+          target.sessions.find((s) => s.role !== "subagent") ??
+          target.sessions[0];
         const sid = replyActor?.kind === "agent" && replyActor.serverId ? replyActor.serverId : fallback?.serverId;
         const aid = replyActor?.kind === "agent" && replyActor.agentId ? replyActor.agentId : fallback?.agentId;
         if (sid && aid) {
@@ -1308,12 +1417,15 @@ export class GoalTrackerEngine {
     const hostLabel = input.hostLabel?.trim() || this.fleet?.getHostLabel(serverId) || this.getSelfHostLabel();
     const key = makeSessionKey(serverId, input.agentId);
     let resolvedGoalId = input.goalId;
+    const autoBoundSessions: Array<{ serverId: string; agentId: string }> = [];
 
     const snap = await this.enqueueWrite(async () => {
       const target = this.resolveGoal(input.goalId);
       if (!target) throw new Error(`找不到目标 ${input.goalId}`);
       resolvedGoalId = target.id;
-      const nowIso = this.now().toISOString();
+      const now = this.now();
+      const nowIso = now.toISOString();
+      const nowMs = now.getTime();
       const live = this.liveSessions.get(key);
 
       const nextBound: BoundSession = {
@@ -1325,29 +1437,44 @@ export class GoalTrackerEngine {
         title: input.title ?? live?.title ?? "",
         provider: input.provider ?? live?.provider ?? "",
         role: input.role ?? "primary",
+        ...(live?.parentSessionKey ? { parentSessionKey: live.parentSessionKey } : {}),
         boundAt: nowIso,
       };
 
       const existingIdx = target.sessions.findIndex((s) => boundSessionKey(s) === key);
       const isNewBinding = existingIdx < 0;
       if (existingIdx >= 0) {
-        target.sessions[existingIdx] = { ...target.sessions[existingIdx], ...nextBound, boundAt: target.sessions[existingIdx].boundAt };
+        target.sessions[existingIdx] = {
+          ...target.sessions[existingIdx],
+          ...nextBound,
+          boundAt: target.sessions[existingIdx].boundAt,
+        };
       } else {
         target.sessions.push(nextBound);
       }
 
-      if (live && (live.status === "running" || live.status === "initializing")) {
+      // Explicitly binding an agent re-enables it (and, on fresh bind, its descendant subagents).
+      const clearExcluded = new Set<string>([key]);
+      if (isNewBinding) {
+        for (const descKey of this.collectLiveDescendantKeys([key])) clearExcluded.add(descKey);
+      }
+      if (target.excludedSessions.length > 0) {
+        target.excludedSessions = target.excludedSessions.filter((k) => !clearExcluded.has(k));
+      }
+
+      if (live && this.isSessionLiveInFlight(key)) {
         if (target.status === "todo") target.status = "in_progress";
         if (!target.startedAt) target.startedAt = nowIso;
         target.recovery.pendingCheck = null;
-        if (!this.activeTurnStarts.has(key)) {
+        if ((live.status === "running" || live.status === "initializing") && !this.activeTurnStarts.has(key)) {
           const parsed = live.turnStartedAt ? Date.parse(live.turnStartedAt) : NaN;
-          this.activeTurnStarts.set(key, Number.isNaN(parsed) ? this.now().getTime() : parsed);
+          this.activeTurnStarts.set(key, Number.isNaN(parsed) ? nowMs : parsed);
         }
       }
 
+      const activities: GoalActivityEntry[] = [];
       if (isNewBinding) {
-        await this.appendTimelineEntries(target, [
+        activities.push(
           this.makeActivity(
             target.id,
             {
@@ -1360,7 +1487,18 @@ export class GoalTrackerEngine {
             input.actor ?? HUMAN_ACTOR,
             nowIso,
           ),
-        ]);
+        );
+      }
+
+      // Automatically bind all existing non-background descendant subagents of the bound agent.
+      const subSync = this.syncGoalSubagentsInMemory(target, nowIso, nowMs, SYSTEM_ACTOR);
+      activities.push(...subSync.activities);
+      for (const s of subSync.added) {
+        autoBoundSessions.push({ serverId: s.serverId, agentId: s.agentId });
+      }
+
+      if (activities.length > 0) {
+        await this.appendTimelineEntries(target, activities);
       }
 
       target.updatedAt = nowIso;
@@ -1369,6 +1507,9 @@ export class GoalTrackerEngine {
     });
 
     void this.fleet?.setAgentGoalMetadata(serverId, input.agentId, resolvedGoalId);
+    for (const s of autoBoundSessions) {
+      void this.fleet?.setAgentGoalMetadata(s.serverId, s.agentId, resolvedGoalId);
+    }
     return snap;
   }
 
@@ -1378,45 +1519,131 @@ export class GoalTrackerEngine {
     serverIdInput?: string,
     actor: TimelineActor = HUMAN_ACTOR,
   ): Promise<TrackerSnapshot> {
+    const detached: Array<{ serverId: string; agentId: string }> = [];
     const snap = await this.enqueueWrite(async () => {
       const target = this.resolveGoal(goalId);
       if (!target) return this.snapshot();
 
-      const removed: BoundSession[] = [];
-      target.sessions = target.sessions.filter((s) => {
-        if (s.agentId !== agentId) return true;
-        if (serverIdInput && s.serverId !== serverIdInput) return true;
-        removed.push(s);
-        return false;
-      });
+      const directRemoved: BoundSession[] = [];
+      const remaining: BoundSession[] = [];
+      for (const s of target.sessions) {
+        if (s.agentId === agentId && (!serverIdInput || s.serverId === serverIdInput)) {
+          directRemoved.push(s);
+        } else {
+          remaining.push(s);
+        }
+      }
 
-      if (removed.length > 0) {
+      const removedKeys = new Set(directRemoved.map(boundSessionKey));
+      let mutated = directRemoved.length > 0;
+
+      // Cascade-remove auto-bound subagents whose parent chain only reached this goal via a removed session.
+      const cascaded: BoundSession[] = [];
+      if (directRemoved.length > 0) {
+        const remainingMap = new Map(remaining.map((s) => [boundSessionKey(s), s]));
+        const parentOf = (k: string): string | null =>
+          remainingMap.get(k)?.parentSessionKey ?? this.liveSessions.get(k)?.parentSessionKey ?? null;
+
+        let changed = true;
+        while (changed) {
+          changed = false;
+          for (const [k, s] of [...remainingMap.entries()]) {
+            if (s.role !== "subagent") continue;
+            const visited = new Set<string>([k]);
+            let cur = parentOf(k);
+            let reachesRemoved = false;
+            let reachesSurviving = false;
+            while (cur && !visited.has(cur)) {
+              visited.add(cur);
+              if (removedKeys.has(cur)) {
+                reachesRemoved = true;
+                break;
+              }
+              if (remainingMap.has(cur)) {
+                reachesSurviving = true;
+                break;
+              }
+              cur = parentOf(cur);
+            }
+            if (reachesRemoved && !reachesSurviving) {
+              remainingMap.delete(k);
+              removedKeys.add(k);
+              cascaded.push(s);
+              changed = true;
+            }
+          }
+        }
+        target.sessions = [...remainingMap.values()];
+      }
+
+      // If the user explicitly unbound a subagent while an ancestor remains bound to this goal,
+      // record it in excludedSessions so auto-binding respects the user's opt-out.
+      const remainingKeys = new Set(target.sessions.map(boundSessionKey));
+      const remainingDescendants = this.collectLiveDescendantKeys(remainingKeys);
+      const isUnderRemaining = (k: string, explicitParent?: string | null): boolean => {
+        if (remainingDescendants.has(k)) return true;
+        const visited = new Set<string>([k]);
+        let cur = explicitParent ?? this.liveSessions.get(k)?.parentSessionKey ?? null;
+        while (cur && !visited.has(cur)) {
+          visited.add(cur);
+          if (remainingKeys.has(cur)) return true;
+          cur = this.liveSessions.get(cur)?.parentSessionKey ?? null;
+        }
+        return false;
+      };
+
+      for (const s of directRemoved) {
+        const k = boundSessionKey(s);
+        if (isUnderRemaining(k, s.parentSessionKey) && !target.excludedSessions.includes(k)) {
+          target.excludedSessions.push(k);
+          mutated = true;
+        }
+      }
+
+      // Also support unbinding a live-resolved (not yet persisted) subagent.
+      if (directRemoved.length === 0) {
+        const fallbackKey = makeSessionKey(serverIdInput || this.getSelfHostId(), agentId);
+        if (isUnderRemaining(fallbackKey) && !target.excludedSessions.includes(fallbackKey)) {
+          target.excludedSessions.push(fallbackKey);
+          mutated = true;
+        }
+      }
+
+      const allRemoved = [...directRemoved, ...cascaded];
+      for (const s of allRemoved) detached.push({ serverId: s.serverId, agentId: s.agentId });
+
+      if (mutated) {
         const nowIso = this.now().toISOString();
-        await this.appendTimelineEntries(
-          target,
-          removed.map((session) =>
-            this.makeActivity(
-              target.id,
-              {
-                type: "session_unbound",
-                serverId: session.serverId,
-                agentId: session.agentId,
-                sessionTitle: session.title || session.agentId.slice(0, 8),
-              },
-              actor,
-              nowIso,
+        if (allRemoved.length > 0) {
+          await this.appendTimelineEntries(
+            target,
+            allRemoved.map((session) =>
+              this.makeActivity(
+                target.id,
+                {
+                  type: "session_unbound",
+                  serverId: session.serverId,
+                  agentId: session.agentId,
+                  sessionTitle: session.title || session.agentId.slice(0, 8),
+                },
+                actor,
+                nowIso,
+              ),
             ),
-          ),
-        );
+          );
+        }
         target.updatedAt = nowIso;
         await this.persist();
       }
       return this.snapshot();
     });
 
-    const sid = serverIdInput || this.getSelfHostId();
-    if (this.findGoalsForSession(sid, agentId).length === 0) {
-      void this.fleet?.setAgentGoalMetadata(sid, agentId, null);
+    const targetsToClear =
+      detached.length > 0 ? detached : [{ serverId: serverIdInput || this.getSelfHostId(), agentId }];
+    for (const s of targetsToClear) {
+      if (this.findGoalsForSession(s.serverId, s.agentId).length === 0) {
+        void this.fleet?.setAgentGoalMetadata(s.serverId, s.agentId, null);
+      }
     }
     return snap;
   }
@@ -1508,10 +1735,10 @@ export class GoalTrackerEngine {
   }
 
   // ==========================================================================
-  // Automatic Paseo Handoff Adapter (Same-Host & Cross-Host!)
+  // Automatic Subagent Inheritance (Same-Host & Cross-Host!)
   // ==========================================================================
 
-  async handleHandoffDiscovered(agent: {
+  async handleSubagentDiscovered(agent: {
     serverId: string;
     hostLabel?: string;
     agentId: string;
@@ -1521,136 +1748,78 @@ export class GoalTrackerEngine {
     provider?: string;
     parentSessionKey: string | null;
     background?: boolean;
-    labels?: Record<string, string>;
-    metadata?: Record<string, unknown>;
-  }): Promise<Goal | null> {
-    if (agent.background || !agent.parentSessionKey) return null;
+    status?: LiveSession["status"];
+  }): Promise<Goal[]> {
+    if (agent.background || !agent.parentSessionKey) return [];
     const childKey = makeSessionKey(agent.serverId, agent.agentId);
-
-    const created = await this.enqueueWrite(async (): Promise<Goal | null> => {
-      // Idempotency: if this child session already created a sub-goal, just sync its title if improved
-      const existingByOrigin = this.goals.find((g) => g.origin.sourceSessionKey === childKey);
-      if (existingByOrigin) {
-        const nextTitle = agent.title?.trim();
-        if (nextTitle && existingByOrigin.title.startsWith("子任务 · ") && nextTitle !== existingByOrigin.title) {
-          existingByOrigin.title = nextTitle;
-          existingByOrigin.updatedAt = this.now().toISOString();
-          await this.persist();
-        }
-        return null;
-      }
-
-      // Skip if already explicitly bound to any goal
-      if (this.goals.some((g) => g.sessions.some((s) => boundSessionKey(s) === childKey))) {
-        return null;
-      }
-
-      const parentGoal = this.findPrimaryGoalForSession(agent.parentSessionKey!);
-      if (!parentGoal) return null;
-
-      const now = this.now();
-      const nowIso = now.toISOString();
-      const nowMs = now.getTime();
-      const childId = `goal-${randomUUID().slice(0, 8)}`;
-
-      // Determine dependencies cleanly:
-      // 1) Explicit metadata/label dependencies if provided
-      // 2) Sequential handoff dependency: if the same parent session previously handed off an
-      //    unfinished sibling > sequentialHandoffGapMs ago (not simultaneous parallel fan-out),
-      //    link the previous sibling as prerequisite!
-      const rawDeps = parseExplicitDeps(agent.labels, agent.metadata);
-      if (rawDeps.length === 0) {
-        const siblingsFromSameParent = this.goals
-          .filter(
-            (g) =>
-              !g.archivedAt &&
-              g.parentId === parentGoal.id &&
-              g.status !== "done" &&
-              g.origin.kind === "handoff" &&
-              g.origin.createdBySessionKey === agent.parentSessionKey,
-          )
-          .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
-
-        const latestPrior = siblingsFromSameParent.find((s) => {
-          const createdMs = Date.parse(s.createdAt);
-          return !Number.isNaN(createdMs) && nowMs - createdMs >= this.sequentialHandoffGapMs;
-        });
-        if (latestPrior) rawDeps.push(latestPrior.id);
-      }
-
-      const hostLabel = agent.hostLabel || this.fleet?.getHostLabel(agent.serverId) || this.getSelfHostLabel();
-      const childTitle = agent.title?.trim() || `子任务 · ${agent.provider || "agent"} (${agent.agentId.slice(0, 6)})`;
-
-      const childGoal: Goal = {
-        id: childId,
-        identifier: this.allocateIdentifier(),
-        title: childTitle,
-        description: `由父会话自动 Handoff 派发（${agent.serverId === this.getSelfHostId() ? "本机" : hostLabel}）。`,
-        status: "in_progress",
-        labels: [],
-        progress: 0,
-        keyResults: [],
-        parentId: parentGoal.id,
-        dependencies: normalizeDependencies(this.goals, childId, rawDeps),
-        sessions: [
-          {
-            serverId: agent.serverId,
-            hostLabel,
-            agentId: agent.agentId,
-            workspaceId: agent.workspaceId ?? null,
-            workspaceName: agent.workspaceName ?? null,
-            title: childTitle,
-            provider: agent.provider ?? "",
-            role: "handoff",
-            boundAt: nowIso,
-          },
-        ],
-        tasks: [],
-        taskAutoNudge: false,
-        commentCount: 0,
-        lastActivityAt: nowIso,
-        lastCommentPreview: null,
-        openAttentions: [],
-        startAt: toDateOnlyString(now),
-        dueAt: parentGoal.dueAt,
-        createdAt: nowIso,
-        updatedAt: nowIso,
-        startedAt: nowIso,
-        completedAt: null,
-        activeMs: 0,
-        archivedAt: null,
-        origin: {
-          kind: "handoff",
-          sourceSessionKey: childKey,
-          createdBySessionKey: agent.parentSessionKey!,
-        },
-        recovery: {
-          mode: parentGoal.recovery.mode,
-          maxAttempts: parentGoal.recovery.maxAttempts,
-          attempts: 0,
-          lastAttemptAt: null,
-          pendingCheck: null,
-        },
-      };
-
-      this.goals.push(childGoal);
-      await this.appendTimelineEntries(childGoal, [
-        this.makeActivity(childGoal.id, { type: "created", origin: "handoff" }, SYSTEM_ACTOR, nowIso),
-      ]);
-      if (parentGoal.status === "todo") {
-        parentGoal.status = "in_progress";
-        parentGoal.startedAt = parentGoal.startedAt ?? nowIso;
-        parentGoal.updatedAt = nowIso;
-      }
-
-      await this.persist();
-      return structuredClone(childGoal);
+    const now = this.now();
+    const nowIso = now.toISOString();
+    const nowMs = now.getTime();
+    const prev = this.liveSessions.get(childKey);
+    const hostLabel = agent.hostLabel || prev?.hostLabel || this.fleet?.getHostLabel(agent.serverId) || this.getSelfHostLabel();
+    const nextAgentTitle = agent.title?.trim() || prev?.agentTitle || null;
+    const nextProvider = agent.provider || prev?.provider || "";
+    const resolvedTitle = resolveSessionDisplayTitle({
+      workspaceTitle: prev?.workspaceTitle,
+      agentTitle: nextAgentTitle,
+      workspaceName: agent.workspaceName ?? prev?.workspaceName ?? null,
+      isSubagent: true,
+      provider: nextProvider,
+      agentId: agent.agentId,
     });
 
-    if (created) {
-      void this.fleet?.setAgentGoalMetadata(agent.serverId, agent.agentId, created.id);
+    this.liveSessions.set(childKey, {
+      key: childKey,
+      serverId: agent.serverId,
+      hostLabel,
+      hostOnline: true,
+      agentId: agent.agentId,
+      workspaceId: agent.workspaceId ?? prev?.workspaceId ?? null,
+      workspaceName: agent.workspaceName ?? prev?.workspaceName ?? null,
+      workspaceTitle: prev?.workspaceTitle ?? null,
+      agentTitle: nextAgentTitle,
+      branch: prev?.branch ?? null,
+      title: resolvedTitle,
+      provider: nextProvider,
+      status: prev?.status ?? agent.status ?? "idle",
+      requiresAttention: prev?.requiresAttention ?? false,
+      attentionReason: prev?.attentionReason ?? null,
+      pendingPermissionId: prev?.pendingPermissionId ?? null,
+      pendingPermissionTitle: prev?.pendingPermissionTitle ?? null,
+      turnStartedAt: prev?.turnStartedAt ?? null,
+      lastActivityAt: prev?.lastActivityAt ?? nowIso,
+      lastUserMessage: prev?.lastUserMessage ?? null,
+      lastUserMessageAt: prev?.lastUserMessageAt ?? null,
+      lastSummary: prev?.lastSummary ?? null,
+      parentSessionKey: agent.parentSessionKey,
+      background: false,
+    });
+
+    const boundMetadataTargets: Array<{ serverId: string; agentId: string; goalId: string }> = [];
+    const affected = await this.enqueueWrite(async (): Promise<Goal[]> => {
+      const updatedGoals: Goal[] = [];
+      let dirty = false;
+      for (const g of this.goals) {
+        if (g.archivedAt || g.status === "done" || g.sessions.length === 0) continue;
+        const { added, activities } = this.syncGoalSubagentsInMemory(g, nowIso, nowMs, SYSTEM_ACTOR);
+        if (added.length > 0) {
+          await this.appendTimelineEntries(g, activities);
+          g.updatedAt = nowIso;
+          dirty = true;
+          updatedGoals.push(structuredClone(g));
+          for (const s of added) {
+            boundMetadataTargets.push({ serverId: s.serverId, agentId: s.agentId, goalId: g.id });
+          }
+        }
+      }
+      if (dirty) await this.persist();
+      return updatedGoals;
+    });
+
+    for (const item of boundMetadataTargets) {
+      void this.fleet?.setAgentGoalMetadata(item.serverId, item.agentId, item.goalId);
     }
-    return created;
+    return affected;
   }
 
   // ==========================================================================
@@ -1661,7 +1830,7 @@ export class GoalTrackerEngine {
     if (this.disposed || !this.fleet) return this.snapshot();
     try {
       const prevSessions = new Map(this.liveSessions);
-      const { selfHost, hosts, discovered, liveSessions } = await this.fleet.syncAllHosts(paseo);
+      const { selfHost, hosts, liveSessions } = await this.fleet.syncAllHosts(paseo);
       if (this.disposed) return this.snapshot();
       this.selfHost = selfHost;
       this.hosts = hosts;
@@ -1699,6 +1868,8 @@ export class GoalTrackerEngine {
           lastUserMessage: fresh.lastUserMessage ?? remote.lastUserMessage ?? prev?.lastUserMessage ?? null,
           lastUserMessageAt: fresh.lastUserMessageAt ?? remote.lastUserMessageAt ?? prev?.lastUserMessageAt ?? null,
           lastSummary: prev?.lastSummary ?? fresh.lastSummary,
+          parentSessionKey: remote.parentSessionKey ?? fresh.parentSessionKey ?? prev?.parentSessionKey ?? null,
+          background: remote.background ?? fresh.background ?? prev?.background ?? false,
         });
 
         if (fresh.status === "running" || fresh.status === "initializing") {
@@ -1736,6 +1907,12 @@ export class GoalTrackerEngine {
         }
       }
 
+      const normalizeLocalKey = (sessionKey: string): string =>
+        selfHost.serverId !== "local" && sessionKey.startsWith("local:")
+          ? `${selfHost.serverId}:${sessionKey.slice(6)}`
+          : sessionKey;
+      const autoBoundMetadataTargets: Array<{ serverId: string; agentId: string; goalId: string }> = [];
+
       await this.enqueueWrite(async () => {
         for (const g of this.goals) {
           for (const task of g.tasks) {
@@ -1744,13 +1921,31 @@ export class GoalTrackerEngine {
               dirty = true;
             }
           }
+          if (g.excludedSessions.length > 0 && selfHost.serverId !== "local") {
+            const normalizedExcluded = g.excludedSessions.map(normalizeLocalKey);
+            if (normalizedExcluded.some((k, idx) => k !== g.excludedSessions[idx])) {
+              g.excludedSessions = [...new Set(normalizedExcluded)];
+              dirty = true;
+            }
+          }
           for (const bs of g.sessions) {
             if (bs.serverId === "local" && selfHost.serverId !== "local") {
               bs.serverId = selfHost.serverId;
               dirty = true;
             }
+            if (bs.parentSessionKey && selfHost.serverId !== "local") {
+              const normalizedParent = normalizeLocalKey(bs.parentSessionKey);
+              if (normalizedParent !== bs.parentSessionKey) {
+                bs.parentSessionKey = normalizedParent;
+                dirty = true;
+              }
+            }
             const live = this.liveSessions.get(boundSessionKey(bs));
             if (!live) continue;
+            if (live.parentSessionKey && bs.parentSessionKey !== live.parentSessionKey) {
+              bs.parentSessionKey = live.parentSessionKey;
+              dirty = true;
+            }
             if (live.title && bs.title !== live.title) {
               bs.title = live.title;
               dirty = true;
@@ -1763,21 +1958,39 @@ export class GoalTrackerEngine {
               bs.workspaceName = live.workspaceName;
               dirty = true;
             }
-            if (live.status === "running" && !g.archivedAt && g.status === "todo") {
-              g.status = "in_progress";
-              g.startedAt = g.startedAt ?? nowIso;
+          }
+
+          if (!g.archivedAt && g.status !== "done" && g.sessions.length > 0) {
+            const subSync = this.syncGoalSubagentsInMemory(g, nowIso, nowMs, SYSTEM_ACTOR);
+            if (subSync.added.length > 0) {
+              await this.appendTimelineEntries(g, subSync.activities);
+              g.updatedAt = nowIso;
               dirty = true;
+              for (const s of subSync.added) {
+                autoBoundMetadataTargets.push({ serverId: s.serverId, agentId: s.agentId, goalId: g.id });
+              }
+            }
+            if (g.sessions.some((bs) => this.isSessionLiveInFlight(boundSessionKey(bs)))) {
+              if (g.status === "todo") {
+                g.status = "in_progress";
+                g.startedAt = g.startedAt ?? nowIso;
+                dirty = true;
+              }
+              if (
+                g.recovery.pendingCheck?.reason === "session_completed_unfinished" ||
+                g.recovery.pendingCheck?.reason === "session_closed"
+              ) {
+                g.recovery.pendingCheck = null;
+                dirty = true;
+              }
             }
           }
         }
         if (dirty) await this.store.write(this.goals, this.nextIssueNumber);
       });
 
-      // Automatically adapt Handoff children discovered on ANY host (local or remote!)
-      for (const ag of discovered) {
-        if (ag.parentSessionKey) {
-          await this.handleHandoffDiscovered(ag);
-        }
+      for (const item of autoBoundMetadataTargets) {
+        void this.fleet?.setAgentGoalMetadata(item.serverId, item.agentId, item.goalId);
       }
 
       // Process remote-host ended sessions through the exact same recovery/notification pipeline
@@ -1792,6 +2005,8 @@ export class GoalTrackerEngine {
               workspaceId: ev.session.workspaceId,
               title: ev.session.title,
               provider: ev.session.provider,
+              parentSessionKey: ev.session.parentSessionKey,
+              background: ev.session.background,
             },
             ev.outcome,
             null,
@@ -1814,33 +2029,40 @@ export class GoalTrackerEngine {
     workspaceId?: string | null;
     title?: string | null;
     provider?: string;
+    parentSessionKey?: string | null;
+    background?: boolean;
   }): Promise<void> {
     const serverId = agent.serverId || this.getSelfHostId();
     const key = makeSessionKey(serverId, agent.id);
     const now = this.now();
     const nowIso = now.toISOString();
+    const nowMs = now.getTime();
     const hostLabel = this.fleet?.getHostLabel(serverId) || this.getSelfHostLabel();
 
-    this.activeTurnStarts.set(key, now.getTime());
+    this.activeTurnStarts.set(key, nowMs);
     const prev = this.liveSessions.get(key);
+    const nextParentKey = agent.parentSessionKey ?? prev?.parentSessionKey ?? null;
+    const nextBackground = agent.background ?? prev?.background ?? false;
     const nextAgentTitle = agent.title?.trim() || prev?.agentTitle || null;
     const nextProvider = agent.provider || prev?.provider || "";
-    const resolvedTitle = prev?.workspaceTitle
-      ? prev.title ||
-        resolveSessionDisplayTitle({
-          workspaceTitle: prev.workspaceTitle,
-          agentTitle: nextAgentTitle,
-          workspaceName: prev.workspaceName,
-          provider: nextProvider,
-          agentId: agent.id,
-        })
-      : resolveSessionDisplayTitle({
-          workspaceTitle: prev?.workspaceTitle,
-          agentTitle: nextAgentTitle,
-          workspaceName: prev?.workspaceName,
-          provider: nextProvider,
-          agentId: agent.id,
-        });
+    const resolvedTitle =
+      !nextParentKey && prev?.workspaceTitle
+        ? prev.title ||
+          resolveSessionDisplayTitle({
+            workspaceTitle: prev.workspaceTitle,
+            agentTitle: nextAgentTitle,
+            workspaceName: prev.workspaceName,
+            provider: nextProvider,
+            agentId: agent.id,
+          })
+        : resolveSessionDisplayTitle({
+            workspaceTitle: prev?.workspaceTitle,
+            agentTitle: nextAgentTitle,
+            workspaceName: prev?.workspaceName,
+            isSubagent: nextParentKey !== null,
+            provider: nextProvider,
+            agentId: agent.id,
+          });
     this.liveSessions.set(key, {
       key,
       serverId,
@@ -1864,14 +2086,26 @@ export class GoalTrackerEngine {
       lastUserMessage: prev?.lastUserMessage ?? null,
       lastUserMessageAt: nowIso,
       lastSummary: prev?.lastSummary ?? null,
-      parentSessionKey: prev?.parentSessionKey ?? null,
-      background: prev?.background ?? false,
+      parentSessionKey: nextParentKey,
+      background: nextBackground,
     });
 
+    const autoBoundMetadataTargets: Array<{ serverId: string; agentId: string; goalId: string }> = [];
     await this.enqueueWrite(async () => {
       let dirty = false;
       for (const g of this.goals) {
         if (g.archivedAt) continue;
+        if (nextParentKey && !nextBackground && g.status !== "done" && g.sessions.length > 0) {
+          const subSync = this.syncGoalSubagentsInMemory(g, nowIso, nowMs, SYSTEM_ACTOR);
+          if (subSync.added.length > 0) {
+            await this.appendTimelineEntries(g, subSync.activities);
+            g.updatedAt = nowIso;
+            dirty = true;
+            for (const s of subSync.added) {
+              autoBoundMetadataTargets.push({ serverId: s.serverId, agentId: s.agentId, goalId: g.id });
+            }
+          }
+        }
         if (g.sessions.some((s) => boundSessionKey(s) === key)) {
           for (const task of g.tasks) {
             if (makeSessionKey(task.serverId, task.agentId) === key) {
@@ -1897,6 +2131,9 @@ export class GoalTrackerEngine {
       }
       if (dirty) await this.store.write(this.goals, this.nextIssueNumber);
     });
+    for (const item of autoBoundMetadataTargets) {
+      void this.fleet?.setAgentGoalMetadata(item.serverId, item.agentId, item.goalId);
+    }
     this.emit();
   }
 
@@ -1907,6 +2144,8 @@ export class GoalTrackerEngine {
       workspaceId?: string | null;
       title?: string | null;
       provider?: string;
+      parentSessionKey?: string | null;
+      background?: boolean;
     },
     outcome: "completed" | "failed" | "canceled",
     lastSummary: string | null = null,
@@ -1922,24 +2161,28 @@ export class GoalTrackerEngine {
     this.activeTurnStarts.delete(key);
 
     const prev = this.liveSessions.get(key);
+    const nextParentKey = agent.parentSessionKey ?? prev?.parentSessionKey ?? null;
+    const nextBackground = agent.background ?? prev?.background ?? false;
     const nextAgentTitle = agent.title?.trim() || prev?.agentTitle || null;
     const nextProvider = agent.provider || prev?.provider || "";
-    const sessionTitle = prev?.workspaceTitle
-      ? prev.title ||
-        resolveSessionDisplayTitle({
-          workspaceTitle: prev.workspaceTitle,
-          agentTitle: nextAgentTitle,
-          workspaceName: prev.workspaceName,
-          provider: nextProvider,
-          agentId: agent.id,
-        })
-      : resolveSessionDisplayTitle({
-          workspaceTitle: prev?.workspaceTitle,
-          agentTitle: nextAgentTitle,
-          workspaceName: prev?.workspaceName,
-          provider: nextProvider,
-          agentId: agent.id,
-        });
+    const sessionTitle =
+      !nextParentKey && prev?.workspaceTitle
+        ? prev.title ||
+          resolveSessionDisplayTitle({
+            workspaceTitle: prev.workspaceTitle,
+            agentTitle: nextAgentTitle,
+            workspaceName: prev.workspaceName,
+            provider: nextProvider,
+            agentId: agent.id,
+          })
+        : resolveSessionDisplayTitle({
+            workspaceTitle: prev?.workspaceTitle,
+            agentTitle: nextAgentTitle,
+            workspaceName: prev?.workspaceName,
+            isSubagent: nextParentKey !== null,
+            provider: nextProvider,
+            agentId: agent.id,
+          });
     this.liveSessions.set(key, {
       key,
       serverId,
@@ -1963,8 +2206,8 @@ export class GoalTrackerEngine {
       lastUserMessage: prev?.lastUserMessage ?? null,
       lastUserMessageAt: prev?.lastUserMessageAt ?? null,
       lastSummary: lastSummary ?? prev?.lastSummary ?? null,
-      parentSessionKey: prev?.parentSessionKey ?? null,
-      background: prev?.background ?? false,
+      parentSessionKey: nextParentKey,
+      background: nextBackground,
     });
 
     // Determine follow-up actions for each bound active goal
@@ -1975,7 +2218,9 @@ export class GoalTrackerEngine {
       let dirty = false;
 
       for (const g of this.goals) {
-        if (g.archivedAt || !g.sessions.some((s) => boundSessionKey(s) === key)) continue;
+        if (g.archivedAt) continue;
+        const boundSession = g.sessions.find((s) => boundSessionKey(s) === key);
+        if (!boundSession) continue;
 
         if (deltaMs > 0) {
           g.activeMs += deltaMs;
@@ -1994,6 +2239,20 @@ export class GoalTrackerEngine {
         if (outcome === "completed" && g.tasks.some((task) =>
           makeSessionKey(task.serverId, task.agentId) === key && this.computationIsBound(g, task) && this.computationIsHealthy(task))) {
           if (g.recovery.pendingCheck?.reason === "session_completed_unfinished") {
+            g.recovery.pendingCheck = null;
+            dirty = true;
+          }
+          continue;
+        }
+
+        // As long as any other bound session or subagent is still active/in-flight,
+        // treat the goal as active overall and do not mark it stopped or trigger recovery.
+        const otherActive = this.hasOtherActiveSession(g, key);
+        if (outcome === "completed" && otherActive) {
+          if (
+            g.recovery.pendingCheck?.reason === "session_completed_unfinished" ||
+            g.recovery.pendingCheck?.reason === "session_closed"
+          ) {
             g.recovery.pendingCheck = null;
             dirty = true;
           }
@@ -2029,6 +2288,15 @@ export class GoalTrackerEngine {
           continue;
         }
 
+        // A subagent finishing or failing reports back to its parent orchestrator via Paseo's
+        // notifyOnFinish; avoid prematurely marking the issue stopped or nudging the subagent
+        // while a non-subagent parent/primary session is still alive on this goal.
+        const isSubagentWithAliveParent =
+          boundSession.role === "subagent" && this.hasAliveNonSubagentSession(g, key);
+        if (isSubagentWithAliveParent) {
+          continue;
+        }
+
         // Check cooldown & circuit breaker for auto-recovery
         const lastAttemptMs = g.recovery.lastAttemptAt ? Date.parse(g.recovery.lastAttemptAt) : 0;
         const cooldownOk = !lastAttemptMs || nowMs - lastAttemptMs >= this.autoResumeCooldownMs;
@@ -2036,6 +2304,7 @@ export class GoalTrackerEngine {
 
         // Case 3: Failed turn -> auto-retry if mode is retry_errors or auto_continue (within circuit breaker)
         if (outcome === "failed") {
+          if (otherActive) continue;
           if (g.recovery.mode !== "notify_only" && underLimit && cooldownOk && this.fleet) {
             g.recovery.attempts += 1;
             g.recovery.lastAttemptAt = nowIso;
@@ -2188,10 +2457,18 @@ export class GoalTrackerEngine {
     });
   }
 
-  async onPermissionBefore(serverIdInput: string | undefined, agentId: string, requestId?: string, title?: string): Promise<void> {
+  async onPermissionBefore(
+    serverIdInput: string | undefined,
+    agentId: string,
+    requestId?: string,
+    title?: string,
+    options?: { parentSessionKey?: string | null; background?: boolean },
+  ): Promise<void> {
     const serverId = serverIdInput || this.getSelfHostId();
     const key = makeSessionKey(serverId, agentId);
     const prev = this.liveSessions.get(key);
+    const nextParentKey = options?.parentSessionKey ?? prev?.parentSessionKey ?? null;
+    const nextBackground = options?.background ?? prev?.background ?? false;
     if (prev) {
       this.liveSessions.set(key, {
         ...prev,
@@ -2199,6 +2476,8 @@ export class GoalTrackerEngine {
         attentionReason: "permission",
         pendingPermissionId: requestId ?? prev.pendingPermissionId,
         pendingPermissionTitle: title ?? prev.pendingPermissionTitle,
+        parentSessionKey: nextParentKey,
+        background: nextBackground,
       });
     } else {
       this.liveSessions.set(key, {
@@ -2224,8 +2503,8 @@ export class GoalTrackerEngine {
         lastUserMessage: null,
         lastUserMessageAt: null,
         lastSummary: null,
-        parentSessionKey: null,
-        background: false,
+        parentSessionKey: nextParentKey,
+        background: nextBackground,
       });
     }
     this.emit();
@@ -2285,20 +2564,20 @@ export class GoalTrackerEngine {
     await this.enqueueWrite(async () => {
       let dirty = false;
       for (const g of this.goals) {
-        if (g.archivedAt || !g.sessions.some((s) => boundSessionKey(s) === key)) continue;
+        if (g.archivedAt) continue;
+        const boundSession = g.sessions.find((s) => boundSessionKey(s) === key);
+        if (!boundSession) continue;
         if (deltaMs > 0) {
           g.activeMs += deltaMs;
           dirty = true;
         }
-        // If session closed/archived while goal is still in_progress and no other session is running -> alert user!
+        // If session closed/archived while goal is still in_progress and no other session/subagent is active
+        // (and not just a subagent cleaning up while its parent orchestrator is still alive) -> alert user!
         if (g.status === "in_progress") {
-          const otherRunning = g.sessions.some((bs) => {
-            const k = boundSessionKey(bs);
-            if (k === key) return false;
-            const live = this.liveSessions.get(k);
-            return live && live.hostOnline && (live.status === "running" || live.status === "initializing");
-          });
-          if (!otherRunning) {
+          const otherActive = this.hasOtherActiveSession(g, key);
+          const isSubagentWithAliveParent =
+            boundSession.role === "subagent" && this.hasAliveNonSubagentSession(g, key);
+          if (!otherActive && !isSubagentWithAliveParent) {
             const summary = archived
               ? `绑定会话「${sessionTitle}」已归档，但目标仍未完成。`
               : `绑定会话「${sessionTitle}」已关闭退出，但目标仍未完成。`;

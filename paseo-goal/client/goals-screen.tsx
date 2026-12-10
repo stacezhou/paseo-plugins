@@ -1457,27 +1457,14 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
                   >
                     <View
                       style={{
-                        position: "relative",
-                        width: 28,
+                        width: 22,
                         height: 22,
-                        flexDirection: "row",
                         alignItems: "center",
-                        justifyContent: "flex-end",
+                        justifyContent: "center",
                         flexShrink: 0,
                         marginTop: 1,
                       }}
                     >
-                      <View
-                        style={{
-                          position: "absolute",
-                          left: 0,
-                          top: 8,
-                          width: 6,
-                          height: 6,
-                          borderRadius: 99,
-                          backgroundColor: colors.statusDanger,
-                        }}
-                      />
                       {itemProvider ? (
                         <ProviderBadge provider={itemProvider} size={20} showDot={false} dimIdle={false} colors={colors} palette={palette} />
                       ) : (

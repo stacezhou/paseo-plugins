@@ -1046,7 +1046,7 @@ export function GoalDetail({
                       >
                         <StatusRing status={dep.status} size={11} colors={colors} />
                         <Text numberOfLines={1} style={{ fontSize: 11, color: colors.foreground, maxWidth: 110 }}>
-                          {dep.identifier ? `${dep.identifier} ` : ""}{dep.title}
+                          {dep.title}
                         </Text>
                         {!goal.archivedAt ? (
                           <Pressable
@@ -1077,7 +1077,7 @@ export function GoalDetail({
                       }}
                     >
                       <Text numberOfLines={1} style={{ fontSize: 11, color: colors.accent, maxWidth: 120 }}>
-                        解锁 → {d.identifier || d.title}
+                        解锁 → {d.title}
                       </Text>
                     </Pressable>
                   ))}
@@ -1100,7 +1100,7 @@ export function GoalDetail({
                       style={{ paddingVertical: 4, paddingHorizontal: 6, borderRadius: 5, backgroundColor: palette.surface, flexDirection: "row", justifyContent: "space-between", gap: 6 }}
                     >
                       <Text numberOfLines={1} style={{ fontSize: 11.5, color: colors.foreground, flex: 1 }}>
-                        {d.identifier ? `${d.identifier} ` : ""}{d.title}
+                        {d.title}
                       </Text>
                       <Text style={{ fontSize: 11, color: colors.accent }}>+ 前置</Text>
                     </Pressable>
@@ -1139,7 +1139,7 @@ export function GoalDetail({
                     style={{ paddingVertical: 5, paddingHorizontal: 6, borderRadius: 5, backgroundColor: palette.surface, flexDirection: "row", justifyContent: "space-between", gap: 6 }}
                   >
                     <Text numberOfLines={1} style={{ fontSize: 11.5, color: colors.foreground, paddingLeft: d * 10, flex: 1 }}>
-                      {p.identifier ? `${p.identifier} ` : ""}{p.title}
+                      {p.title}
                     </Text>
                     <Text style={{ fontSize: 11, color: colors.accent }}>{goal.parentId === p.id ? "当前" : "选为父级"}</Text>
                   </Pressable>
@@ -1282,9 +1282,6 @@ export function GoalDetail({
             })}
           >
             <StatusRing status={parentGoal.status} size={13} colors={colors} />
-            {parentGoal.identifier ? (
-              <Text style={{ fontSize: 12, fontFamily: MONO_FONT, color: palette.textMuted }}>{parentGoal.identifier}</Text>
-            ) : null}
             <Text numberOfLines={1} style={{ fontSize: 12.5, fontWeight: "500", color: colors.foreground, maxWidth: compact ? 170 : 240 }}>
               {parentGoal.title}
             </Text>
@@ -1561,9 +1558,6 @@ export function GoalDetail({
               >
                 <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flex: 1, minWidth: 0 }}>
                   <StatusRing status={c.status} size={14} colors={colors} />
-                  {c.identifier ? (
-                    <Text style={{ fontSize: 11.5, fontFamily: MONO_FONT, color: colors.foregroundMuted, minWidth: 32 }}>{c.identifier}</Text>
-                  ) : null}
                   <Text
                     numberOfLines={1}
                     style={{
@@ -1616,7 +1610,7 @@ export function GoalDetail({
                     >
                       <View style={{ flexDirection: "row", alignItems: "center", gap: 7 }}>
                         <StatusRing status={candidate.status} size={13} colors={colors} />
-                        <Text numberOfLines={1} style={{ flex: 1, fontSize: 12.5, color: colors.foreground }}>{candidate.identifier ? `${candidate.identifier} ` : ""}{candidate.title}</Text>
+                        <Text numberOfLines={1} style={{ flex: 1, fontSize: 12.5, color: colors.foreground }}>{candidate.title}</Text>
                         <Icon name="Plus" size={12} color={colors.accent} />
                       </View>
                       {candidate.parentId ? (
@@ -1747,14 +1741,9 @@ export function GoalDetail({
               </Pressable>
             ) : null}
             <Text style={{ fontSize: 12, color: palette.textMuted }}>›</Text>
-            {goal.identifier ? (
-              <Text style={{ fontSize: 12, fontFamily: MONO_FONT, color: palette.textMuted }}>{goal.identifier}</Text>
-            ) : null}
-            {!compact ? (
-              <Text numberOfLines={1} style={{ fontSize: 13, fontWeight: "600", color: colors.foreground, flexShrink: 1 }}>
-                {goal.title}
-              </Text>
-            ) : null}
+            <Text numberOfLines={1} style={{ fontSize: 13, fontWeight: "600", color: colors.foreground, flexShrink: 1 }}>
+              {goal.title}
+            </Text>
             <Pressable
               onPress={() => togglePanel("more")}
               accessibilityLabel="更多操作"
@@ -1875,7 +1864,7 @@ export function GoalDetail({
                 backgroundColor: pressed ? palette.hover : "transparent",
               })}
             >
-              <Text style={{ fontSize: 12.5, color: colors.foreground }}>复制编号 ({goal.identifier})</Text>
+              <Text style={{ fontSize: 12.5, color: colors.foreground }}>复制编号</Text>
             </Pressable>
           ) : null}
           <Pressable

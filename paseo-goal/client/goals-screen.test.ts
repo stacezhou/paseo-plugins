@@ -269,3 +269,16 @@ describe("issue list priority editing", () => {
     });
   }
 });
+
+describe("Inbox issue detail identifiers", () => {
+  it("shows the title without an identifier in the detail header", () => {
+    const target = { ...goal("review", "in_review"), identifier: "G-42" };
+    const screen = mountScreen({ goals: [target] });
+    const header = screen.nodes().find((node) => node.type === "View" &&
+      Array.isArray(node.props.children) && node.props.children.some((child: any) => child?.props?.accessibilityLabel === "Issue 快捷菜单"));
+    assert.ok(header);
+    const texts = header.props.children.filter((node: any) => node?.type === "Text").map((node: any) => node.props.children).join(" ");
+    assert.match(texts, /review/);
+    assert.doesNotMatch(texts, /G-42/);
+  });
+});

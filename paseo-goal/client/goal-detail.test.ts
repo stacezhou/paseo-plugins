@@ -14,7 +14,7 @@ import * as linearViewModel from "./linear-view-model.ts";
 import * as subIssueBinding from "./sub-issue-binding.ts";
 
 // Exercise the real component's handlers and effect dependencies without a native UI runtime.
-function mountDetail(description: string, options?: { compact?: boolean; autoOpenEdit?: boolean; liveSessions?: Record<string, LiveSession>; boundSessions?: Goal["sessions"]; onRefreshSessions?: () => void; allGoals?: Goal[]; patchResult?: () => Promise<unknown> }) {
+function mountDetail(description: string, options?: { compact?: boolean; embeddedInInbox?: boolean; goal?: Partial<Goal>; autoOpenEdit?: boolean; liveSessions?: Record<string, LiveSession>; boundSessions?: Goal["sessions"]; onRefreshSessions?: () => void; allGoals?: Goal[]; patchResult?: () => Promise<unknown> }) {
   const require = createRequire(import.meta.url);
   const slots: any[] = [];
   let cursor = 0;
@@ -75,7 +75,7 @@ function mountDetail(description: string, options?: { compact?: boolean; autoOpe
     return module.exports;
   }
   const { GoalDetail } = load("./goal-detail.tsx");
-  let goal = goalSchema.parse({ id: "goal", title: "Goal", description, sessions: options?.boundSessions, createdAt: "2026-12-07T00:00:00Z", updatedAt: "2026-12-07T00:00:00Z" });
+  let goal = goalSchema.parse({ id: "goal", title: "Goal", description, sessions: options?.boundSessions, createdAt: "2026-12-07T00:00:00Z", updatedAt: "2026-12-07T00:00:00Z", ...options?.goal });
   const patches: any[] = [];
   const createdChildren: Array<{ parentId: string; title: string }> = [];
   let nodes: any[] = [];
@@ -86,7 +86,7 @@ function mountDetail(description: string, options?: { compact?: boolean; autoOpe
       changed = false;
       const nowMs = Date.parse("2026-12-07T00:00:00Z");
       const allGoals = [goal, ...(options?.allGoals ?? [])];
-      const tree = GoalDetail({ goal, allGoals, radar: health.evaluateGoalRadar(allGoals, options?.liveSessions ?? {}, nowMs), liveSessions: options?.liveSessions ?? {}, hosts: [], compact: options?.compact ?? false, nowMs, colors: { foregroundMuted: "#777777", statusDanger: "#ee0000" }, palette: {}, onPatchGoal: async (patch: unknown) => { patches.push(patch); return options?.patchResult?.(); }, onAddSubGoal: async (parentId: string, title: string) => { createdChildren.push({ parentId, title }); }, onRefreshSessions: options?.onRefreshSessions });
+      const tree = GoalDetail({ goal, allGoals, embeddedInInbox: options?.embeddedInInbox, radar: health.evaluateGoalRadar(allGoals, options?.liveSessions ?? {}, nowMs), liveSessions: options?.liveSessions ?? {}, hosts: [], compact: options?.compact ?? false, nowMs, colors: { foregroundMuted: "#777777", statusDanger: "#ee0000" }, palette: {}, onPatchGoal: async (patch: unknown) => { patches.push(patch); return options?.patchResult?.(); }, onAddSubGoal: async (parentId: string, title: string) => { createdChildren.push({ parentId, title }); }, onRefreshSessions: options?.onRefreshSessions });
       nodes = [];
       function visit(node: any, insidePressable = false) {
         if (Array.isArray(node)) node.forEach((child) => visit(child, insidePressable));
@@ -324,5 +324,41 @@ describe("issue priority in details", () => {
     view.render();
     view.find("accessibilityLabel", "优先级：紧急");
     view.find("accessibilityLabel", "优先级：未设置");
+  });
+});
+
+
+describe("issue identifiers in details", () => {
+  for (const compact of [false, true]) {
+    for (const embeddedInInbox of [false, true]) {
+      it(`hides identifiers in ${compact ? "compact" : "desktop"} ${embeddedInInbox ? "Inbox" : "standalone"} details and hierarchy`, () => {
+        const related = (id: string, identifier: string, extra: Partial<Goal> = {}) => goalSchema.parse({
+          id, identifier, title: `${id} title`, createdAt: "2026-12-07T00:00:00Z", updatedAt: "2026-12-07T00:00:00Z", ...extra,
+        });
+        const view = mountDetail("正文", {
+          autoOpenEdit: false, compact, embeddedInInbox,
+          goal: { identifier: "G-1", parentId: "parent", dependencies: ["dependency"] },
+          allGoals: [related("parent", "G-2"), related("child", "G-3", { parentId: "goal" }), related("dependency", "G-4"), related("downstream", "G-5", { dependencies: ["goal"] })],
+        });
+        const texts = view.nodes().filter((node) => node.type === "Text").map((node) => JSON.stringify(node.props.children)).join(" ");
+        assert.doesNotMatch(texts, /G-[1-5]/);
+        assert.match(texts, /parent title/);
+        assert.match(texts, /child title/);
+        if (!compact && !embeddedInInbox) view.find("accessibilityLabel", "复制编号 G-1");
+      });
+    }
+  }
+
+  it("searches sub-issues by identifier while showing their titles", () => {
+    const candidate = goalSchema.parse({ id: "candidate", identifier: "G-42", title: "Fix Inbox", createdAt: "2026-12-07T00:00:00Z", updatedAt: "2026-12-07T00:00:00Z" });
+    const view = mountDetail("正文", { autoOpenEdit: false, allGoals: [candidate] });
+    view.find("label", "绑定已有问题").onPress();
+    view.render();
+    view.find("accessibilityLabel", "搜索可绑定的子问题").onChangeText("G-42");
+    view.render();
+    view.find("accessibilityLabel", "绑定子问题 G-42 Fix Inbox");
+    const texts = view.nodes().filter((node) => node.type === "Text").map((node) => JSON.stringify(node.props.children)).join(" ");
+    assert.match(texts, /Fix Inbox/);
+    assert.doesNotMatch(texts, /G-42/);
   });
 });

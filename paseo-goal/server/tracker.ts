@@ -1689,7 +1689,10 @@ export class GoalTrackerEngine {
             : null;
         nextMap.set(key, {
           ...fresh,
+          branch: fresh.branch ?? remote.branch ?? prev?.branch ?? null,
           turnStartedAt,
+          lastUserMessage: fresh.lastUserMessage ?? remote.lastUserMessage ?? prev?.lastUserMessage ?? null,
+          lastUserMessageAt: fresh.lastUserMessageAt ?? remote.lastUserMessageAt ?? prev?.lastUserMessageAt ?? null,
           lastSummary: prev?.lastSummary ?? fresh.lastSummary,
         });
 
@@ -1823,6 +1826,7 @@ export class GoalTrackerEngine {
       agentId: agent.id,
       workspaceId: agent.workspaceId ?? prev?.workspaceId ?? null,
       workspaceName: prev?.workspaceName ?? null,
+      branch: prev?.branch ?? null,
       title: agent.title || prev?.title || agent.id.slice(0, 8),
       provider: agent.provider || prev?.provider || "",
       status: "running",
@@ -1832,6 +1836,8 @@ export class GoalTrackerEngine {
       pendingPermissionTitle: null,
       turnStartedAt: nowIso,
       lastActivityAt: nowIso,
+      lastUserMessage: prev?.lastUserMessage ?? null,
+      lastUserMessageAt: nowIso,
       lastSummary: prev?.lastSummary ?? null,
       parentSessionKey: prev?.parentSessionKey ?? null,
       background: prev?.background ?? false,
@@ -1900,6 +1906,7 @@ export class GoalTrackerEngine {
       agentId: agent.id,
       workspaceId: agent.workspaceId ?? prev?.workspaceId ?? null,
       workspaceName: prev?.workspaceName ?? null,
+      branch: prev?.branch ?? null,
       title: sessionTitle,
       provider: agent.provider || prev?.provider || "",
       status: outcome === "failed" ? "error" : "idle",
@@ -1909,6 +1916,8 @@ export class GoalTrackerEngine {
       pendingPermissionTitle: null,
       turnStartedAt: null,
       lastActivityAt: nowIso,
+      lastUserMessage: prev?.lastUserMessage ?? null,
+      lastUserMessageAt: prev?.lastUserMessageAt ?? null,
       lastSummary: lastSummary ?? prev?.lastSummary ?? null,
       parentSessionKey: prev?.parentSessionKey ?? null,
       background: prev?.background ?? false,
@@ -2156,6 +2165,7 @@ export class GoalTrackerEngine {
         agentId,
         workspaceId: null,
         workspaceName: null,
+        branch: null,
         title: agentId.slice(0, 8),
         provider: "",
         status: "running",
@@ -2165,11 +2175,24 @@ export class GoalTrackerEngine {
         pendingPermissionTitle: title ?? null,
         turnStartedAt: this.now().toISOString(),
         lastActivityAt: this.now().toISOString(),
+        lastUserMessage: null,
+        lastUserMessageAt: null,
         lastSummary: null,
         parentSessionKey: null,
         background: false,
       });
     }
+    this.emit();
+  }
+
+  updateLiveSessionUserMessage(serverIdInput: string | undefined, agentId: string, lastUserMessage: string): void {
+    const text = lastUserMessage.trim();
+    if (!text) return;
+    const serverId = serverIdInput || this.getSelfHostId();
+    const key = makeSessionKey(serverId, agentId);
+    const prev = this.liveSessions.get(key);
+    if (!prev || prev.lastUserMessage === text) return;
+    this.liveSessions.set(key, { ...prev, lastUserMessage: text });
     this.emit();
   }
 

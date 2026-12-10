@@ -10,6 +10,7 @@ export interface DiscoveredAgent {
   agentId: string;
   workspaceId: string | null;
   workspaceName: string | null;
+  branch: string | null;
   title: string;
   provider: string;
   status: LiveSessionStatus;
@@ -19,6 +20,8 @@ export interface DiscoveredAgent {
   pendingPermissionTitle: string | null;
   turnStartedAt: string | null;
   lastActivityAt: string | null;
+  lastUserMessage: string | null;
+  lastUserMessageAt: string | null;
   parentSessionKey: string | null;
   background: boolean;
   labels: Record<string, string>;
@@ -38,6 +41,26 @@ function normalizeStatus(status: unknown): LiveSessionStatus {
 function readString(val: unknown): string | null {
   return typeof val === "string" && val.trim().length > 0 ? val.trim() : null;
 }
+
+function formatPreviewLine(text: string, maxLen = 160): string {
+  const line = text.trim().replace(/\s+/g, " ");
+  return line.length > maxLen ? `${line.slice(0, maxLen)}…` : line;
+}
+
+function extractLastUserMessageFromEntries(
+  entries: ReadonlyArray<{ item?: { type?: string; text?: string } }>,
+): string | null {
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const item = entries[i]?.item;
+    if (item?.type === "user_message" && typeof item.text === "string" && item.text.trim().length > 0) {
+      return formatPreviewLine(item.text, 160);
+    }
+  }
+  return null;
+}
+
+const MAX_USER_MESSAGE_FETCHES_PER_SYNC = 24;
+const USER_MESSAGE_FETCH_CONCURRENCY = 4;
 
 export function extractParentSessionKey(
   serverId: string,
@@ -60,6 +83,7 @@ export class FleetBridge {
   private selfHost: { serverId: string; label: string } = { serverId: "local", label: "本机" };
   private hosts: HostInfo[] = [{ serverId: "local", label: "本机", self: true, status: "online" }];
   private remoteClients = new Map<string, PaseoApi>();
+  private lastUserMessageCache = new Map<string, { stamp: string | null; text: string | null }>();
 
   setLocalPaseo(paseo: PaseoApi | null): void {
     if (paseo) this.localPaseo = paseo;
@@ -150,6 +174,15 @@ export class FleetBridge {
     const hosts = await this.refreshHostDirectory(paseoInput);
     const discovered: DiscoveredAgent[] = [];
     const liveSessions: Record<string, LiveSession> = {};
+    const scannedServerIds = new Set<string>();
+    const pendingUserMessageFetches: Array<{
+      key: string;
+      client: PaseoApi;
+      agentId: string;
+      stamp: string | null;
+      lastActivityAt: string | null;
+      rec: DiscoveredAgent;
+    }> = [];
 
     const tasks = hosts
       .filter((h) => h.self || h.status === "online")
@@ -161,10 +194,13 @@ export class FleetBridge {
             client.agents.list({ page: { limit: 100 } }).catch(() => ({ entries: [] })),
             client.workspaces.list({ page: { limit: 100 } }).catch(() => ({ entries: [] })),
           ]);
+          scannedServerIds.add(host.serverId);
 
           const wsNames = new Map<string, string>();
+          const wsBranches = new Map<string, string | null>();
           for (const ws of wsRes.entries ?? []) {
             wsNames.set(ws.id, ws.title || ws.name || ws.id);
+            wsBranches.set(ws.id, readString(ws.gitRuntime?.currentBranch));
           }
 
           for (const entry of agentRes.entries ?? []) {
@@ -178,7 +214,15 @@ export class FleetBridge {
             const parentKey = extractParentSessionKey(host.serverId, null, labels);
             const wsId = ag.workspaceId ?? null;
             const wsName = wsId ? (wsNames.get(wsId) ?? null) : null;
+            const branch =
+              readString(entry.project?.checkout?.currentBranch) ??
+              (wsId ? (wsBranches.get(wsId) ?? null) : null);
             const key = makeSessionKey(host.serverId, ag.id);
+            const lastUserMessageAt = readString(ag.lastUserMessageAt);
+            const lastActivityAt = ag.updatedAt ?? ag.createdAt ?? null;
+            const cacheStamp = lastUserMessageAt ?? lastActivityAt;
+            const cachedUserMsg = this.lastUserMessageCache.get(key);
+            const initialUserMsg = cachedUserMsg ? cachedUserMsg.text : null;
 
             const rec: DiscoveredAgent = {
               serverId: host.serverId,
@@ -186,6 +230,7 @@ export class FleetBridge {
               agentId: ag.id,
               workspaceId: wsId,
               workspaceName: wsName,
+              branch,
               title: ag.title || `${ag.provider} · ${ag.id.slice(0, 6)}`,
               provider: ag.provider || "",
               status: rawStatus,
@@ -194,7 +239,9 @@ export class FleetBridge {
               pendingPermissionId: readString(firstPerm?.id),
               pendingPermissionTitle: readString(firstPerm?.title) ?? readString(firstPerm?.description) ?? null,
               turnStartedAt: ag.activeTurn?.startedAt ?? null,
-              lastActivityAt: ag.updatedAt ?? ag.createdAt ?? null,
+              lastActivityAt,
+              lastUserMessage: initialUserMsg,
+              lastUserMessageAt,
               parentSessionKey: parentKey,
               background: Boolean(ag.background),
               labels,
@@ -210,6 +257,7 @@ export class FleetBridge {
               agentId: rec.agentId,
               workspaceId: rec.workspaceId,
               workspaceName: rec.workspaceName,
+              branch: rec.branch,
               title: rec.title,
               provider: rec.provider,
               status: rec.status,
@@ -219,10 +267,27 @@ export class FleetBridge {
               pendingPermissionTitle: rec.pendingPermissionTitle,
               turnStartedAt: rec.turnStartedAt,
               lastActivityAt: rec.lastActivityAt,
+              lastUserMessage: rec.lastUserMessage,
+              lastUserMessageAt: rec.lastUserMessageAt,
               lastSummary: null,
               parentSessionKey: rec.parentSessionKey,
               background: rec.background,
             };
+
+            const needsUserMsgFetch =
+              !rec.background &&
+              (lastUserMessageAt !== null || rawStatus !== "initializing") &&
+              (!cachedUserMsg || cachedUserMsg.stamp !== cacheStamp);
+            if (needsUserMsgFetch) {
+              pendingUserMessageFetches.push({
+                key,
+                client,
+                agentId: ag.id,
+                stamp: cacheStamp,
+                lastActivityAt,
+                rec,
+              });
+            }
           }
         } catch {
           // One unreachable host must not break the rest of the fleet.
@@ -230,6 +295,41 @@ export class FleetBridge {
       });
 
     await Promise.all(tasks);
+
+    if (pendingUserMessageFetches.length > 0) {
+      pendingUserMessageFetches.sort((a, b) => {
+        const at = a.lastActivityAt ? Date.parse(a.lastActivityAt) : 0;
+        const bt = b.lastActivityAt ? Date.parse(b.lastActivityAt) : 0;
+        return (Number.isFinite(bt) ? bt : 0) - (Number.isFinite(at) ? at : 0);
+      });
+      const batch = pendingUserMessageFetches.slice(0, MAX_USER_MESSAGE_FETCHES_PER_SYNC);
+      let cursor = 0;
+      const workerCount = Math.min(USER_MESSAGE_FETCH_CONCURRENCY, batch.length);
+      await Promise.all(
+        Array.from({ length: workerCount }, async () => {
+          while (cursor < batch.length) {
+            const item = batch[cursor++];
+            const result = await this.fetchLastUserMessageFromClient(item.client, item.agentId);
+            if (!result.ok) continue;
+            this.lastUserMessageCache.set(item.key, { stamp: item.stamp, text: result.text });
+            item.rec.lastUserMessage = result.text;
+            if (liveSessions[item.key]) {
+              liveSessions[item.key].lastUserMessage = result.text;
+            }
+          }
+        }),
+      );
+    }
+
+    // Evict stale cache entries for hosts that were successfully scanned
+    for (const [key] of this.lastUserMessageCache) {
+      const sepIdx = key.indexOf(":");
+      const sid = sepIdx > 0 ? key.slice(0, sepIdx) : "";
+      if (scannedServerIds.has(sid) && !(key in liveSessions)) {
+        this.lastUserMessageCache.delete(key);
+      }
+    }
+
     return { selfHost: this.getSelfHost(), hosts, discovered, liveSessions };
   }
 
@@ -257,6 +357,36 @@ export class FleetBridge {
     const client = await this.getClient(serverId);
     if (!client) throw new Error(`目标主机 ${serverId} 当前离线，无法发送恢复指令。`);
     await client.agents.ref(agentId).send(text);
+  }
+
+  private async fetchLastUserMessageFromClient(
+    client: PaseoApi,
+    agentId: string,
+  ): Promise<{ ok: boolean; text: string | null }> {
+    try {
+      const res = await client.agents.ref(agentId).timeline.refetch({
+        direction: "tail",
+        limit: 30,
+        wholeTurns: true,
+      });
+      const entries = (res as { entries?: Array<{ item?: { type?: string; text?: string } }> })?.entries ?? [];
+      return { ok: true, text: extractLastUserMessageFromEntries(entries) };
+    } catch {
+      return { ok: false, text: null };
+    }
+  }
+
+  async fetchLastUserMessage(serverId: string, agentId: string): Promise<string | null> {
+    const client = await this.getClient(serverId);
+    if (!client) return null;
+    const result = await this.fetchLastUserMessageFromClient(client, agentId);
+    if (result.ok) {
+      const key = makeSessionKey(serverId, agentId);
+      const prev = this.lastUserMessageCache.get(key);
+      this.lastUserMessageCache.set(key, { stamp: prev?.stamp ?? null, text: result.text });
+      return result.text;
+    }
+    return null;
   }
 
   async fetchLastTurnSummary(serverId: string, agentId: string, turnId: string | null): Promise<string | null> {
@@ -356,5 +486,6 @@ export class FleetBridge {
 
   dispose(): void {
     this.remoteClients.clear();
+    this.lastUserMessageCache.clear();
   }
 }

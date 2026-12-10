@@ -387,6 +387,37 @@ export function getDisplayedIssueIds(
   return ids;
 }
 
+export function filterBindableSessions(
+  liveSessions: Readonly<Record<string, LiveSession>>,
+  boundSessions: readonly BoundSession[],
+  search: string,
+): LiveSession[] {
+  const boundKeys = new Set(boundSessions.map((s) => `${s.serverId}:${s.agentId}`));
+  const q = search.trim().toLowerCase();
+  const rank = (s: LiveSession) =>
+    s.attentionReason === "permission" ? 0 : isSessionActive(s) ? 1 : s.status === "idle" ? 2 : 3;
+  const activityTs = (s: LiveSession) => {
+    const raw = s.lastUserMessageAt ?? s.lastActivityAt;
+    if (!raw) return 0;
+    const ts = Date.parse(raw);
+    return Number.isFinite(ts) ? ts : 0;
+  };
+  return Object.values(liveSessions)
+    .filter((s) => !s.background && !boundKeys.has(s.key))
+    .filter((s) => {
+      if (!q) return true;
+      return (
+        s.title.toLowerCase().includes(q) ||
+        (s.branch ?? "").toLowerCase().includes(q) ||
+        s.hostLabel.toLowerCase().includes(q) ||
+        (s.lastUserMessage ?? "").toLowerCase().includes(q) ||
+        (s.workspaceName ?? "").toLowerCase().includes(q) ||
+        s.provider.toLowerCase().includes(q)
+      );
+    })
+    .sort((a, b) => rank(a) - rank(b) || activityTs(b) - activityTs(a));
+}
+
 export function resolveInitialView(
   inboxCount: number,
   hasInitialGoalParam = false,

@@ -4,7 +4,7 @@ import { createRequire } from "node:module";
 import { describe, it } from "node:test";
 import { runInNewContext } from "node:vm";
 import ts from "typescript";
-import { goalSchema } from "../shared/contracts.ts";
+import { goalSchema, liveSessionSchema, type LiveSession } from "../shared/contracts.ts";
 import * as health from "../shared/health.ts";
 import * as deadline from "../shared/deadline.ts";
 import * as computation from "../shared/computation.ts";
@@ -12,7 +12,7 @@ import * as labels from "../shared/labels.ts";
 import * as linearViewModel from "./linear-view-model.ts";
 
 // Exercise the real component's handlers and effect dependencies without a native UI runtime.
-function mountDetail(description: string, options?: { compact?: boolean; autoOpenEdit?: boolean }) {
+function mountDetail(description: string, options?: { compact?: boolean; autoOpenEdit?: boolean; liveSessions?: Record<string, LiveSession> }) {
   const require = createRequire(import.meta.url);
   const slots: any[] = [];
   let cursor = 0;
@@ -80,7 +80,7 @@ function mountDetail(description: string, options?: { compact?: boolean; autoOpe
       pending = [];
       changed = false;
       const nowMs = Date.parse("2026-12-07T00:00:00Z");
-      const tree = GoalDetail({ goal, allGoals: [goal], radar: health.evaluateGoalRadar([goal], {}, nowMs), liveSessions: {}, hosts: [], compact: options?.compact ?? false, nowMs, colors: {}, palette: {}, onPatchGoal: async (patch: unknown) => { patches.push(patch); } });
+      const tree = GoalDetail({ goal, allGoals: [goal], radar: health.evaluateGoalRadar([goal], options?.liveSessions ?? {}, nowMs), liveSessions: options?.liveSessions ?? {}, hosts: [], compact: options?.compact ?? false, nowMs, colors: {}, palette: {}, onPatchGoal: async (patch: unknown) => { patches.push(patch); } });
       nodes = [];
       function visit(node: any, insidePressable = false) {
         if (Array.isArray(node)) node.forEach((child) => visit(child, insidePressable));
@@ -164,5 +164,55 @@ describe("goal description Markdown editing", () => {
     assert.equal(editBtn.accessibilityRole, "button");
     view.openEdit();
     assert.equal(view.input().value, markdown);
+  });
+
+  it("displays session title first, then branch, host, and latest user message when binding a session", () => {
+    const session = liveSessionSchema.parse({
+      key: "mac:ag_1",
+      serverId: "mac",
+      hostLabel: "MacBook-Pro",
+      agentId: "ag_1",
+      title: "修复 Inbox 排序问题",
+      branch: "scrawny-piranha",
+      provider: "codex",
+      status: "idle",
+      lastUserMessage: "请优先展示标题、分支名、主机和最新一次用户消息",
+      lastUserMessageAt: "2026-12-07T00:00:00Z",
+    });
+    const view = mountDetail("正文", { autoOpenEdit: false, liveSessions: { [session.key]: session } });
+
+    // Open the Assign session panel
+    const assignTrigger = view.nodes().find((node) =>
+      node.type === "Pressable" && JSON.stringify(node.props.children).includes("Assign session"),
+    );
+    assert.ok(assignTrigger, "Expected Assign session trigger button");
+    assignTrigger.props.onPress();
+    view.render();
+
+    const row = view.nodes().find((node) => node.props.accessibilityLabel === "绑定会话 修复 Inbox 排序问题");
+    assert.ok(row, "Expected bindable session row");
+
+    // Collect rendered Text elements in visual order inside the session row
+    const texts: string[] = [];
+    const readText = (node: any): string => {
+      if (typeof node === "string" || typeof node === "number") return String(node);
+      if (Array.isArray(node)) return node.map(readText).join("");
+      if (node && typeof node === "object" && node.props) return readText(node.props.children);
+      return "";
+    };
+    const collect = (node: any) => {
+      if (Array.isArray(node)) node.forEach(collect);
+      else if (node && typeof node === "object" && node.props) {
+        if (node.type === "Text") texts.push(readText(node.props.children));
+        else collect(node.props.children);
+      }
+    };
+    collect(row);
+    const joined = texts.join(" | ");
+    const idxTitle = joined.indexOf("修复 Inbox 排序问题");
+    const idxBranch = joined.indexOf("scrawny-piranha");
+    const idxHost = joined.indexOf("@MacBook-Pro");
+    const idxMsg = joined.indexOf("请优先展示标题、分支名、主机和最新一次用户消息");
+    assert.ok(idxTitle >= 0 && idxBranch > idxTitle && idxHost > idxBranch && idxMsg > idxHost, `Unexpected order: ${joined}`);
   });
 });

@@ -257,13 +257,20 @@ The tracker consumes reports while this session is idle. Task completion does no
       options.onPaseo?.(context.paseo);
       const tracker = await options.getTracker();
       if (!tracker) return;
+      const selfId = tracker.getSelfHostId();
       await tracker.onTurnBefore({
-        serverId: tracker.getSelfHostId(),
+        serverId: selfId,
         id: agent.id,
         workspaceId: agent.workspaceId,
         title: agent.title,
         provider: agent.provider,
       });
+      void options.fleet
+        .fetchLastUserMessage(selfId, agent.id)
+        .then((msg) => {
+          if (msg) tracker.updateLiveSessionUserMessage(selfId, agent.id, msg);
+        })
+        .catch(() => undefined);
     }),
   );
 

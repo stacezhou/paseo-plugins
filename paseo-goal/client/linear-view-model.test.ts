@@ -6,6 +6,7 @@ import {
   buildInboxItems,
   computeIssueGroups,
   computeRangeSelection,
+  filterBindableSessions,
   getDisplayedIssueIds,
   getGoalOpenAttentions,
   resolveInitialView,
@@ -243,5 +244,86 @@ describe("linear-view-model", () => {
     assert.equal(resolveInitialView(5, false), "inbox");
     assert.equal(resolveInitialView(3, true), "issues");
     assert.equal(resolveInitialView(0, true), "issues");
+  });
+
+  it("filters bindable sessions by title, branch, host, or latest user message and sorts by status then recency", () => {
+    const live = {
+      "h1:a1": liveSessionSchema.parse({
+        key: "h1:a1",
+        serverId: "h1",
+        hostLabel: "MacBook",
+        agentId: "a1",
+        title: "优化缓存",
+        branch: "feat/cache-v2",
+        status: "idle",
+        lastUserMessage: "帮我检查 Redis 连接池超时",
+        lastUserMessageAt: "2026-12-10T09:00:00Z",
+      }),
+      "h2:a2": liveSessionSchema.parse({
+        key: "h2:a2",
+        serverId: "h2",
+        hostLabel: "GPU-Node",
+        agentId: "a2",
+        title: "训练脚本",
+        branch: "exp/lr-sweep",
+        status: "running",
+        lastUserMessage: "跑一轮 8 卡基线评测",
+        lastUserMessageAt: "2026-12-10T08:00:00Z",
+      }),
+      "h1:a3": liveSessionSchema.parse({
+        key: "h1:a3",
+        serverId: "h1",
+        hostLabel: "MacBook",
+        agentId: "a3",
+        title: "更新文档",
+        branch: "docs/readme",
+        status: "idle",
+        lastUserMessage: "补充安装说明",
+        lastUserMessageAt: "2026-12-10T10:00:00Z",
+      }),
+      "h1:bg": liveSessionSchema.parse({
+        key: "h1:bg",
+        serverId: "h1",
+        hostLabel: "MacBook",
+        agentId: "bg",
+        title: "后台任务",
+        status: "running",
+        background: true,
+      }),
+    };
+    const bound = [
+      {
+        serverId: "h1",
+        hostLabel: "MacBook",
+        agentId: "a3",
+        workspaceId: null,
+        workspaceName: null,
+        title: "更新文档",
+        provider: "codex",
+        role: "primary" as const,
+        boundAt: "2026-12-10T10:00:00Z",
+      },
+    ];
+
+    // Running comes before idle; background and already-bound are excluded
+    assert.deepEqual(
+      filterBindableSessions(live, bound, "").map((s) => s.key),
+      ["h2:a2", "h1:a1"],
+    );
+    // Search by branch name
+    assert.deepEqual(
+      filterBindableSessions(live, bound, "cache-v2").map((s) => s.key),
+      ["h1:a1"],
+    );
+    // Search by latest user message
+    assert.deepEqual(
+      filterBindableSessions(live, bound, "redis").map((s) => s.key),
+      ["h1:a1"],
+    );
+    // Search by host label
+    assert.deepEqual(
+      filterBindableSessions(live, bound, "gpu-node").map((s) => s.key),
+      ["h2:a2"],
+    );
   });
 });

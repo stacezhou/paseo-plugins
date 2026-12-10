@@ -11,7 +11,6 @@ import type {
   LiveSession,
   RecoveryMode,
 } from "../shared/contracts";
-import { isSessionActive } from "../shared/computation";
 import { normalizeLabels } from "../shared/labels";
 import {
   formatClock,
@@ -26,7 +25,7 @@ import { addDaysDeadline, deadlineTimezoneLabel, formatDeadlineAt, formatDeadlin
 import { ComputationTasks } from "./computation-tasks";
 import { GoalTimeline } from "./goal-timeline";
 import { KeyResults } from "./key-results";
-import { getGoalOpenAttentions, pickPrimarySessions, type LiveInboxItem } from "./linear-view-model";
+import { filterBindableSessions, getGoalOpenAttentions, pickPrimarySessions, type LiveInboxItem } from "./linear-view-model";
 import { ActionBtn, LiveDot, MONO_FONT, ProviderBadge, StatusRing, WorkingCapsule } from "./primitives";
 import {
   dueDatePresets,
@@ -310,25 +309,10 @@ export function GoalDetail({
     [allGoals, goal.id, goal.dependencies],
   );
 
-  const availableSessions = useMemo(() => {
-    const boundKeys = new Set(goal.sessions.map((s) => `${s.serverId}:${s.agentId}`));
-    const q = sessionSearch.trim().toLowerCase();
-    return Object.values(liveSessions)
-      .filter((s) => !s.background && !boundKeys.has(s.key))
-      .filter((s) => {
-        if (!q) return true;
-        return (
-          s.title.toLowerCase().includes(q) ||
-          s.hostLabel.toLowerCase().includes(q) ||
-          (s.workspaceName ?? "").toLowerCase().includes(q) ||
-          s.provider.toLowerCase().includes(q)
-        );
-      })
-      .sort((a, b) => {
-        const rank = (s: LiveSession) => (s.attentionReason === "permission" ? 0 : isSessionActive(s) ? 1 : s.status === "idle" ? 2 : 3);
-        return rank(a) - rank(b);
-      });
-  }, [liveSessions, goal.sessions, sessionSearch]);
+  const availableSessions = useMemo(
+    () => filterBindableSessions(liveSessions, goal.sessions, sessionSearch),
+    [liveSessions, goal.sessions, sessionSearch],
+  );
 
   const onlineHosts = useMemo(() => hosts.filter((h) => h.self || h.status === "online"), [hosts]);
   const presets = useMemo(() => dueDatePresets(nowMs, goal.dueAt), [nowMs, goal.dueAt]);
@@ -671,8 +655,8 @@ export function GoalDetail({
               ? formatShortRelativeTime(live.lastActivityAt, nowMs)
               : null;
           const subMeta = [
+            live?.branch || item.workspaceName || null,
             `@${item.hostLabel}`,
-            item.workspaceName || null,
             subTime,
           ].filter(Boolean).join(" · ");
 
@@ -810,27 +794,32 @@ export function GoalDetail({
             <TextInput
               value={sessionSearch}
               onChangeText={setSessionSearch}
-              placeholder="搜索会话标题或主机…"
-              placeholderTextColor={colors.foregroundMuted}
-              style={{
-                height: 28,
-                fontSize: 12,
-                color: colors.foreground,
-                backgroundColor: palette.subtle,
-                borderWidth: hairline(),
-                borderColor: palette.borderStrong,
-                borderRadius: 5,
-                paddingHorizontal: 8,
-              }}
+              placeholder="搜索标题、分支、主机或最新消息…"
+              placeholderTextColor={palette.textMuted}
+              style={[
+                {
+                  height: 28,
+                  fontSize: 12,
+                  color: colors.foreground,
+                  backgroundColor: palette.subtle,
+                  borderWidth: hairline(),
+                  borderColor: palette.borderStrong,
+                  borderRadius: 5,
+                  paddingHorizontal: 8,
+                },
+                borderlessInputStyle(),
+              ]}
             />
             {availableSessions.length === 0 ? (
               <Text style={{ fontSize: 11.5, color: colors.foregroundMuted, paddingVertical: 2 }}>暂无可绑定的会话</Text>
-            ) : availableSessions.slice(0, 6).map((s) => {
+            ) : availableSessions.slice(0, 8).map((s) => {
               const vis = sessionVisual(s, colors);
               return (
                 <Pressable
                   key={s.key}
                   disabled={busy}
+                  accessibilityRole="button"
+                  accessibilityLabel={`绑定会话 ${s.title}`}
                   onPress={async () => {
                     await onBindSession({
                       goalId: goal.id,
@@ -844,21 +833,58 @@ export function GoalDetail({
                     });
                     setActivePanel("none");
                   }}
-                  style={{
-                    paddingVertical: 5,
+                  style={({ pressed }) => ({
+                    paddingVertical: 6,
                     paddingHorizontal: 7,
-                    borderRadius: 5,
-                    flexDirection: "row",
-                    alignItems: "center",
-                    justifyContent: "space-between",
-                    gap: 6,
-                  }}
+                    borderRadius: 6,
+                    backgroundColor: pressed ? palette.hover : "transparent",
+                    gap: 3,
+                  })}
                 >
-                  <View style={{ flex: 1, minWidth: 0 }}>
-                    <Text numberOfLines={1} style={{ fontSize: 12, color: colors.foreground }}>{s.title}</Text>
-                    <Text numberOfLines={1} style={{ fontSize: 10.5, color: colors.foregroundMuted }}>@{s.hostLabel} · {vis.label}</Text>
+                  {/* Row 1: Session Title (primary) + Bind CTA */}
+                  <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                    <Text
+                      numberOfLines={1}
+                      style={{ flex: 1, minWidth: 0, fontSize: 12.5, fontWeight: "500", color: colors.foreground }}
+                    >
+                      {s.title}
+                    </Text>
+                    <Text style={{ fontSize: 11, fontWeight: "500", color: colors.accent, flexShrink: 0 }}>绑定</Text>
                   </View>
-                  <Text style={{ fontSize: 11, color: colors.accent }}>绑定</Text>
+
+                  {/* Row 2: Branch -> Host -> Status */}
+                  <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
+                    {s.branch ? (
+                      <View style={{ flexDirection: "row", alignItems: "center", gap: 3, maxWidth: "60%" }}>
+                        <Icon name="GitBranch" size={10.5} color={colors.foregroundMuted} />
+                        <Text
+                          numberOfLines={1}
+                          style={{ fontSize: 11, fontFamily: MONO_FONT, color: colors.foregroundMuted, flexShrink: 1 }}
+                        >
+                          {s.branch}
+                        </Text>
+                      </View>
+                    ) : null}
+                    <Text numberOfLines={1} style={{ fontSize: 11, color: colors.foregroundMuted }}>
+                      @{s.hostLabel}
+                    </Text>
+                    <Text numberOfLines={1} style={{ fontSize: 10.5, color: vis.color }}>
+                      · {vis.label}
+                    </Text>
+                  </View>
+
+                  {/* Row 3: Latest User Message */}
+                  {s.lastUserMessage ? (
+                    <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+                      <Icon name="MessageSquare" size={10} color={palette.textMuted} />
+                      <Text
+                        numberOfLines={1}
+                        style={{ flex: 1, minWidth: 0, fontSize: 11, color: palette.textMuted }}
+                      >
+                        {s.lastUserMessage}
+                      </Text>
+                    </View>
+                  ) : null}
                 </Pressable>
               );
             })}

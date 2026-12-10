@@ -19,6 +19,18 @@ const snapshot = (title = "Root") => trackerSnapshotSchema.parse({
 });
 
 describe("multi-host goals", () => {
+  it("defaults legacy priorities when loading snapshots and merging retained host caches", () => {
+    const store = new FleetStore();
+    const raw = snapshot();
+    delete (raw.goals[0] as Partial<typeof raw.goals[0]>).priority;
+    store.register("A", "Host A", client()).update(raw);
+    assert.equal(store.read()[0].snapshot!.goals[0].priority, 0);
+    // A fleet singleton can retain snapshots produced by an older client bundle.
+    delete (store.read()[0].snapshot!.goals[0] as Partial<typeof raw.goals[0]>).priority;
+    assert.equal(mergeFleet(store.read(), null)!.goals[0].priority, 0);
+    assert.equal(raw.goals[0].priority, undefined, "normalization must not mutate source snapshots");
+  });
+
   it("shows every host by default and isolates colliding goal IDs, trees and dependencies", () => {
     const store = new FleetStore();
     store.register("A", "Host A", client()).update(snapshot("A root"));

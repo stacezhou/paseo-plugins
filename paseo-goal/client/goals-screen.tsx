@@ -5,7 +5,7 @@ import { copyText, Icon, Loading, ScrollView, TextInput, useToast } from "@getpa
 import type { Goal, GoalStatus, LiveSession } from "../shared/contracts";
 import { evaluateGoalRadar, formatDueShort, getChildren, type GoalHealth } from "../shared/health";
 import { goalSettings } from "../shared/settings";
-import { ISSUE_PRIORITIES } from "../shared/priority";
+import { getIssuePriority, ISSUE_PRIORITIES } from "../shared/priority";
 import { IssueViewControls, hasIssueFilters } from "./issue-view-controls";
 import { DEFAULT_ISSUE_VIEW, DEFAULT_INBOX_VIEW, type IssueViewOptions } from "./issue-view-options";
 import { parseQuickGoalInput } from "../shared/labels";
@@ -812,7 +812,7 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
                 gap: 6,
               }}
             >
-              <Icon icon={ISSUE_PRIORITIES[g.priority].icon} size={12} color={colors.foregroundMuted} />
+              <Icon icon={getIssuePriority(g.priority).icon} size={12} color={colors.foregroundMuted} />
               {g.identifier ? (
                 <Text style={{ fontSize: 11.5, fontFamily: MONO_FONT, color: palette.textMuted }}>{g.identifier}</Text>
               ) : null}
@@ -956,7 +956,7 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
               />
             ) : null}
 
-            <Icon icon={ISSUE_PRIORITIES[g.priority].icon} size={14} color={colors.foregroundMuted} />
+            <Icon icon={getIssuePriority(g.priority).icon} size={14} color={colors.foregroundMuted} />
             <Text style={{ minWidth: 34, fontSize: 12, fontFamily: MONO_FONT, color: palette.textMuted }}>
               {g.identifier || "—"}
             </Text>
@@ -1404,7 +1404,7 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
                               {item.goal.identifier}
                             </Text>
                           ) : null}
-                          <Icon icon={ISSUE_PRIORITIES[item.goal.priority].icon} size={12} color={colors.foregroundMuted} />
+                          <Icon icon={getIssuePriority(item.goal.priority).icon} size={12} color={colors.foregroundMuted} />
                           <StatusRing status={item.goal.status} size={12} colors={colors} />
                         </View>
                       </View>

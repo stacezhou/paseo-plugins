@@ -1,4 +1,5 @@
 import type { PluginClientContext } from "@getpaseo/plugin/client";
+import { getIssuePriority } from "../shared/priority.ts";
 import type {
   Goal,
   GoalInput,
@@ -71,6 +72,7 @@ export function scopeSnapshot(hostId: string, snapshot: TrackerSnapshot): Tracke
     hosts: snapshot.hosts.map((h) => ({ ...h, serverId: sessionHost(h.serverId) })),
     goals: snapshot.goals.map((g): Goal => ({
       ...g,
+      priority: getIssuePriority(g.priority).value,
       id: goalKey(hostId, g.id),
       parentId: g.parentId ? goalKey(hostId, g.parentId) : null,
       dependencies: g.dependencies.map((id) => goalKey(hostId, id)),
@@ -198,7 +200,11 @@ export function mergeFleet(hosts: readonly TrackerHost[], hostId: string | null)
     selfHostId: hostId ?? snapshots[0].host.hostId,
     selfHostLabel: selected[0]?.label ?? "",
     hosts: [...directory.values()],
-    goals: snapshots.flatMap(({ snapshot }) => snapshot.goals),
+    // The shared fleet survives reloads and may still contain older host snapshots.
+    goals: snapshots.flatMap(({ snapshot }) => snapshot.goals.map((goal) => {
+      const priority = getIssuePriority(goal.priority).value;
+      return goal.priority === priority ? goal : { ...goal, priority };
+    })),
     liveSessions,
     error: selected.filter((h) => h.error).map((h) => `${h.label}: ${h.error}`).join("；") || null,
   };

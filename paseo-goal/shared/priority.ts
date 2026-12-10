@@ -18,3 +18,8 @@ export const ISSUE_PRIORITIES = [
   { value: 3, label: "中", icon: priorityBars(2) },
   { value: 4, label: "低", icon: priorityBars(1) },
 ] as const satisfies readonly { value: GoalPriority; label: string; icon: PluginSvgIcon }[];
+
+/** Older host snapshots and client caches can predate the priority field. */
+export function getIssuePriority(value: unknown): (typeof ISSUE_PRIORITIES)[number] {
+  return ISSUE_PRIORITIES.find((priority) => priority.value === value) ?? ISSUE_PRIORITIES[0];
+}

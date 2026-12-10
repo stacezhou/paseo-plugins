@@ -6,6 +6,7 @@ import ts from "typescript";
 import { goalSchema, type Goal } from "../shared/contracts.ts";
 import * as health from "../shared/health.ts";
 import * as labels from "../shared/labels.ts";
+import * as priority from "../shared/priority.ts";
 import { ISSUE_PRIORITIES } from "../shared/priority.ts";
 import * as fleet from "./fleet-store.ts";
 import * as model from "./linear-view-model.ts";
@@ -24,6 +25,7 @@ function mountScreen(config: {
   noSnapshot?: boolean;
   hosts?: any[];
   params?: Record<string, string>;
+  compact?: boolean;
 } = {}) {
   const slots: any[] = [];
   let cursor = 0;
@@ -77,13 +79,13 @@ function mountScreen(config: {
     require(id: string) {
       if (id === "react") return react;
       if (id === "react/jsx-runtime") return { jsx: element, jsxs: element, Fragment: "Fragment" };
-      if (id === "react-native") return { Platform: { OS: "web" }, Pressable: "Pressable", Text: "Text", View: "View", useWindowDimensions: () => ({ width: 1200, height: 800 }) };
+      if (id === "react-native") return { Platform: { OS: "web" }, Pressable: "Pressable", Text: "Text", View: "View", useWindowDimensions: () => ({ width: config.compact ? 390 : 1200, height: 800 }) };
       if (id === "@getpaseo/plugin/client") return { useSettings: () => state.settings };
       if (id === "@getpaseo/plugin/client/ui") return { Icon: "Icon", Loading: "Loading", ScrollView: "ScrollView", TextInput: "TextInput", useToast: () => ({ show() {}, error() {} }) };
       if (id === "../shared/health") return health;
       if (id === "../shared/labels") return labels;
       if (id === "../shared/settings") return { goalSettings: {} };
-      if (id === "../shared/priority") return { ISSUE_PRIORITIES };
+      if (id === "../shared/priority") return priority;
       if (id === "./fleet-store") return fleet;
       if (id === "./fleet-tracker") return { useFleetGoalTracker: () => state.tracker };
       if (id === "./goal-detail") return { GoalDetail: "GoalDetail" };
@@ -113,7 +115,7 @@ function mountScreen(config: {
       changed = false;
       effects = [];
       nodes = [];
-      const tree = exports.GoalsScreen({ theme: { colors: {} }, layout: { compact: false }, navigation: {}, params: state.params, host: { id: "mac" } });
+      const tree = exports.GoalsScreen({ theme: { colors: {} }, layout: { compact: config.compact ?? false }, navigation: {}, params: state.params, host: { id: "mac" } });
       function visit(node: any) {
         if (Array.isArray(node)) node.forEach(visit);
         else if (node && typeof node === "object" && node.props) {
@@ -141,6 +143,18 @@ function mountScreen(config: {
 }
 
 describe("issue screen startup", () => {
+  it("renders cached issues with missing or invalid priority as unset", () => {
+    for (const compact of [false, true]) {
+      for (const defaultIssueView of ["issues", "inbox"]) {
+        for (const priority of [undefined, null, -1, 5, 1.5, "2"]) {
+          const legacy = { ...goal("legacy", "in_review"), priority } as unknown as Goal;
+          const screen = mountScreen({ compact, goals: [legacy], settings: { status: "ready", values: { defaultIssueView } } });
+          assert.ok(screen.nodes().some((node) => node.type === "Icon" && node.props.icon === ISSUE_PRIORITIES[0].icon));
+        }
+      }
+    }
+  });
+
   it("waits for persisted preferences before selecting the requested empty Inbox", () => {
     const screen = mountScreen({ settings: { status: "loading" } });
     screen.find("Loading");

@@ -7,8 +7,9 @@ import { computationRegistrationSchema, liveSessionSchema, type ComputationTask 
 import type { FleetBridge } from "./fleet.ts";
 import { MemoryGoalStore } from "./store.ts";
 import { GoalTrackerEngine, type GoalNotifier } from "./tracker.ts";
+import { createGoalNotifier } from "./notifications.ts";
 
-async function fixture(options: { autoNudge?: boolean; notifierFails?: boolean } = {}) {
+async function fixture(options: { autoNudge?: boolean; notifierFails?: boolean; inboxOnly?: boolean } = {}) {
   const dir = await mkdtemp(join(tmpdir(), "goal-computation-"));
   let clock = Math.floor(Date.now() / 1000) * 1000;
   let notificationFailure = options.notifierFails ?? false;
@@ -39,7 +40,10 @@ async function fixture(options: { autoNudge?: boolean; notifierFails?: boolean }
     notifications.push(input);
     return { status: "sent", notificationId: "test" };
   } };
-  const tracker = new GoalTrackerEngine({ store, fleet, notifier, now: () => new Date(clock), computationGraceMs: 60_000 });
+  const effectiveNotifier = options.inboxOnly
+    ? createGoalNotifier(notifier, { read: async () => ({ status: "ready", revision: "r1", values: { systemNotifications: false } }) })
+    : notifier;
+  const tracker = new GoalTrackerEngine({ store, fleet, notifier: effectiveNotifier, now: () => new Date(clock), computationGraceMs: 60_000 });
   await tracker.initialize();
   await tracker.saveGoal({ id: "goal", title: "Process records", description: "", status: "in_progress", recoveryMode: "auto_continue" });
   await tracker.bindSession({ goalId: "goal", serverId: "self", agentId: "agent" });
@@ -66,6 +70,30 @@ async function fixture(options: { autoNudge?: boolean; notifierFails?: boolean }
 }
 
 describe("background computation tracker", () => {
+  for (const autoNudge of [false, true]) {
+    it(`keeps computation attention with Inbox-only reminders (auto-nudge: ${autoNudge})`, async () => {
+      const f = await fixture({ inboxOnly: true, autoNudge });
+      try {
+        await f.report("running", 10);
+        await f.register();
+        await f.idle();
+        f.advance(1000);
+        await f.report("failed", 20);
+        await f.tracker.pollComputations();
+        f.advance(61_000);
+        await f.tracker.pollComputations();
+        assert.equal(f.notifications.length, 0);
+        assert.ok(f.task().attentionAt);
+        assert.ok(f.task().handledAt, "intentionally muted reminders must not retry every poll");
+        assert.equal(f.task().acknowledgedAt, null, "Inbox attention remains unacknowledged");
+        assert.equal(f.prompts.length, autoNudge ? 1 : 0);
+        assert.equal(f.tracker.snapshot().error, null);
+      } finally {
+        await f.close();
+      }
+    });
+  }
+
   it("persists observer timing, preserves omitted values, and allows explicit estimate clearing", async () => {
     const f = await fixture();
     try {

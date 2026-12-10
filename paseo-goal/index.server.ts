@@ -24,10 +24,13 @@ import { registerTrackerHooks } from "./server/hooks.ts";
 import { openGoalStore, type GoalStore } from "./server/store.ts";
 import { GoalTrackerEngine } from "./server/tracker.ts";
 import { createPollingTask } from "./server/computation-monitor.ts";
+import { createGoalNotifier } from "./server/notifications.ts";
+import { notificationSettings } from "./shared/settings.ts";
 
 const SYNC_INTERVAL_MS = 12_000;
 
 export default function contribute(server: PluginServerContext) {
+  const settings = server.registerSettings(notificationSettings);
   const home = process.env.PASEO_HOME || join(homedir(), ".paseo");
   const storeDir = join(home, "paseo-goal");
 
@@ -54,7 +57,7 @@ export default function contribute(server: PluginServerContext) {
     const engine = new GoalTrackerEngine({
       store: opened,
       fleet,
-      notifier: server.notifications,
+      notifier: createGoalNotifier(server.notifications, settings),
     });
     await engine.initialize();
     if (disposed) {

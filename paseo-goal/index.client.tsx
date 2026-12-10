@@ -18,6 +18,7 @@ import { connectFleetTracker } from "./client/fleet-connection";
 import { ComposerIssueField, NewWorkspaceIssueField } from "./client/issue-combobox";
 import { IssueComposerPill } from "./client/composer-pill";
 import { GoalSettingsScreen } from "./client/settings-screen";
+import { NotificationSettingsScreen } from "./client/notification-settings";
 
 function CountTag({ count, color, bg }: { count: number; color: string; bg: string }) {
   if (count <= 0) return null;
@@ -74,6 +75,12 @@ export default function contribute(client: PluginClientContext) {
     icon: "SlidersHorizontal",
     Component: GoalSettingsScreen,
   });
+  const removeNotificationSettings = client.addSettingsScreen({
+    id: "inbox-notifications",
+    title: "Inbox 通知",
+    icon: "Bell",
+    Component: NotificationSettingsScreen,
+  });
 
   const BoundAgentPanel = (props: PluginAgentPanelProps) => (
     <AgentGoalPanel
@@ -114,6 +121,7 @@ export default function contribute(client: PluginClientContext) {
     : () => {};
 
   return () => {
+    removeNotificationSettings();
     disconnectTracker();
     removeComposerPill();
     removeComposerIssue();

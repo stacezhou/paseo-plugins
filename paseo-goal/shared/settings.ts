@@ -14,3 +14,14 @@ export const goalSettings = defineSettings({
   version: 1,
   schema: goalSettingsSchema,
 });
+
+export const notificationSettingsSchema = z.object({
+  systemNotifications: z.boolean().default(false),
+});
+
+export const notificationSettings = defineSettings({
+  id: "inbox-notifications",
+  scope: "host",
+  version: 1,
+  schema: notificationSettingsSchema,
+});

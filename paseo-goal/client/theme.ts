@@ -19,7 +19,7 @@ export const STATUS_META: Record<GoalStatus, { label: string; short: string }> =
 export const RECOVERY_MODE_META: Record<RecoveryMode, { label: string; desc: string }> = {
   retry_errors: { label: "报错自动重试", desc: "临时报错自动恢复（最多2次），停住/送人审立即通知" },
   auto_continue: { label: "停住自动轻推", desc: "未完成就停住时自动轻推1~2次，熔断后通知人类" },
-  notify_only: { label: "仅提醒人类", desc: "绝不自动发消息，仅即时推送通知与卡点卡片" },
+  notify_only: { label: "仅提醒人类", desc: "不自动恢复会话，在 Inbox 显示待处理事项；系统提醒遵循通知设置" },
 };
 
 export type ColumnId = "labels" | "progress" | "session" | "due" | "health" | "deps" | "activeDur" | "elapsedDur";

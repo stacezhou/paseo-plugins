@@ -3040,14 +3040,6 @@ export class GoalTrackerEngine {
               summary,
               at: nowIso,
             };
-            await this.appendTimelineEntries(g, [
-              this.makeActivity(
-                g.id,
-                { type: "recovery_event", reason: "session_completed_unfinished", summary },
-                SYSTEM_ACTOR,
-                nowIso,
-              ),
-            ]);
             g.updatedAt = nowIso;
             dirty = true;
             toNotify.push({

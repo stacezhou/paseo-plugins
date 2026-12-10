@@ -557,6 +557,7 @@ describe("GoalTrackerEngine + Health Radar + Cross-Host Handoff + Recovery", () 
     assert.equal(tracker.snapshot().goals[0].recovery.pendingCheck?.reason, "session_failed");
 
     // 3. Completed turn while still unfinished under retry_errors -> alerts human immediately
+    //    without writing the raw agent reply summary into the Activity timeline
     await tracker.patchGoal({ id: "g-1", clearPendingCheck: true });
     await tracker.onTurnBefore({ serverId: "srv-mac", id: "ag-1" });
     clock += 15_000;
@@ -564,6 +565,13 @@ describe("GoalTrackerEngine + Health Radar + Cross-Host Handoff + Recovery", () 
     assert.equal(notifications.length, 2);
     assert.equal(tracker.snapshot().goals[0].recovery.pendingCheck?.reason, "session_completed_unfinished");
     assert.equal(tracker.snapshot().goals[0].recovery.pendingCheck?.summary, "请问选方案 A 还是方案 B？");
+    const timelineAfterTurn = await tracker.listTimeline("g-1");
+    assert.equal(
+      timelineAfterTurn.entries.some(
+        (e) => e.kind === "activity" && e.event.type === "recovery_event" && e.event.reason === "session_completed_unfinished",
+      ),
+      false,
+    );
 
     // 4. Moving goal to in_review notifies human immediately
     await tracker.patchGoal({ id: "g-1", status: "in_review" });

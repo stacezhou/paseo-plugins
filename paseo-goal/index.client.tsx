@@ -1,6 +1,11 @@
 import { useSyncExternalStore } from "react";
 import { Text, View } from "react-native";
-import type { PluginAgentPanelProps, PluginClientContext, PluginSidebarItemProps } from "@getpaseo/plugin/client";
+import type {
+  PluginAgentPanelProps,
+  PluginClientContext,
+  PluginComposerItemProps,
+  PluginSidebarItemProps,
+} from "@getpaseo/plugin/client";
 import { SidebarRow } from "@getpaseo/plugin/client/ui";
 import { evaluateGoalRadar } from "./shared/health";
 import { AgentGoalPanel } from "./client/agent-goal-panel";
@@ -10,6 +15,7 @@ import { GoalWorkspaceBadge } from "./client/workspace-badge";
 import { fleetStore, mergeFleet } from "./client/fleet-store";
 import { fleetScreen } from "./client/fleet-screen";
 import { connectFleetTracker } from "./client/fleet-connection";
+import { ComposerIssueField, NewWorkspaceIssueField } from "./client/issue-combobox";
 
 function CountTag({ count, color, bg }: { count: number; color: string; bg: string }) {
   if (count <= 0) return null;
@@ -85,9 +91,21 @@ export default function contribute(client: PluginClientContext) {
     icon: "Target",
     Component: GoalWorkspaceBadge,
   });
+  const hasNewWorkspaceItem = typeof client.addNewWorkspaceItem === "function";
+  const removeNewWorkspaceIssue = hasNewWorkspaceItem
+    ? client.addNewWorkspaceItem({ id: "bind-issue", Component: NewWorkspaceIssueField })
+    : () => {};
+  const BoundComposerIssueField = (props: PluginComposerItemProps) => (
+    <ComposerIssueField {...props} includeNewWorkspace={!hasNewWorkspaceItem} />
+  );
+  const removeComposerIssue = typeof client.addComposerItem === "function"
+    ? client.addComposerItem({ id: "bind-issue", Component: BoundComposerIssueField })
+    : () => {};
 
   return () => {
     disconnectTracker();
+    removeComposerIssue();
+    removeNewWorkspaceIssue();
     removeBadge();
     removeAgentPanel();
     removeFleetScreen();

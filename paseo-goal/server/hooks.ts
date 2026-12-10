@@ -1,5 +1,14 @@
 import { defineAgentTool, type PluginServerContext } from "@getpaseo/plugin/server";
 import { z } from "zod";
+import {
+  buildAgentGoalBindingPatch,
+  buildWorkspacePendingBindingPatch,
+  isBindingForHost,
+  parseAgentGoalBinding,
+  parseWorkspacePendingBinding,
+  type GoalBindingSelection,
+  type PendingWorkspaceGoalBinding,
+} from "../shared/binding-metadata.ts";
 import { commentAttentionKindSchema, computationRegistrationSchema, goalInputSchema, goalStatusSchema } from "../shared/contracts.ts";
 import { isAllowlistedGoalToolPermission } from "./allowlist.ts";
 import { extractParentSessionKey, type FleetBridge, type PaseoApi } from "./fleet.ts";
@@ -14,6 +23,113 @@ export function registerTrackerHooks(
   },
 ): () => void {
   const cleanups: (() => void)[] = [];
+  const pendingWorkspaceBindings = new Map<string, PendingWorkspaceGoalBinding>();
+  const consumedWorkspaceNonces = new Set<string>();
+  const consumedAgentCreates = new Set<string>();
+
+  const rememberBounded = (set: Set<string>, value: string, maxSize = 500) => {
+    set.add(value);
+    if (set.size > maxSize) {
+      const oldest = set.values().next().value;
+      if (oldest !== undefined) set.delete(oldest);
+    }
+  };
+
+  const consumePendingWorkspaceBinding = async (
+    workspaceId: string | null,
+    paseo: PaseoApi,
+  ): Promise<PendingWorkspaceGoalBinding | null> => {
+    if (!workspaceId) return null;
+    let pending = pendingWorkspaceBindings.get(workspaceId) ?? null;
+    if (!pending) {
+      const refreshed = await paseo.workspaces?.ref?.(workspaceId)?.refresh?.().catch(() => null);
+      pending = parseWorkspacePendingBinding(
+        (refreshed?.metadata ?? null) as Readonly<Record<string, unknown>> | null,
+      );
+    }
+    if (!pending) return null;
+    pendingWorkspaceBindings.delete(workspaceId);
+    if (consumedWorkspaceNonces.has(pending.nonce)) return null;
+    rememberBounded(consumedWorkspaceNonces, pending.nonce);
+    void paseo.workspaces?.ref?.(workspaceId)
+      ?.setMetadata?.(buildWorkspacePendingBindingPatch(null))
+      .catch(() => undefined);
+    return pending;
+  };
+
+  const applyCreationGoalBinding = async (input: {
+    tracker: GoalTrackerEngine;
+    paseo: PaseoApi;
+    selfId: string;
+    agentId: string;
+    workspaceId: string | null;
+    title: string | null;
+    provider: string;
+    metadata: Readonly<Record<string, unknown>> | null | undefined;
+    allowWorkspaceFallback: boolean;
+  }): Promise<void> => {
+    const agentBinding = parseAgentGoalBinding(input.metadata);
+    let binding: GoalBindingSelection | null = agentBinding?.pendingBind ? agentBinding : null;
+    let cameFromWorkspace = false;
+
+    if (!binding && input.allowWorkspaceFallback && input.workspaceId) {
+      const pending = await consumePendingWorkspaceBinding(input.workspaceId, input.paseo);
+      if (pending) {
+        binding = pending;
+        cameFromWorkspace = true;
+      }
+    }
+
+    if (!binding) return;
+    const dedupeKey = `${input.agentId}:${binding.goalId}`;
+    if (consumedAgentCreates.has(dedupeKey)) return;
+    rememberBounded(consumedAgentCreates, dedupeKey);
+
+    if (isBindingForHost(binding.hubServerId, input.selfId)) {
+      const alreadyBound = input.tracker
+        .findGoalsForSession(input.selfId, input.agentId)
+        .some((g) => g.id === binding.goalId || g.identifier.toUpperCase() === binding.goalId.toUpperCase());
+      if (alreadyBound) return;
+      try {
+        await input.tracker.bindSession({
+          goalId: binding.goalId,
+          serverId: input.selfId,
+          hostLabel: input.tracker.getSelfHostLabel(),
+          agentId: input.agentId,
+          workspaceId: input.workspaceId,
+          title: input.title ?? undefined,
+          provider: input.provider,
+        });
+      } catch (err) {
+        console.error(
+          `Auto-binding new agent ${input.agentId} to goal ${binding.goalId} failed: ${
+            err instanceof Error ? err.message : String(err)
+          }`,
+        );
+      }
+      return;
+    }
+
+    // Target goal lives on another Hub host: persist pendingBind on the agent
+    // so that Hub's syncFleet binds it without awaiting inside agent.open.before.
+    if (cameFromWorkspace) {
+      void input.paseo.agents?.ref?.(input.agentId)
+        ?.setMetadata?.(buildAgentGoalBindingPatch(binding))
+        .catch(() => undefined);
+    }
+  };
+
+  cleanups.push(
+    server.addHook("workspace.create.after", async ({ workspace }, context) => {
+      options.onPaseo?.(context.paseo);
+      const pending = parseWorkspacePendingBinding(
+        workspace.metadata as Readonly<Record<string, unknown>> | undefined,
+      );
+      if (pending && !consumedWorkspaceNonces.has(pending.nonce)) {
+        pendingWorkspaceBindings.set(workspace.id, pending);
+      }
+    }),
+  );
 
   cleanups.push(
     server.addHook("agent.open.before", async ({ request }, context) => {
@@ -34,6 +150,19 @@ export function registerTrackerHooks(
           parentSessionKey: openParentKey,
           background: request.background,
           status: request.purpose === "history" ? "idle" : "initializing",
+        });
+      }
+      if (!request.background && request.purpose === "interactive" && request.reason === "create") {
+        await applyCreationGoalBinding({
+          tracker,
+          paseo: context.paseo,
+          selfId,
+          agentId: request.agentId,
+          workspaceId: request.workspaceId,
+          title: request.title,
+          provider: request.provider,
+          metadata: request.metadata,
+          allowWorkspaceFallback: !openParentKey,
         });
       }
       const boundGoals = tracker.findGoalsForSession(selfId, request.agentId);
@@ -259,6 +388,18 @@ The tracker consumes reports while this session is idle. Task completion does no
           provider: agent.provider,
           parentSessionKey,
           background: agent.background,
+        });
+      } else if (!agent.background) {
+        await applyCreationGoalBinding({
+          tracker,
+          paseo: context.paseo,
+          selfId,
+          agentId: agent.id,
+          workspaceId: agent.workspaceId,
+          title: agent.title,
+          provider: agent.provider,
+          metadata: agent.metadata,
+          allowWorkspaceFallback: true,
         });
       }
       void tracker.syncFleet(context.paseo).catch(() => undefined);

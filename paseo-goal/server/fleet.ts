@@ -1,4 +1,10 @@
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
+import {
+  GOAL_ID_METADATA_KEY,
+  GOAL_LABEL_METADATA_KEY,
+  HUB_SERVER_ID_METADATA_KEY,
+  PENDING_BIND_METADATA_KEY,
+} from "../shared/binding-metadata.ts";
 import type { HostInfo, LiveSession, LiveSessionStatus } from "../shared/contracts.ts";
 import { makeSessionKey, resolveSessionDisplayTitle } from "../shared/health.ts";
 
@@ -479,8 +485,10 @@ export class FleetBridge {
     if (!client) return;
     try {
       await client.agents.ref(agentId).setMetadata({
-        "paseo-goal.goalId": goalId,
-        "paseo-goal.hubServerId": goalId ? this.selfHost.serverId : null,
+        [GOAL_ID_METADATA_KEY]: goalId,
+        [HUB_SERVER_ID_METADATA_KEY]: goalId ? this.selfHost.serverId : null,
+        [GOAL_LABEL_METADATA_KEY]: null,
+        [PENDING_BIND_METADATA_KEY]: null,
       });
     } catch {
       // Host may not support entityMetadata; safely ignore
@@ -529,8 +537,8 @@ export class FleetBridge {
       title: options.title.slice(0, 58),
       prompt: options.prompt,
       metadata: {
-        "paseo-goal.goalId": options.goalId,
-        "paseo-goal.hubServerId": this.selfHost.serverId,
+        [GOAL_ID_METADATA_KEY]: options.goalId,
+        [HUB_SERVER_ID_METADATA_KEY]: this.selfHost.serverId,
       },
     });
 

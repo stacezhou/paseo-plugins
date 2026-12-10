@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { isAbsolute } from "node:path";
+import { isBindingForHost, parseAgentGoalBinding } from "../shared/binding-metadata.ts";
 import { computationRegistrationSchema, goalSchema } from "../shared/contracts.ts";
 import type {
   BoundSession,
@@ -184,6 +185,7 @@ export class GoalTrackerEngine {
   private writeQueue: Promise<void> = Promise.resolve();
   private disposed = false;
   private computationPoll: Promise<void> | null = null;
+  private consumedPendingBinds = new Set<string>();
 
   constructor(options: TrackerOptions) {
     this.store = options.store;
@@ -1919,7 +1921,7 @@ export class GoalTrackerEngine {
     if (this.disposed || !this.fleet) return this.snapshot();
     try {
       const prevSessions = new Map(this.liveSessions);
-      const { selfHost, hosts, liveSessions } = await this.fleet.syncAllHosts(paseo);
+      const { selfHost, hosts, discovered = [], liveSessions } = await this.fleet.syncAllHosts(paseo);
       if (this.disposed) return this.snapshot();
       this.selfHost = selfHost;
       this.hosts = hosts;
@@ -2110,6 +2112,45 @@ export class GoalTrackerEngine {
 
       for (const item of autoBoundMetadataTargets) {
         void this.fleet?.setAgentGoalMetadata(item.serverId, item.agentId, item.goalId);
+      }
+
+      // Auto-bind agents created with a pending goal binding (e.g. remote host -> hub goal).
+      for (const d of discovered) {
+        if (d.background) continue;
+        const binding = parseAgentGoalBinding(d.metadata);
+        if (!binding?.pendingBind) continue;
+        if (!isBindingForHost(binding.hubServerId, selfHost.serverId)) continue;
+        const pendingKey = `${d.serverId}:${d.agentId}:${binding.goalId}`;
+        if (this.consumedPendingBinds.has(pendingKey)) continue;
+        this.consumedPendingBinds.add(pendingKey);
+        if (this.consumedPendingBinds.size > 500) {
+          const oldest = this.consumedPendingBinds.values().next().value;
+          if (oldest !== undefined) this.consumedPendingBinds.delete(oldest);
+        }
+        const target = this.resolveGoal(binding.goalId);
+        if (!target || target.archivedAt) {
+          void this.fleet?.setAgentGoalMetadata(d.serverId, d.agentId, null);
+          continue;
+        }
+        const sessionKey = makeSessionKey(d.serverId, d.agentId);
+        if (target.sessions.some((s) => boundSessionKey(s) === sessionKey)) {
+          void this.fleet?.setAgentGoalMetadata(d.serverId, d.agentId, target.id);
+          continue;
+        }
+        try {
+          await this.bindSession({
+            goalId: target.id,
+            serverId: d.serverId,
+            hostLabel: d.hostLabel,
+            agentId: d.agentId,
+            workspaceId: d.workspaceId,
+            workspaceName: d.workspaceName,
+            title: d.title,
+            provider: d.provider,
+          });
+        } catch {
+          // Best-effort remote auto-bind; never abort fleet sync
+        }
       }
 
       // Process remote-host ended sessions through the exact same recovery/notification pipeline

@@ -1,6 +1,6 @@
 import { Text, View } from "react-native";
 import type { Goal, LiveSession } from "../shared/contracts";
-import { COMPUTATION_STATUS_LABEL, getComputationTiming } from "../shared/computation";
+import { getComputationStatusLabel, getComputationTiming } from "../shared/computation";
 import { formatDuration, makeSessionKey } from "../shared/health";
 import { ActionBtn, MONO_FONT, SectionHeader } from "./primitives";
 import { hairline, type Colors, type GoalPalette } from "./theme";
@@ -48,11 +48,13 @@ export function ComputationTasks({ goal, liveSessions, nowMs, busy, colors, pale
         const tone = task.status === "running" || task.status === "completed" ? colors.statusSuccess : colors.statusWarning;
         const heartbeatMs = task.lastHeartbeatAt ? Date.parse(task.lastHeartbeatAt) : NaN;
         const timing = getComputationTiming(task, nowMs);
+        const statusLabel = getComputationStatusLabel(task);
+        const lastProgressMs = task.lastProgressAt ? Date.parse(task.lastProgressAt) : NaN;
         return (
           <View key={task.id} style={{ padding: 10, gap: 7, borderRadius: 9, backgroundColor: palette.canvas, borderWidth: hairline(), borderColor: palette.border }}>
             <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
               <Text numberOfLines={2} style={{ flex: 1, fontSize: 12, fontWeight: "600", color: colors.foreground }}>{task.title}</Text>
-              <Text style={{ fontSize: 11, fontWeight: "600", color: tone }}>{COMPUTATION_STATUS_LABEL[task.status]}</Text>
+              <Text style={{ fontSize: 11, fontWeight: "600", color: tone }}>{statusLabel}</Text>
             </View>
             <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
               <View style={{ flex: 1, height: 5, borderRadius: 3, backgroundColor: palette.elevated, overflow: "hidden" }}>
@@ -76,13 +78,15 @@ export function ComputationTasks({ goal, liveSessions, nowMs, busy, colors, pale
             </View>
             <Text style={{ fontSize: 10.5, color: colors.foregroundMuted }}>
               {Number.isNaN(heartbeatMs) ? "尚未收到心跳" : `最近心跳 ${formatDuration(Math.max(0, nowMs - heartbeatMs))}前`}
+              {task.progressStaleAfterMs ? ` · 假活阈值 ${formatDuration(task.progressStaleAfterMs)}` : ""}
+              {!Number.isNaN(lastProgressMs) && task.progressStaleAfterMs ? `（最近进展 ${formatDuration(Math.max(0, nowMs - lastProgressMs))}前）` : ""}
               {!bound ? " · 会话已解绑" : !live?.hostOnline ? " · 会话离线" : ""}
               {task.acknowledgedAt ? " · 本次提醒已处理" : task.handledAt ? " · 已提醒" : ""}
             </Text>
             <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
               {task.attentionAt && !task.acknowledgedAt ? (
                 <ActionBtn label="催 Agent 跟进" size="xs" disabled={busy || !canFollowup || Boolean(goal.archivedAt)} colors={colors} palette={palette}
-                  onPress={() => onFollowup(task.serverId, task.agentId, `请检查目标「${goal.title}」的后台任务「${task.title}」：${COMPUTATION_STATUS_LABEL[task.status]}${task.progress === null ? "" : `，进度 ${task.progress}%`}。${task.message} 请检查结果并继续推进，更新目标状态。`)} />
+                  onPress={() => onFollowup(task.serverId, task.agentId, `请检查 Issue「${goal.title}」的后台任务「${task.title}」：${statusLabel}${task.progress === null ? "" : `，进度 ${task.progress}%`}。${task.message} 请核实真实日志/状态并继续推进，更新 Issue 状态。`)} />
               ) : null}
               <ActionBtn label="停止监控" size="xs" variant="ghost" disabled={busy} colors={colors} palette={palette} onPress={() => onRemove(task.id)} />
             </View>

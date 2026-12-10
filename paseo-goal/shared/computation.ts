@@ -14,6 +14,33 @@ export const COMPUTATION_STATUS_LABEL: Record<ComputationTask["status"], string>
   canceled: "计算中止",
 };
 
+export function getComputationStatusLabel(
+  task: Pick<ComputationTask, "status" | "stalledReason">,
+): string {
+  if (task.status === "stalled") {
+    if (task.stalledReason === "progress_timeout") return "疑似假活";
+    if (task.stalledReason === "process_exited") return "进程退出";
+    if (task.stalledReason === "heartbeat_timeout") return "心跳超时";
+    return "心跳异常";
+  }
+  return COMPUTATION_STATUS_LABEL[task.status];
+}
+
+export function isComputationHealthy(task: ComputationTask, nowMs = Date.now()): boolean {
+  if (task.status !== "running") return false;
+  const heartbeatAnchor = Date.parse(task.lastHeartbeatAt ?? task.createdAt);
+  if (!Number.isFinite(heartbeatAnchor) || nowMs - heartbeatAnchor >= task.staleAfterMs) {
+    return false;
+  }
+  if (task.progressStaleAfterMs !== null && task.progressStaleAfterMs !== undefined) {
+    const progressAnchor = Date.parse(task.lastProgressAt ?? task.createdAt);
+    if (!Number.isFinite(progressAnchor) || nowMs - progressAnchor >= task.progressStaleAfterMs) {
+      return false;
+    }
+  }
+  return true;
+}
+
 /** Wall time continues through stalls; terminal event time freezes the duration. */
 export function getComputationTiming(task: ComputationTask, nowMs: number) {
   const parseTime = (value: string | null): number | null => {
@@ -53,8 +80,11 @@ export function getTaskAttention(goal: Goal): ComputationTask | undefined {
 
 export function computationSummary(tasks: readonly ComputationTask[]): string {
   if (tasks.length === 0) return "";
+  const attention = tasks.find((t) => t.attentionAt && !t.acknowledgedAt && t.status !== "running");
   const running = tasks.filter((t) => t.status === "running");
-  const task = running[0] ?? tasks.find((t) => t.attentionAt && !t.acknowledgedAt) ?? tasks[0];
+  const task = attention && attention.status !== "completed"
+    ? attention
+    : running[0] ?? attention ?? tasks[0];
   const count = running.length || tasks.length;
-  return `${COMPUTATION_STATUS_LABEL[task.status]}${task.progress === null ? "" : ` ${Math.round(task.progress)}%`}${count > 1 ? ` · ${count}项` : ""}`;
+  return `${getComputationStatusLabel(task)}${task.progress === null ? "" : ` ${Math.round(task.progress)}%`}${count > 1 ? ` · ${count}项` : ""}`;
 }

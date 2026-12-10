@@ -39,6 +39,7 @@ const SCOPE_LABELS: Record<IssueScope, string> = {
 };
 
 function attentionPrefixText(item: InboxItem): string {
+  const isPartial = item.source === "live" && Boolean(item.partial);
   switch (item.kind) {
     case "review":
       return "待验收";
@@ -47,9 +48,9 @@ function attentionPrefixText(item: InboxItem): string {
     case "permission":
       return "待审批";
     case "session_error":
-      return "会话报错";
+      return isPartial ? "局部异常" : "会话报错";
     case "session_stopped":
-      return "会话已停";
+      return isPartial ? "局部异常" : "会话已停";
   }
 }
 

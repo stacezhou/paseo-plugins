@@ -15,7 +15,7 @@
     "smoke": "node server/runtime-smoke.mjs"
   },
   "devDependencies": {
-    "@getpaseo/plugin": "0.19.1",
+    "@getpaseo/plugin": "0.20.3",
     "@types/node": "^22.0.0",
     "@types/react": "~19.2.0",
     "react": "^19.2.3",

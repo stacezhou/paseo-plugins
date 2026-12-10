@@ -16,6 +16,7 @@ import { fleetStore, mergeFleet } from "./client/fleet-store";
 import { fleetScreen } from "./client/fleet-screen";
 import { connectFleetTracker } from "./client/fleet-connection";
 import { ComposerIssueField, NewWorkspaceIssueField } from "./client/issue-combobox";
+import { IssueComposerPill } from "./client/composer-pill";
 
 function CountTag({ count, color, bg }: { count: number; color: string; bg: string }) {
   if (count <= 0) return null;
@@ -101,9 +102,13 @@ export default function contribute(client: PluginClientContext) {
   const removeComposerIssue = typeof client.addComposerItem === "function"
     ? client.addComposerItem({ id: "bind-issue", Component: BoundComposerIssueField })
     : () => {};
+  const removeComposerPill = typeof client.addComposerPillItem === "function"
+    ? client.addComposerPillItem({ id: "issue-computation", title: "关联 Issue 与后台计算", Component: IssueComposerPill })
+    : () => {};
 
   return () => {
     disconnectTracker();
+    removeComposerPill();
     removeComposerIssue();
     removeNewWorkspaceIssue();
     removeBadge();

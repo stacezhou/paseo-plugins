@@ -48,7 +48,16 @@ describe("computation file observations", () => {
       await utimes(path, base / 1000, base / 1000);
       const initial = task(path);
       const observation = await observeComputation(initial, base + 1000);
-      assert.deepEqual(observation, { status: "running", progress: 42, message: "42/100", lastHeartbeatAt: iso(base), startedAt: null, estimatedCompletionAt: null });
+      assert.deepEqual(observation, {
+        status: "running",
+        stalledReason: null,
+        progress: 42,
+        message: "42/100",
+        lastHeartbeatAt: iso(base),
+        lastProgressAt: iso(base),
+        startedAt: null,
+        estimatedCompletionAt: null,
+      });
       await writeFile(path, JSON.stringify({ status: "completed", progress: 100, message: "ready" }));
       await utimes(path, base / 1000, base / 1000);
       const completed = await observeComputation({ ...initial, pid: 999999 }, base + 1000, () => false);

@@ -1,6 +1,7 @@
 import { constants } from "node:fs";
 import { open } from "node:fs/promises";
 import { computationReportSchema, type ComputationTask } from "../shared/contracts.ts";
+import { formatDuration } from "../shared/health.ts";
 
 const MAX_REPORT_BYTES = 64 * 1024;
 
@@ -34,14 +35,25 @@ async function readReport(path: string) {
   }
 }
 
+export type ComputationObservation = Pick<
+  ComputationTask,
+  "status" | "stalledReason" | "progress" | "message" | "lastHeartbeatAt" | "lastProgressAt" | "startedAt" | "estimatedCompletionAt"
+> & { eventAtMs?: number };
+
 export async function observeComputation(
   task: ComputationTask,
   nowMs: number,
   processAlive = isProcessAlive,
-): Promise<Pick<ComputationTask, "status" | "progress" | "message" | "lastHeartbeatAt" | "startedAt" | "estimatedCompletionAt"> & { eventAtMs?: number }> {
-  const previous = {
-    status: task.status, progress: task.progress, message: task.message, lastHeartbeatAt: task.lastHeartbeatAt,
-    startedAt: task.startedAt, estimatedCompletionAt: task.estimatedCompletionAt,
+): Promise<ComputationObservation> {
+  const previous: Omit<ComputationObservation, "eventAtMs"> = {
+    status: task.status,
+    stalledReason: task.stalledReason ?? null,
+    progress: task.progress,
+    message: task.message,
+    lastHeartbeatAt: task.lastHeartbeatAt,
+    lastProgressAt: task.lastProgressAt ?? null,
+    startedAt: task.startedAt,
+    estimatedCompletionAt: task.estimatedCompletionAt,
   };
   if (isComputationTerminal(task)) return { ...previous, eventAtMs: Date.parse(task.lastHeartbeatAt ?? task.updatedAt) };
 
@@ -56,11 +68,28 @@ export async function observeComputation(
     // A future timestamp is not evidence of a healthy heartbeat.
     if (mtimeMs > nowMs + 5_000) throw new Error("进度文件时间超前，请检查主机时钟");
     if (report.startedAt && Date.parse(report.startedAt) > nowMs + 5_000) throw new Error("任务开始时间超前，请检查主机时钟");
+    if (report.progressUpdatedAt && Date.parse(report.progressUpdatedAt) > nowMs + 5_000) {
+      throw new Error("业务推进时间超前，请检查主机时钟");
+    }
+    const clampedMtimeIso = new Date(Math.min(mtimeMs, nowMs)).toISOString();
+    const inferredProgressChanged =
+      (task.lastHeartbeatAt === null && task.lastProgressAt === null) ||
+      report.progress !== task.progress ||
+      (report.progress === null && report.message !== task.message);
+    const nextLastProgressAt =
+      report.progressUpdatedAt !== undefined
+        ? (report.progressUpdatedAt ?? task.lastProgressAt ?? null)
+        : inferredProgressChanged
+          ? clampedMtimeIso
+          : (task.lastProgressAt ?? null);
+
     observation = {
       status: report.status,
+      stalledReason: report.status === "stalled" ? "reported" : null,
       progress: report.progress,
       message: report.message,
-      lastHeartbeatAt: new Date(Math.min(mtimeMs, nowMs)).toISOString(),
+      lastHeartbeatAt: clampedMtimeIso,
+      lastProgressAt: nextLastProgressAt,
       startedAt: report.startedAt === undefined ? task.startedAt : report.startedAt,
       estimatedCompletionAt: report.estimatedCompletionAt === undefined ? task.estimatedCompletionAt : report.estimatedCompletionAt,
     };
@@ -73,14 +102,43 @@ export async function observeComputation(
   if (task.pid !== null && !processAlive(task.pid)) {
     // Exit can race the final atomic file replacement. Keep this recoverable
     // until an explicit terminal report supplies the authoritative outcome.
-    return { ...observation, status: "stalled", message: `进程 ${task.pid} 已退出，未报告完成或中止状态`, eventAtMs: nowMs };
+    return {
+      ...observation,
+      status: "stalled",
+      stalledReason: "process_exited",
+      message: `进程 ${task.pid} 已退出，未报告完成或中止状态`,
+      eventAtMs: nowMs,
+    };
   }
 
   const anchorMs = Date.parse(observation.lastHeartbeatAt ?? task.createdAt);
   if (!Number.isFinite(anchorMs) || nowMs - anchorMs >= task.staleAfterMs) {
-    return { ...observation, status: "stalled", message: readError, eventAtMs: Number.isFinite(anchorMs) ? anchorMs + task.staleAfterMs : nowMs };
+    return {
+      ...observation,
+      status: "stalled",
+      stalledReason: "heartbeat_timeout",
+      message: readError,
+      eventAtMs: Number.isFinite(anchorMs) ? anchorMs + task.staleAfterMs : nowMs,
+    };
   }
-  return observation;
+
+  if (task.progressStaleAfterMs !== null && task.progressStaleAfterMs !== undefined) {
+    const progressAnchorMs = Date.parse(observation.lastProgressAt ?? task.createdAt);
+    if (!Number.isFinite(progressAnchorMs) || nowMs - progressAnchorMs >= task.progressStaleAfterMs) {
+      const baseMsg = `业务推进超时（超过 ${formatDuration(task.progressStaleAfterMs)} 无进展，疑似假活）`;
+      return {
+        ...observation,
+        status: "stalled",
+        stalledReason: "progress_timeout",
+        message: observation.message && !observation.message.startsWith("业务推进超时")
+          ? `${baseMsg}：${observation.message}`
+          : baseMsg,
+        eventAtMs: Number.isFinite(progressAnchorMs) ? progressAnchorMs + task.progressStaleAfterMs : nowMs,
+      };
+    }
+  }
+
+  return { ...observation, stalledReason: null };
 }
 
 /** Keep slow fleet IO and local file monitoring independently scheduled. */

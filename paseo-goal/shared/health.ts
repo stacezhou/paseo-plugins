@@ -1,6 +1,6 @@
 import type { BoundSession, Goal, LiveSession } from "./contracts.ts";
 import { deadlineEndMs, formatDeadlineInput } from "./deadline.ts";
-import { COMPUTATION_STATUS_LABEL, getTaskAttention, isSessionActive } from "./computation.ts";
+import { getComputationStatusLabel, getTaskAttention, isSessionActive } from "./computation.ts";
 
 // ============================================================================
 // 1. Session Key & Date / Duration Formatters
@@ -559,15 +559,21 @@ export function evaluateGoalRadar(
       });
       const errLive = errBound ? liveSessions[boundSessionKey(errBound)] : undefined;
       const pc = g.recovery.pendingCheck;
-      const matchingPc = pc?.reason === "session_failed" && errBound && pc.sessionKey === boundSessionKey(errBound) ? pc : null;
+      const matchingPc =
+        (pc?.reason === "session_failed" || pc?.reason === "partial_session_failed") &&
+        errBound &&
+        pc.sessionKey === boundSessionKey(errBound)
+          ? pc
+          : null;
+      const isPartial = info.ownRunning > 0 || matchingPc?.scope === "partial";
       info.level = "blocker";
-      info.verdictText = "需决策 · 会话报错";
+      info.verdictText = isPartial ? "局部异常 · 会话报错" : "需决策 · 会话报错";
       const why = errLive?.lastError || matchingPc?.summary || errLive?.lastSummary || `会话「${errLive?.title || errBound?.title || errBound?.agentId || ""}」运行报错，需要人工处理`;
       info.reasons.push(why);
       info.decision = {
         kind: "session_stopped",
         severity: "high",
-        tag: "会话报错",
+        tag: isPartial ? "局部会话报错" : "会话报错",
         goalId: g.id,
         serverId: errBound?.serverId,
         agentId: errBound?.agentId,
@@ -592,15 +598,16 @@ export function evaluateGoalRadar(
         why,
       };
     } else if (taskAttention) {
-      const tag = COMPUTATION_STATUS_LABEL[taskAttention.status];
+      const tag = getComputationStatusLabel(taskAttention);
+      const isPartial = info.ownRunning > 0 && taskAttention.status !== "completed";
       const why = `「${taskAttention.title}」${tag}，等待 Agent 跟进。${taskAttention.message}`;
-      info.level = "blocker";
-      info.verdictText = `需跟进 · ${tag}`;
+      info.level = isPartial ? "risk" : "blocker";
+      info.verdictText = isPartial ? `局部异常 · ${tag}` : `需跟进 · ${tag}`;
       info.reasons.push(why);
       info.decision = {
         kind: "session_stopped",
         severity: taskAttention.status === "completed" ? "medium" : "high",
-        tag,
+        tag: isPartial ? `局部${tag}` : tag,
         goalId: g.id,
         serverId: taskAttention.serverId,
         agentId: taskAttention.agentId,
@@ -623,17 +630,43 @@ export function evaluateGoalRadar(
         goalId: g.id,
         why,
       };
-    } else if (g.recovery.pendingCheck && info.ownRunning === 0) {
+    } else if (
+      g.recovery.pendingCheck &&
+      (info.ownRunning === 0 || g.recovery.pendingCheck.scope === "partial")
+    ) {
       const pc = g.recovery.pendingCheck;
       const [sServerId, sAgentId] = pc.sessionKey.split(":");
-      const tag = pc.reason === "session_failed" ? "会话异常中断" : pc.reason === "session_closed" ? "会话已关闭" : "会话已停未完成";
+      const isPartial = pc.scope === "partial" || pc.reason === "partial_session_failed" || pc.reason === "partial_host_offline";
+      const tag =
+        pc.reason === "session_failed"
+          ? "会话异常中断"
+          : pc.reason === "partial_session_failed"
+            ? "局部会话报错"
+            : pc.reason === "subagent_failed"
+              ? "子会话异常中断"
+              : pc.reason === "subagent_stalled"
+                ? "子会话已停未唤醒"
+                : pc.reason === "host_offline"
+                  ? "宿主机离线"
+                  : pc.reason === "partial_host_offline"
+                    ? "局部宿主机离线"
+                    : pc.reason === "session_closed"
+                      ? "会话已关闭"
+                      : "会话已停未完成";
       const why = pc.summary || `绑定会话「${pc.sessionTitle || sAgentId}」已结束，但目标尚未标记完成或送人审`;
-      info.level = "blocker";
-      info.verdictText = `需决策 · ${tag}`;
+      info.level = isPartial ? "risk" : "blocker";
+      info.verdictText = isPartial ? `局部异常 · ${tag}` : `需决策 · ${tag}`;
       info.reasons.push(why);
       info.decision = {
         kind: "session_stopped",
-        severity: pc.reason === "session_failed" ? "high" : "medium",
+        severity:
+          pc.reason === "session_failed" ||
+          pc.reason === "partial_session_failed" ||
+          pc.reason === "subagent_failed" ||
+          pc.reason === "host_offline" ||
+          pc.reason === "partial_host_offline"
+            ? "high"
+            : "medium",
         tag,
         goalId: g.id,
         serverId: sServerId,

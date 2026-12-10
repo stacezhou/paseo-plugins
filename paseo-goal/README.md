@@ -21,19 +21,20 @@ The business process does not need to know about Paseo or generate a special pro
 
 ### Agent workflow
 
-1. Bind the current Agent session to its goal with `goal_bind_session` if needed.
+1. Bind the current Agent session to its issue with `issue_bind_session` if needed.
 2. Inspect the real signal and determine what its counters and terminal outcomes mean. Write a small, separate observer in the task workspace using a suitable language. Keep source paths separate from the output report.
 3. Start the observer independently of the Agent turn. Verify that it reads the source without modifying it and produces a valid report. The script's name, location, arguments, and implementation are task-specific, not part of the plugin contract.
-4. Call `goal_track_computation` to register the report:
+4. Call `issue_track_computation` to register the report (with optional `progressStaleAfterMs` to catch hung/fake-alive runs whose observer keeps refreshing heartbeats without business progress):
 
 ```json
 {
-  "goalId": "goal-example",
+  "issueId": "G-1",
   "id": "train-run-1",
   "title": "Existing model training",
   "progressPath": "/absolute/path/train-task.json",
   "pid": 12345,
-  "staleAfterMs": 600000
+  "staleAfterMs": 600000,
+  "progressStaleAfterMs": 1800000
 }
 ```
 
@@ -88,12 +89,12 @@ In goal details, **后台计算** shows status, progress, recent heartbeat, and 
 
 ## Strict Tool Allowlist
 
-Only the 6 Goal Tracker tools on Paseo's built-in `paseo` MCP server are auto-approved:
-- `goal_list`, `goal_save`, `goal_comment`, `goal_timeline`, `goal_bind_session`, `goal_delete`
+Only the 7 Issue Tracker tools on Paseo's built-in `paseo` MCP server are auto-approved:
+- `issue_list`, `issue_save`, `issue_comment`, `issue_timeline`, `issue_bind_session`, `issue_track_computation`, `issue_delete`
 
-`goal_track_computation` follows normal tool permissions and cannot enable automatic nudges.
+`issue_track_computation` cannot enable automatic nudges (`taskAutoNudge` remains human-only in issue settings).
 
-`goal_save` also accepts `keyResults`. Omit the field to keep existing KRs; supplying it replaces the list, so retain the other entries and their IDs (`[]` removes all). Fields omitted from an existing KR entry keep their values. The server manages `completed` for metrics and `completedAt` for all KRs. For example:
+`issue_save` also accepts `keyResults`. Omit the field to keep existing KRs; supplying it replaces the list, so retain the other entries and their IDs (`[]` removes all). Fields omitted from an existing KR entry keep their values. The server manages `completed` for metrics and `completedAt` for all KRs. For example:
 
 ```json
 {

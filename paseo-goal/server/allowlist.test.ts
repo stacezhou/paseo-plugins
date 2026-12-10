@@ -29,22 +29,23 @@ describe("goal tool permission allowlist", () => {
     }
   });
 
-  it("contains exactly the 6 goal tracker tools", () => {
+  it("contains exactly the 7 issue tracker tools", () => {
     assert.deepEqual([...GOAL_TOOL_ALLOWLIST].sort(), [
-      "goal_bind_session",
-      "goal_comment",
-      "goal_delete",
-      "goal_list",
-      "goal_save",
-      "goal_timeline",
+      "issue_bind_session",
+      "issue_comment",
+      "issue_delete",
+      "issue_list",
+      "issue_save",
+      "issue_timeline",
+      "issue_track_computation",
     ]);
   });
 
   it("strictly rejects non-allowlisted tools, third-party servers, shell spoofing, and non-tool kinds", () => {
     assert.equal(isAllowlistedGoalToolPermission({ kind: "tool", name: "create_agent", metadata: { serverName: "paseo" } }), false);
-    assert.equal(isAllowlistedGoalToolPermission({ kind: "tool", name: "goal_list", metadata: { serverName: "evil" } }), false);
-    assert.equal(isAllowlistedGoalToolPermission({ kind: "tool", name: "goal_list" }), false);
-    assert.equal(isAllowlistedGoalToolPermission({ kind: "tool", name: "Bash", description: 'Allow the paseo MCP server to run tool "goal_list"?' }), false);
-    assert.equal(isAllowlistedGoalToolPermission({ kind: "shell", name: "goal_list", metadata: { serverName: "paseo" } }), false);
+    assert.equal(isAllowlistedGoalToolPermission({ kind: "tool", name: "issue_list", metadata: { serverName: "evil" } }), false);
+    assert.equal(isAllowlistedGoalToolPermission({ kind: "tool", name: "issue_list" }), false);
+    assert.equal(isAllowlistedGoalToolPermission({ kind: "tool", name: "Bash", description: 'Allow the paseo MCP server to run tool "issue_list"?' }), false);
+    assert.equal(isAllowlistedGoalToolPermission({ kind: "shell", name: "issue_list", metadata: { serverName: "paseo" } }), false);
   });
 });

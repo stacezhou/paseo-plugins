@@ -5,14 +5,18 @@ import { z } from "zod";
 import {
   goalSchema,
   goalTimelineEntrySchema,
+  remoteObservedComputationSchema,
   type Goal,
   type GoalTimelineEntry,
+  type RemoteObservedComputation,
 } from "../shared/contracts.ts";
 
 export interface GoalStore {
   read(): Promise<Goal[]>;
   write(goals: Goal[], nextIssueNumber?: number): Promise<void>;
   readNextIssueNumber?(): Promise<number>;
+  readRemoteComputations?(): Promise<RemoteObservedComputation[]>;
+  writeRemoteComputations?(tasks: RemoteObservedComputation[]): Promise<void>;
   readTimeline?(goalId: string): Promise<GoalTimelineEntry[]>;
   appendTimeline?(goalId: string, entries: readonly GoalTimelineEntry[]): Promise<void>;
   writeTimeline?(goalId: string, entries: readonly GoalTimelineEntry[]): Promise<void>;
@@ -108,6 +112,7 @@ async function atomicWriteJson(path: string, data: unknown) {
 export class MemoryGoalStore implements GoalStore {
   goals: Goal[];
   nextIssueNumber: number;
+  remoteComputations: RemoteObservedComputation[] = [];
   private timelines = new Map<string, GoalTimelineEntry[]>();
 
   constructor(initial: Goal[] = [], nextIssueNumber?: number) {
@@ -126,6 +131,14 @@ export class MemoryGoalStore implements GoalStore {
   async write(goals: Goal[], nextIssueNumber?: number): Promise<void> {
     this.goals = structuredClone(goals);
     this.nextIssueNumber = inferNextIssueNumber(this.goals, nextIssueNumber ?? this.nextIssueNumber);
+  }
+
+  async readRemoteComputations(): Promise<RemoteObservedComputation[]> {
+    return structuredClone(this.remoteComputations);
+  }
+
+  async writeRemoteComputations(tasks: RemoteObservedComputation[]): Promise<void> {
+    this.remoteComputations = structuredClone(tasks);
   }
 
   async readTimeline(goalId: string): Promise<GoalTimelineEntry[]> {
@@ -163,6 +176,7 @@ export async function openGoalStore(directory: string): Promise<GoalStore> {
   await mkdir(directory, { recursive: true });
   const release = await acquireLock(join(directory, "state.lock"));
   const filePath = join(directory, "goals.json");
+  const remoteCompPath = join(directory, "remote-computations.json");
   const timelineDir = join(directory, "timeline");
   let cachedNextIssueNumber = 1;
 
@@ -206,6 +220,30 @@ export async function openGoalStore(directory: string): Promise<GoalStore> {
           goals,
         }),
       );
+    },
+    async readRemoteComputations(): Promise<RemoteObservedComputation[]> {
+      let raw: string;
+      try {
+        raw = await readFile(remoteCompPath, "utf8");
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return [];
+        throw error;
+      }
+      try {
+        const parsed = z.array(remoteObservedComputationSchema).safeParse(JSON.parse(raw));
+        return parsed.success ? parsed.data : [];
+      } catch {
+        return [];
+      }
+    },
+    async writeRemoteComputations(tasks: RemoteObservedComputation[]): Promise<void> {
+      if (tasks.length === 0) {
+        await unlink(remoteCompPath).catch((err) => {
+          if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") throw err;
+        });
+        return;
+      }
+      await atomicWriteJson(remoteCompPath, z.array(remoteObservedComputationSchema).parse(tasks));
     },
     async readTimeline(goalId: string): Promise<GoalTimelineEntry[]> {
       let raw: string;

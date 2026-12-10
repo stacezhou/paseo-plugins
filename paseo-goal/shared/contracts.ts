@@ -85,6 +85,12 @@ export const keyResultsInputSchema = z.array(keyResultInputSchema).max(100).refi
 export const recoveryModeSchema = z.enum(["notify_only", "retry_errors", "auto_continue"]);
 
 export const computationStatusSchema = z.enum(["running", "stalled", "completed", "failed", "canceled"]);
+export const computationStalledReasonSchema = z.enum([
+  "heartbeat_timeout",
+  "progress_timeout",
+  "process_exited",
+  "reported",
+]);
 
 // Written atomically by an external observer or the computation itself.
 export const computationReportSchema = z.object({
@@ -94,6 +100,7 @@ export const computationReportSchema = z.object({
   message: z.string().max(2000).default(""),
   startedAt: z.iso.datetime({ offset: true }).nullable().optional(),
   estimatedCompletionAt: z.iso.datetime({ offset: true }).nullable().optional(),
+  progressUpdatedAt: z.iso.datetime({ offset: true }).nullable().optional(),
 });
 
 export const computationRegistrationSchema = z.object({
@@ -103,6 +110,7 @@ export const computationRegistrationSchema = z.object({
   progressPath: z.string().trim().min(1).max(4096),
   pid: z.number().int().positive().nullable().default(null),
   staleAfterMs: z.number().int().min(30_000).max(604_800_000).default(600_000),
+  progressStaleAfterMs: z.number().int().min(30_000).max(604_800_000).nullable().default(null),
 });
 
 export const computationTaskSchema = z.object({
@@ -113,7 +121,9 @@ export const computationTaskSchema = z.object({
   progressPath: z.string(),
   pid: z.number().int().positive().nullable(),
   staleAfterMs: z.number().int().positive(),
+  progressStaleAfterMs: z.number().int().positive().nullable().default(null),
   status: computationStatusSchema,
+  stalledReason: computationStalledReasonSchema.nullable().default(null),
   progress: z.number().min(0).max(100).nullable(),
   message: z.string(),
   createdAt: z.string(),
@@ -121,10 +131,17 @@ export const computationTaskSchema = z.object({
   startedAt: z.string().nullable().default(null),
   estimatedCompletionAt: z.string().nullable().default(null),
   lastHeartbeatAt: z.string().nullable(),
+  lastProgressAt: z.string().nullable().default(null),
   attentionAt: z.string().nullable(),
   handledAt: z.string().nullable(),
   acknowledgedAt: z.string().nullable(),
   lastAgentTurnAt: z.string().nullable().default(null),
+  observedByRemote: z.boolean().default(false),
+});
+
+export const remoteObservedComputationSchema = computationTaskSchema.extend({
+  goalId: z.string().trim().min(1),
+  hubServerId: z.string().trim().min(1),
 });
 
 export const boundSessionRoleSchema = z.enum(["primary", "handoff", "helper", "subagent"]);
@@ -148,8 +165,21 @@ export const goalOriginSchema = z.object({
   createdBySessionKey: z.string().optional(),
 });
 
+export const goalPendingCheckReasonSchema = z.enum([
+  "session_completed_unfinished",
+  "session_failed",
+  "session_closed",
+  "host_offline",
+  "subagent_stalled",
+  "subagent_failed",
+  "partial_session_failed",
+  "partial_host_offline",
+  "awaiting_review",
+]);
+
 export const goalPendingCheckSchema = z.object({
-  reason: z.enum(["session_completed_unfinished", "session_failed", "session_closed", "awaiting_review"]),
+  reason: goalPendingCheckReasonSchema,
+  scope: z.enum(["goal", "partial"]).optional(),
   sessionKey: z.string(),
   sessionTitle: z.string().default(""),
   summary: z.string().default(""),
@@ -408,8 +438,11 @@ export const trackerSnapshotSchema = z.object({
 
 export type GoalStatus = z.infer<typeof goalStatusSchema>;
 export type ComputationStatus = z.infer<typeof computationStatusSchema>;
+export type ComputationStalledReason = z.infer<typeof computationStalledReasonSchema>;
 export type ComputationTask = z.infer<typeof computationTaskSchema>;
 export type ComputationRegistration = z.infer<typeof computationRegistrationSchema>;
+export type RemoteObservedComputation = z.infer<typeof remoteObservedComputationSchema>;
+export type GoalPendingCheckReason = z.infer<typeof goalPendingCheckReasonSchema>;
 export type TimelineActor = z.infer<typeof timelineActorSchema>;
 export type CommentPreview = z.infer<typeof commentPreviewSchema>;
 export type CommentAttentionKind = z.infer<typeof commentAttentionKindSchema>;

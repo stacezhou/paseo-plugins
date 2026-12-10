@@ -208,7 +208,7 @@ describe("new agent & new workspace issue binding", () => {
 
       assert.equal(tracker.findGoalsForSession("host-a", "agent-draft-1").length, 1);
       assert.ok(
-        openResult.appendSystemPrompt.some((p: string) => p.includes("## Bound Paseo Goals") && p.includes("修复登录态失效")),
+        openResult.appendSystemPrompt.some((p: string) => p.includes("## Bound Paseo Issues") && p.includes("修复登录态失效")),
       );
 
       // Flush non-blocking setAgentGoalMetadata microtask
@@ -248,7 +248,7 @@ describe("new agent & new workspace issue binding", () => {
         { paseo },
       );
       assert.equal(tracker.findGoalsForSession("host-a", "agent-draft-1").length, 0);
-      assert.ok(!resumeResult.appendSystemPrompt.some((p: string) => p.includes("## Bound Paseo Goals")));
+      assert.ok(!resumeResult.appendSystemPrompt.some((p: string) => p.includes("## Bound Paseo Issues")));
 
       cleanup();
       await tracker.dispose();

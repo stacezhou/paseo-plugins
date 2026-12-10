@@ -1,9 +1,11 @@
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import {
+  buildObservedComputationsPatch,
   GOAL_ID_METADATA_KEY,
   GOAL_LABEL_METADATA_KEY,
   HUB_SERVER_ID_METADATA_KEY,
   PENDING_BIND_METADATA_KEY,
+  type SyncedComputationObservation,
 } from "../shared/binding-metadata.ts";
 import type { HostInfo, LiveSession, LiveSessionStatus } from "../shared/contracts.ts";
 import { makeSessionKey, resolveSessionDisplayTitle } from "../shared/health.ts";
@@ -495,6 +497,20 @@ export class FleetBridge {
         [GOAL_LABEL_METADATA_KEY]: goalId ? (goalLabel ?? null) : null,
         [PENDING_BIND_METADATA_KEY]: null,
       });
+    } catch {
+      // Host may not support entityMetadata; safely ignore
+    }
+  }
+
+  async setAgentObservedComputations(
+    serverId: string,
+    agentId: string,
+    observations: readonly SyncedComputationObservation[],
+  ): Promise<void> {
+    const client = await this.getClient(serverId);
+    if (!client) return;
+    try {
+      await client.agents.ref(agentId).setMetadata(buildObservedComputationsPatch(observations));
     } catch {
       // Host may not support entityMetadata; safely ignore
     }

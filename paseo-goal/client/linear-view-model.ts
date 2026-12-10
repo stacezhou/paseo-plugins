@@ -1,4 +1,4 @@
-import { COMPUTATION_STATUS_LABEL, getTaskAttention, isSessionActive } from "../shared/computation.ts";
+import { getComputationStatusLabel, getTaskAttention, isSessionActive } from "../shared/computation.ts";
 import type {
   BoundSession,
   CommentAttentionKind,
@@ -53,6 +53,7 @@ export interface LiveInboxItem {
   agentId?: string;
   requestId?: string | null;
   taskId?: string;
+  partial?: boolean;
 }
 
 export type InboxItem = PersistedInboxItem | LiveInboxItem;
@@ -246,8 +247,16 @@ export function getGoalOpenAttentions(
         const key = boundSessionKey(errBound);
         const live = liveSessions[key]!;
         const pc = goal.recovery.pendingCheck;
-        const matchingPc = pc?.reason === "session_failed" && pc.sessionKey === key ? pc : null;
+        const matchingPc =
+          (pc?.reason === "session_failed" || pc?.reason === "partial_session_failed") && pc.sessionKey === key
+            ? pc
+            : null;
         const label = live.title || errBound.title || errBound.agentId.slice(0, 8);
+        const otherRunning = effectiveSessions.some((bs) => {
+          const k = boundSessionKey(bs);
+          return k !== key && isSessionActive(liveSessions[k]);
+        });
+        const snippet = live.lastError || matchingPc?.summary || live.lastSummary || `会话「${label}」运行报错，请检查或重试恢复`;
         coveredKinds.add("session_error");
         items.push({
           key: `${goal.id}::live:error:${key}`,
@@ -263,12 +272,17 @@ export function getGoalOpenAttentions(
             agentId: errBound.agentId,
             provider: live.provider || errBound.provider,
           },
-          snippet: live.lastError || matchingPc?.summary || live.lastSummary || `会话「${label}」运行报错，请检查或重试恢复`,
+          snippet,
           createdAt: live.attentionTimestamp || matchingPc?.at || live.lastActivityAt || goal.updatedAt,
           serverId: errBound.serverId,
           agentId: errBound.agentId,
+          ...(otherRunning || matchingPc?.scope === "partial" ? { partial: true } : {}),
         });
-      } else if (goal.recovery.pendingCheck?.reason === "session_failed") {
+      } else if (
+        goal.recovery.pendingCheck?.reason === "session_failed" ||
+        goal.recovery.pendingCheck?.reason === "partial_session_failed" ||
+        goal.recovery.pendingCheck?.reason === "subagent_failed"
+      ) {
         const pc = goal.recovery.pendingCheck;
         const [sid, aid] = pc.sessionKey.split(":");
         const boundMatch = goal.sessions.find((bs) => boundSessionKey(bs) === pc.sessionKey);
@@ -292,6 +306,7 @@ export function getGoalOpenAttentions(
           createdAt: pc.at || goal.updatedAt,
           serverId: sid,
           agentId: aid,
+          ...(pc.scope === "partial" || pc.reason === "partial_session_failed" ? { partial: true } : {}),
         });
       }
     }
@@ -330,7 +345,7 @@ export function getGoalOpenAttentions(
       const taskAttention = getTaskAttention(goal);
       const info = radar?.get(goal.id);
       if (taskAttention) {
-        const taskTag = COMPUTATION_STATUS_LABEL[taskAttention.status] ?? taskAttention.status;
+        const taskTag = getComputationStatusLabel(taskAttention);
         coveredKinds.add("session_stopped");
         items.push({
           key: `${goal.id}::live:task:${taskAttention.id}`,
@@ -354,7 +369,11 @@ export function getGoalOpenAttentions(
       } else if (
         goal.recovery.pendingCheck &&
         goal.recovery.pendingCheck.reason !== "session_failed" &&
-        (info ? info.ownRunning === 0 : !hasActiveGoalSession(goal, liveSessions))
+        goal.recovery.pendingCheck.reason !== "partial_session_failed" &&
+        goal.recovery.pendingCheck.reason !== "subagent_failed" &&
+        (goal.recovery.pendingCheck.scope === "partial" ||
+          goal.recovery.pendingCheck.reason === "partial_host_offline" ||
+          (info ? info.ownRunning === 0 : !hasActiveGoalSession(goal, liveSessions)))
       ) {
         const pc = goal.recovery.pendingCheck;
         const [sid, aid] = pc.sessionKey.split(":");
@@ -376,6 +395,7 @@ export function getGoalOpenAttentions(
           createdAt: pc.at || goal.updatedAt,
           serverId: sid,
           agentId: aid,
+          ...(pc.scope === "partial" || pc.reason === "partial_host_offline" ? { partial: true } : {}),
         });
       }
     }

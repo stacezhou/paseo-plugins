@@ -7,14 +7,17 @@ export interface PermissionRequestLike {
   metadata?: unknown;
 }
 
-export const GOAL_TOOL_ALLOWLIST = new Set<string>([
-  "goal_list",
-  "goal_save",
-  "goal_comment",
-  "goal_timeline",
-  "goal_bind_session",
-  "goal_delete",
+export const ISSUE_TOOL_ALLOWLIST = new Set<string>([
+  "issue_list",
+  "issue_save",
+  "issue_comment",
+  "issue_timeline",
+  "issue_bind_session",
+  "issue_track_computation",
+  "issue_delete",
 ]);
+
+export const GOAL_TOOL_ALLOWLIST = ISSUE_TOOL_ALLOWLIST;
 
 const CODEX_PASEO_MCP_DESC = /^Allow the paseo MCP server to run tool "([a-z0-9_]+)"\??$/;
 const PREFIXED_PASEO_TOOL = /^(?:mcp__)?paseo(?:::|__|:|\/|\.)([a-z0-9_]+)$/;

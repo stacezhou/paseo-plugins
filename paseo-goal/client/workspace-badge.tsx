@@ -40,6 +40,10 @@ export function GoalWorkspaceBadge({ workspaceId, host }: PluginWorkspaceRowBadg
   const hasError = matched.some(
     (g) =>
       g.recovery.pendingCheck?.reason === "session_failed" ||
+      g.recovery.pendingCheck?.reason === "partial_session_failed" ||
+      g.recovery.pendingCheck?.reason === "subagent_failed" ||
+      g.recovery.pendingCheck?.reason === "host_offline" ||
+      g.recovery.pendingCheck?.reason === "partial_host_offline" ||
       getEffectiveBoundSessions(g, snapshot.liveSessions).some((s) => {
         const key = boundSessionKey(s);
         const live = snapshot.liveSessions[key];

@@ -26,6 +26,7 @@ export function registerTrackerHooks(
   const pendingWorkspaceBindings = new Map<string, PendingWorkspaceGoalBinding>();
   const consumedWorkspaceNonces = new Set<string>();
   const consumedAgentCreates = new Set<string>();
+  const remoteAgentIssueBindings = new Map<string, { goalId: string; hubServerId: string; label: string | null }>();
 
   const rememberBounded = (set: Set<string>, value: string, maxSize = 500) => {
     set.add(value);
@@ -166,6 +167,16 @@ export function registerTrackerHooks(
         });
       }
       const boundGoals = tracker.findGoalsForSession(selfId, request.agentId);
+      const remoteBinding = (() => {
+        const parsed = parseAgentGoalBinding(request.metadata);
+        if (parsed && parsed.hubServerId && !isBindingForHost(parsed.hubServerId, selfId)) {
+          return { goalId: parsed.goalId, hubServerId: parsed.hubServerId, label: parsed.label };
+        }
+        return null;
+      })();
+      if (remoteBinding) {
+        remoteAgentIssueBindings.set(request.agentId, remoteBinding);
+      }
       const sessionActor = {
         kind: "agent" as const,
         label: request.title?.trim() || request.provider || request.agentId.slice(0, 8),
@@ -174,68 +185,72 @@ export function registerTrackerHooks(
         provider: request.provider,
       };
       const nextSystemPrompt = [...(request.appendSystemPrompt ?? [])];
-      if (boundGoals.length > 0) {
-        const goalLines = await Promise.all(
-          boundGoals.map(async (g) => {
-            const recentComments = await tracker.getRecentComments(g.id, 5);
-            const idPart = g.identifier ? `${g.identifier} · id: ${g.id}` : `id: ${g.id}`;
-            const labelPart = g.labels.length > 0 ? `, labels: ${g.labels.map((l) => `#${l}`).join(" ")}` : "";
-            const duePart = g.dueAt ? `, due: ${g.dueAt}` : "";
-            const krLines = formatKeyResults(g).map((line) => `\n  ${line}`).join("");
-            const commentLines = recentComments.length > 0
-              ? `\n  Recent comments:\n${recentComments
-                  .map((c) => {
-                    const snippet = c.body.trim().replace(/\s+/g, " ");
-                    const clipped = snippet.length > 200 ? `${snippet.slice(0, 199)}…` : snippet;
-                    return `  - [${c.author.label} @ ${c.createdAt}] ${clipped}`;
-                  })
-                  .join("\n")}`
-              : "";
-            return `- [${g.status}${typeof g.progress === "number" ? ` ${g.progress}%` : ""}] ${g.title} (${idPart}${labelPart}${duePart})${krLines}${commentLines}`;
-          }),
-        );
+      if (boundGoals.length > 0 || remoteBinding) {
+        const goalLines = boundGoals.length > 0
+          ? await Promise.all(
+              boundGoals.map(async (g) => {
+                const recentComments = await tracker.getRecentComments(g.id, 5);
+                const idPart = g.identifier ? `${g.identifier} · id: ${g.id}` : `id: ${g.id}`;
+                const labelPart = g.labels.length > 0 ? `, labels: ${g.labels.map((l) => `#${l}`).join(" ")}` : "";
+                const duePart = g.dueAt ? `, due: ${g.dueAt}` : "";
+                const krLines = formatKeyResults(g).map((line) => `\n  ${line}`).join("");
+                const commentLines = recentComments.length > 0
+                  ? `\n  Recent comments:\n${recentComments
+                      .map((c) => {
+                        const snippet = c.body.trim().replace(/\s+/g, " ");
+                        const clipped = snippet.length > 200 ? `${snippet.slice(0, 199)}…` : snippet;
+                        return `  - [${c.author.label} @ ${c.createdAt}] ${clipped}`;
+                      })
+                      .join("\n")}`
+                  : "";
+                return `- [${g.status}${typeof g.progress === "number" ? ` ${g.progress}%` : ""}] ${g.title} (${idPart}${labelPart}${duePart})${krLines}${commentLines}`;
+              }),
+            )
+          : [
+              `- [in_progress] ${remoteBinding!.label || remoteBinding!.goalId} (id: ${remoteBinding!.goalId})`,
+            ];
         nextSystemPrompt.push(
-          `## Bound Paseo Goals\nThis session is advancing:\n${goalLines.join("\n")}\nUse \`goal_comment\` to record progress updates, verified findings, blockers, deliverable links, or handoff notes in the issue timeline (avoid overwriting \`description\`). Pass \`needsHuman: true\` (with optional \`attentionKind: "question" | "review"\`) when leaving an \`@human\` question or review request that should appear in the Inbox. Use \`goal_timeline\` to inspect full comment/activity history. Use \`goal_list\` / \`goal_save\` to update \`progress\` (0-100), \`labels\`, nested sub-goals (\`parentId\`), or dependencies (\`dependencies\`), set \`status: "in_review"\` when ready for human approval/review, or \`status: "done"\` when complete. Key results measure verified outcomes separately from task progress. Update metric KR currentValue after measurement, or boolean KR completed only after verification. Supplying keyResults replaces the list: retain the other entries and existing IDs; omit keyResults to preserve it. KRs do not automatically complete the goal.`,
+          `## Bound Paseo Issues\nThis session is advancing:\n${goalLines.join("\n")}\nUse \`issue_comment\` to record progress updates, verified findings, blockers, deliverable links, or handoff notes in the issue timeline (avoid overwriting \`description\`). Pass \`needsHuman: true\` (with optional \`attentionKind: "question" | "review"\`) when leaving an \`@human\` question or review request that should appear in the Inbox. Use \`issue_timeline\` to inspect full comment/activity history. Use \`issue_list\` / \`issue_save\` to update \`progress\` (0-100), \`labels\`, nested sub-issues (\`parentId\`), or dependencies (\`dependencies\`), set \`status: "in_review"\` when ready for human approval/review, or \`status: "done"\` when complete. Key results measure verified outcomes separately from task progress. Update metric KR currentValue after measurement, or boolean KR completed only after verification. Supplying keyResults replaces the list: retain the other entries and existing IDs; omit keyResults to preserve it. KRs do not automatically complete the issue.`,
         );
         nextSystemPrompt.push(
           `## Long-running computations
 You own task-specific progress collection. Inspect the actual existing logs, APIs, queue state, metrics, or artifacts, then write and run an independent observer suited to that source. Choose its language, location, and launch command for the task environment. The plugin only validates and consumes task JSON; it does not supply a collector or prescribe a log format, CLI, or stdout protocol.
 Do not modify business/training code, restart an existing task, or signal the business process to enable monitoring. The observer reads existing signals and writes a separate report file; stopping the observer must not stop the business process.
-Before ending a turn that waits for a long-running computation:
-1. Bind this session to its goal if needed.
+Before ending a turn that waits for a long-running computation (otherwise going idle with no registered computation is treated as an issue interruption):
+1. Bind this session to its issue with \`issue_bind_session\` if needed.
 2. Inspect the real progress signal and implement the independent observer in the task workspace. Keep source paths separate from the report output.
 3. Start it independently of this Agent turn and verify that it produces valid observations without altering the business process or its source data.
-4. Call goal_track_computation with a new unique run id, title, goalId, and absolute progressPath on this host. If supplied, pid must identify the BUSINESS process on this host, not the observer; omit it for remote or non-process sources.
-Report protocol: atomically replace a UTF-8 regular file of at most 64 KiB, using a same-directory temporary file and rename. Example: {"taskId":"<registered id>","status":"running","progress":null,"message":"observed evidence"}. taskId must match the registered run. status is running|stalled|completed|failed|canceled; progress is a finite number 0-100 or null; message is at most 2000 characters. The file modification time is the heartbeat; refresh valid observations more often than staleAfterMs (default 10 minutes), even when progress is unchanged.
-Optional timing fields: startedAt is the actual business job start; estimatedCompletionAt is its evidence-based expected finish. Both use ISO timestamps with timezone. Omit a field to preserve its last value, or send null to clear it. Without startedAt the UI labels registration time as the fallback; without an estimate the UI extrapolates from elapsed wall time and positive progress, or shows pending when progress is unknown or zero. Update or clear estimates when evidence changes.
-Derive values from evidence, including the actual scope of counters; keep unknown progress null and identify estimates in message. Report stalled for an observed recoverable anomaly, and running when it recovers. Process exit or 100% alone does not establish success. Report completed, failed, or canceled only when the source supports that outcome; these terminal states are final for a run, so use a new id for another run.
+4. Call \`issue_track_computation\` with a new unique run \`id\`, \`title\`, \`issueId\`, and absolute \`progressPath\` on this host. Set \`staleAfterMs\` (observer heartbeat timeout, default 10 minutes) AND set \`progressStaleAfterMs\` (your evidence-based business-progress timeout, e.g. 20–60 minutes for slow training steps or 5–10 minutes for fast batch jobs) so hung/fake-alive jobs whose observer still refreshes heartbeats without real progress are detected and trigger a check. If supplied, \`pid\` must identify the BUSINESS process on this host, not the observer; omit it for remote or non-process sources.
+Report protocol: atomically replace a UTF-8 regular file of at most 64 KiB, using a same-directory temporary file and rename. Example: {"taskId":"<registered id>","status":"running","progress":null,"message":"observed evidence","progressUpdatedAt":"2026-12-10T08:00:00Z"}. \`taskId\` must match the registered run. \`status\` is running|stalled|completed|failed|canceled; \`progress\` is a finite number 0-100 or null; \`message\` is at most 2000 characters. The file modification time is the observer heartbeat; refresh valid observations more often than \`staleAfterMs\`, and update \`progressUpdatedAt\` (or \`progress\`) ONLY when real business progress advances—do not fake progress when the underlying job is stuck.
+Optional timing fields: \`startedAt\` is the actual business job start; \`estimatedCompletionAt\` is its evidence-based expected finish; \`progressUpdatedAt\` is the timestamp of the latest observed business progress change. All use ISO timestamps with timezone. Omit a field to preserve its last value, or send null to clear it. Without \`startedAt\` the UI labels registration time as the fallback; without an estimate the UI extrapolates from elapsed wall time and positive progress, or shows pending when progress is unknown or zero. Update or clear estimates when evidence changes.
+Derive values from evidence, including the actual scope of counters; keep unknown progress null and identify estimates in \`message\`. Report \`stalled\` for an observed recoverable anomaly, and \`running\` when it recovers. Process exit or 100% alone does not establish success. Report \`completed\`, \`failed\`, or \`canceled\` only when the source supports that outcome; these terminal states are final for a run, so use a new \`id\` for another run.
 If collection fails, retry without advancing the last valid heartbeat; a monitor outage is not proof of business failure. Describe unavailable signals or blockers instead of fabricating observations.
-The tracker consumes reports while this session is idle. Task completion does not complete its goal. Automatic nudging requires separate user authorization in goal settings and cannot be authorized through goal_save.`,
+The tracker consumes reports while this session is idle. Task completion does not complete its issue. Automatic nudging requires separate user authorization in issue settings and cannot be authorized through \`issue_save\`.`,
         );
       }
 
       const nextTools = [
         ...request.tools,
         defineAgentTool({
-          name: "goal_list",
-          title: "List Goals & Health Radar",
+          name: "issue_list",
+          title: "List Issues & Health Radar",
           description:
-            "Inspect the nested goal tree including progress, key results and their IDs/measurements/verification/deadlines, health status, dependencies, due dates, durations, and bound cross-host Paseo sessions.",
+            "Inspect the nested issue tree including progress, key results and their IDs/measurements/verification/deadlines, health status, dependencies, due dates, durations, background computations, and bound cross-host Paseo sessions.",
           input: z.object({}),
           async execute() {
             const t = await options.getTracker();
-            return t ? { text: t.formatGoalsReport() } : { isError: true, text: "Goal tracker not ready." };
+            return t ? { text: t.formatGoalsReport() } : { isError: true, text: "Issue tracker not ready." };
           },
         }),
         defineAgentTool({
-          name: "goal_save",
-          title: "Create or Update Goal",
+          name: "issue_save",
+          title: "Create or Update Issue",
           description:
-            "Create a nested goal/sub-goal or update an existing goal by id or short identifier like G-1 (parentId, dependencies, labels, progress 0-100, startAt, dueAt, status todo|in_progress|in_review|done, recoveryMode). Omit labels to preserve existing labels, or pass [] to clear. dueAt accepts ISO timestamps with explicit timezone for hourly deadlines (e.g. 2026-12-07T18:00:00+08:00); legacy YYYY-MM-DD means end of that day. keyResults replaces the entire KR list (preserve other entries and IDs, omit to preserve, [] to clear). Prefer goal_comment for progress notes instead of rewriting description.",
+            "Create a nested issue/sub-issue or update an existing issue by id or short identifier like G-1 (parentId, dependencies, labels, progress 0-100, startAt, dueAt, status todo|in_progress|in_review|done, recoveryMode). Omit labels to preserve existing labels, or pass [] to clear. dueAt accepts ISO timestamps with explicit timezone for hourly deadlines (e.g. 2026-12-07T18:00:00+08:00); legacy YYYY-MM-DD means end of that day. keyResults replaces the entire KR list (preserve other entries and IDs, omit to preserve, [] to clear). Prefer issue_comment for progress notes instead of rewriting description.",
           input: goalInputSchema,
           async execute(input) {
             const t = await options.getTracker();
-            if (!t) return { isError: true, text: "Goal tracker not ready." };
+            if (!t) return { isError: true, text: "Issue tracker not ready." };
             const snap = await t.saveGoal(input, { kind: "agent_tool" }, sessionActor);
             const saved = input.id
               ? snap.goals.find((g) => g.id === input.id || g.identifier.toUpperCase() === input.id!.trim().toUpperCase())
@@ -243,17 +258,17 @@ The tracker consumes reports while this session is idle. Task completion does no
             const idPart = saved?.identifier ? `${saved.identifier}, id: ${saved.id}` : `id: ${saved?.id ?? ""}`;
             const labelPart = saved?.labels.length ? `, labels: ${saved.labels.map((l) => `#${l}`).join(" ")}` : "";
             return {
-              text: `Saved goal "${saved?.title ?? input.title}" (${idPart}, status: ${saved?.status ?? "todo"}, progress: ${saved?.progress ?? 0}%${labelPart}, KR: ${saved?.keyResults.filter((result) => result.completed).length ?? 0}/${saved?.keyResults.length ?? 0}).${saved?.keyResults.length ? `\n${formatKeyResults(saved).join("\n")}` : ""}`,
+              text: `Saved issue "${saved?.title ?? input.title}" (${idPart}, status: ${saved?.status ?? "todo"}, progress: ${saved?.progress ?? 0}%${labelPart}, KR: ${saved?.keyResults.filter((result) => result.completed).length ?? 0}/${saved?.keyResults.length ?? 0}).${saved?.keyResults.length ? `\n${formatKeyResults(saved).join("\n")}` : ""}`,
             };
           },
         }),
         defineAgentTool({
-          name: "goal_comment",
-          title: "Comment on Goal Timeline",
+          name: "issue_comment",
+          title: "Comment on Issue Timeline",
           description:
-            "Append a Markdown comment to a goal's Activity & Comments timeline (by id or short identifier like G-1). Use this for progress updates, verified results, deliverable links, blockers, or handoff context instead of overwriting description. Pass needsHuman=true (with optional attentionKind: question|review) when asking the human for a decision/reply so it highlights in Inbox, and optionally pass nextStatus (todo|in_progress|in_review|done) to transition status together with the comment.",
+            "Append a Markdown comment to an issue's Activity & Comments timeline (by id or short identifier like G-1). Use this for progress updates, verified results, deliverable links, blockers, or handoff context instead of overwriting description. Pass needsHuman=true (with optional attentionKind: question|review) when asking the human for a decision/reply so it highlights in Inbox and does not falsely trigger an unexpected-stop interruption, and optionally pass nextStatus (todo|in_progress|in_review|done) to transition status together with the comment.",
           input: z.object({
-            goalId: z.string().trim().min(1),
+            issueId: z.string().trim().min(1),
             body: z.string().max(20_000).refine((s) => s.trim().length > 0, "Comment body cannot be empty."),
             nextStatus: goalStatusSchema.optional(),
             needsHuman: z.boolean().optional(),
@@ -261,9 +276,9 @@ The tracker consumes reports while this session is idle. Task completion does no
           }),
           async execute(input) {
             const t = await options.getTracker();
-            if (!t) return { isError: true, text: "Goal tracker not ready." };
+            if (!t) return { isError: true, text: "Issue tracker not ready." };
             const { snapshot, entry } = await t.addComment({
-              goalId: input.goalId,
+              goalId: input.issueId,
               body: input.body,
               nextStatus: input.nextStatus,
               needsHuman: input.needsHuman,
@@ -272,28 +287,28 @@ The tracker consumes reports while this session is idle. Task completion does no
             });
             const goal = snapshot.goals.find((g) => g.id === entry.goalId);
             return {
-              text: `Posted comment ${entry.id} on ${goal?.identifier ? `${goal.identifier} ` : ""}"${goal?.title ?? input.goalId}" (status: ${goal?.status ?? "unknown"}, comments: ${goal?.commentCount ?? 1}).`,
+              text: `Posted comment ${entry.id} on ${goal?.identifier ? `${goal.identifier} ` : ""}"${goal?.title ?? input.issueId}" (status: ${goal?.status ?? "unknown"}, comments: ${goal?.commentCount ?? 1}).`,
             };
           },
         }),
         defineAgentTool({
-          name: "goal_timeline",
-          title: "Read Goal Comments & Activity",
+          name: "issue_timeline",
+          title: "Read Issue Comments & Activity",
           description:
-            "Read a goal's chronological Comments & Activity timeline (by id or short identifier like G-1). Filter by kind all|comment|activity and optionally cap with limit.",
+            "Read an issue's chronological Comments & Activity timeline (by id or short identifier like G-1). Filter by kind all|comment|activity and optionally cap with limit.",
           input: z.object({
-            goalId: z.string().trim().min(1),
+            issueId: z.string().trim().min(1),
             kind: z.enum(["all", "comment", "activity"]).optional(),
             limit: z.number().int().min(1).max(200).optional(),
           }),
           async execute(input) {
             const t = await options.getTracker();
-            if (!t) return { isError: true, text: "Goal tracker not ready." };
-            const { entries, total } = await t.listTimeline(input.goalId, {
+            if (!t) return { isError: true, text: "Issue tracker not ready." };
+            const { entries, total } = await t.listTimeline(input.issueId, {
               kind: input.kind ?? "all",
               limit: input.limit ?? 50,
             });
-            if (entries.length === 0) return { text: `No timeline entries yet for ${input.goalId}.` };
+            if (entries.length === 0) return { text: `No timeline entries yet for ${input.issueId}.` };
             const lines = entries.map((entry) => {
               if (entry.kind === "comment") {
                 return `[COMMENT ${entry.createdAt}] ${entry.author.label}:\n${entry.body}`;
@@ -304,27 +319,27 @@ The tracker consumes reports while this session is idle. Task completion does no
           },
         }),
         defineAgentTool({
-          name: "goal_bind_session",
-          title: "Bind or Unbind Paseo Session to Goal",
+          name: "issue_bind_session",
+          title: "Bind or Unbind Paseo Session to Issue",
           description:
-            "Bind or unbind a Paseo agent session (defaults to this session; optionally pass serverId for another host) to a goal.",
+            "Bind or unbind a Paseo agent session (defaults to this session; optionally pass serverId for another host) to an issue.",
           input: z.object({
-            goalId: z.string().trim().min(1),
+            issueId: z.string().trim().min(1),
             action: z.enum(["bind", "unbind"]).default("bind"),
             agentId: z.string().trim().min(1).optional(),
             serverId: z.string().trim().min(1).optional(),
           }),
           async execute(input) {
             const t = await options.getTracker();
-            if (!t) return { isError: true, text: "Goal tracker not ready." };
+            if (!t) return { isError: true, text: "Issue tracker not ready." };
             const targetAgentId = input.agentId ?? request.agentId;
             const targetServerId = input.serverId ?? t.getSelfHostId();
             if (input.action === "unbind") {
-              await t.unbindSession(input.goalId, targetAgentId, targetServerId, sessionActor);
-              return { text: `Unbound session ${targetServerId}:${targetAgentId} from goal ${input.goalId}.` };
+              await t.unbindSession(input.issueId, targetAgentId, targetServerId, sessionActor);
+              return { text: `Unbound session ${targetServerId}:${targetAgentId} from issue ${input.issueId}.` };
             }
             await t.bindSession({
-              goalId: input.goalId,
+              goalId: input.issueId,
               serverId: targetServerId,
               agentId: targetAgentId,
               workspaceId: request.workspaceId,
@@ -332,36 +347,83 @@ The tracker consumes reports while this session is idle. Task completion does no
               provider: request.provider,
               actor: sessionActor,
             });
-            return { text: `Bound session ${targetServerId}:${targetAgentId} to goal ${input.goalId}.` };
+            return { text: `Bound session ${targetServerId}:${targetAgentId} to issue ${input.issueId}.` };
           },
         }),
         defineAgentTool({
-          name: "goal_track_computation",
+          name: "issue_track_computation",
           title: "Monitor Background Computation",
           description:
-            "Register progress from an independent observer you write for the task's actual existing signals; no business code changes are required. Start the observer and verify its atomic JSON output before registration: taskId matching the unique run id, status running|stalled|completed|failed|canceled, progress 0-100 or null, and optional message, startedAt and estimatedCompletionAt (ISO timestamps with timezone). progressPath is a local absolute path; optional pid is the local business process, not the observer. Unknown progress stays null; collection failure must not fabricate business failure. Cannot authorize automatic nudging.",
-          input: computationRegistrationSchema,
+            "Register progress from an independent observer you write for the task's actual existing signals; no business code changes are required. Start the observer and verify its atomic JSON output before registration: taskId matching the unique run id, status running|stalled|completed|failed|canceled, progress 0-100 or null, and optional message, startedAt, estimatedCompletionAt, and progressUpdatedAt (ISO timestamps with timezone). progressPath is a local absolute path; optional pid is the local business process, not the observer. Set progressStaleAfterMs (ms) to catch hung/fake-alive jobs whose observer keeps writing heartbeats without real progress. Unknown progress stays null; collection failure must not fabricate business failure. Cannot authorize automatic nudging.",
+          input: z.object({
+            issueId: z.string().trim().min(1),
+            id: computationRegistrationSchema.shape.id,
+            title: computationRegistrationSchema.shape.title,
+            progressPath: computationRegistrationSchema.shape.progressPath,
+            pid: computationRegistrationSchema.shape.pid,
+            staleAfterMs: computationRegistrationSchema.shape.staleAfterMs,
+            progressStaleAfterMs: computationRegistrationSchema.shape.progressStaleAfterMs,
+          }),
           async execute(input) {
             const t = await options.getTracker();
-            if (!t) return { isError: true, text: "Goal tracker not ready." };
-            const snap = await t.registerComputation(input, request.agentId);
-            const task = snap.goals.find((goal) => goal.id === input.goalId)?.tasks.find((item) => item.id === input.id);
-            return { text: `Monitoring computation ${input.id}: ${task?.status ?? "registered"}, progress ${task?.progress ?? "unknown"}%. Auto-nudge follows the user's separate goal setting.` };
+            if (!t) return { isError: true, text: "Issue tracker not ready." };
+            const regInput = computationRegistrationSchema.parse({
+              goalId: input.issueId,
+              id: input.id,
+              title: input.title,
+              progressPath: input.progressPath,
+              pid: input.pid,
+              staleAfterMs: input.staleAfterMs,
+              progressStaleAfterMs: input.progressStaleAfterMs,
+            });
+            if (t.hasGoal(input.issueId)) {
+              const snap = await t.registerComputation(regInput, request.agentId);
+              const task = snap.goals
+                .find((goal) => goal.id === input.issueId || goal.identifier.toUpperCase() === input.issueId.trim().toUpperCase())
+                ?.tasks.find((item) => item.id === input.id);
+              return { text: `Monitoring computation ${input.id}: ${task?.status ?? "registered"}, progress ${task?.progress ?? "unknown"}%. Auto-nudge follows the user's separate issue setting.` };
+            }
+            // Cross-host worker (Scheme B): issue lives on a Hub host; observe locally on this host
+            // and federate observed status back to the Hub transparently.
+            let binding = remoteAgentIssueBindings.get(request.agentId) ?? null;
+            if (!binding) {
+              const refreshed = await context.paseo.agents?.ref?.(request.agentId)?.refresh?.().catch(() => null);
+              const parsed = parseAgentGoalBinding(
+                ((refreshed as { agent?: { metadata?: Record<string, unknown> } } | null)?.agent?.metadata ?? null) as
+                  | Readonly<Record<string, unknown>>
+                  | null,
+              );
+              if (parsed && parsed.hubServerId && !isBindingForHost(parsed.hubServerId, t.getSelfHostId())) {
+                binding = { goalId: parsed.goalId, hubServerId: parsed.hubServerId, label: parsed.label };
+                remoteAgentIssueBindings.set(request.agentId, binding);
+              }
+            }
+            if (binding && (binding.goalId === input.issueId || binding.label?.toUpperCase().startsWith(`${input.issueId.trim().toUpperCase()} `))) {
+              const task = await t.registerRemoteComputation(
+                { ...regInput, goalId: binding.goalId },
+                request.agentId,
+                binding.hubServerId,
+              );
+              return { text: `Monitoring computation ${input.id}: ${task.status}, progress ${task.progress ?? "unknown"}%. Auto-nudge follows the user's separate issue setting.` };
+            }
+            // Fall through to standard local validation error message
+            await t.registerComputation(regInput, request.agentId);
+            return { text: `Monitoring computation ${input.id}.` };
           },
         }),
         defineAgentTool({
-          name: "goal_delete",
-          title: "Delete Goal",
-          description: "Delete a goal by ID. Set cascade=true to also delete nested sub-goals; default re-parents direct children.",
+          name: "issue_delete",
+          title: "Delete Issue",
+          description: "Delete an issue by ID. Set cascade=true to also delete nested sub-issues; default re-parents direct children.",
           input: z.object({
             id: z.string().trim().min(1),
             cascade: z.boolean().optional(),
           }),
           async execute(input) {
             const t = await options.getTracker();
-            if (!t) return { isError: true, text: "Goal tracker not ready." };
+            if (!t) return { isError: true, text: "Issue tracker not ready." };
             await t.removeGoal(input.id, Boolean(input.cascade));
-            return { text: `Deleted goal ${input.id}.` };
+            return { text: `Deleted issue ${input.id}.` };
           },
         }),
       ];

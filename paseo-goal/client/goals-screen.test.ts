@@ -89,6 +89,7 @@ function mountScreen(config: {
       if (id === "./fleet-store") return fleet;
       if (id === "./fleet-tracker") return { useFleetGoalTracker: () => state.tracker };
       if (id === "./goal-detail") return { GoalDetail: "GoalDetail" };
+      if (id === "./issue-priority-picker") return { IssuePriorityPicker: "IssuePriorityPicker" };
       if (id === "./goal-store") return { useLiveClock: (enabled: boolean) => { clockEnabled = enabled; return NOW; } };
       if (id === "./linear-view-model") return model;
       if (id === "./issue-view-options") return options;
@@ -149,7 +150,11 @@ describe("issue screen startup", () => {
         for (const priority of [undefined, null, -1, 5, 1.5, "2"]) {
           const legacy = { ...goal("legacy", "in_review"), priority } as unknown as Goal;
           const screen = mountScreen({ compact, goals: [legacy], settings: { status: "ready", values: { defaultIssueView } } });
-          assert.ok(screen.nodes().some((node) => node.type === "Icon" && node.props.icon === ISSUE_PRIORITIES[0].icon));
+          if (defaultIssueView === "issues") {
+            assert.equal(screen.find("IssuePriorityPicker").goal.id, legacy.id);
+          } else {
+            assert.ok(screen.nodes().some((node) => node.type === "Icon" && node.props.icon === ISSUE_PRIORITIES[0].icon));
+          }
         }
       }
     }
@@ -240,4 +245,27 @@ describe("issue screen startup", () => {
     screen.render();
     assert.equal(screen.clockEnabled, true);
   });
+});
+
+describe("issue list priority editing", () => {
+  for (const compact of [false, true]) {
+    it(`wires ${compact ? "mobile" : "desktop"} row priority changes to the fleet tracker`, async () => {
+      const target = goal("target");
+      const screen = mountScreen({ goals: [target], compact });
+      const patches: any[] = [];
+      screen.state.tracker.patchGoal = async (patch: any) => {
+        patches.push(patch);
+        screen.state.tracker.snapshot.goals = [{ ...target, ...patch }];
+      };
+      screen.render();
+      const picker = screen.find("IssuePriorityPicker");
+      assert.equal(picker.goal.id, target.id);
+      assert.equal(picker.compact, compact);
+      await picker.onPatchGoal({ id: picker.goal.id, priority: 2 });
+      screen.render();
+      assert.deepEqual(patches, [{ id: target.id, priority: 2 }]);
+      assert.equal(screen.find("IssuePriorityPicker").goal.priority, 2);
+      assert.equal(screen.nodes().some((node) => node.type === "GoalDetail"), false);
+    });
+  }
 });

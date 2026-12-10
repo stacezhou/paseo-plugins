@@ -6,6 +6,7 @@ import type { Goal, GoalStatus, LiveSession } from "../shared/contracts";
 import { evaluateGoalRadar, formatDueShort, getChildren, type GoalHealth } from "../shared/health";
 import { goalSettings } from "../shared/settings";
 import { getIssuePriority, ISSUE_PRIORITIES } from "../shared/priority";
+import { IssuePriorityPicker } from "./issue-priority-picker";
 import { IssueViewControls, hasIssueFilters } from "./issue-view-controls";
 import { DEFAULT_ISSUE_VIEW, DEFAULT_INBOX_VIEW, type IssueViewOptions } from "./issue-view-options";
 import { parseQuickGoalInput } from "../shared/labels";
@@ -812,7 +813,7 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
                 gap: 6,
               }}
             >
-              <Icon icon={getIssuePriority(g.priority).icon} size={12} color={colors.foregroundMuted} />
+              <IssuePriorityPicker goal={g} busy={busy} compact colors={colors} palette={palette} onPatchGoal={patchGoal} />
               {g.identifier ? (
                 <Text style={{ fontSize: 11.5, fontFamily: MONO_FONT, color: palette.textMuted }}>{g.identifier}</Text>
               ) : null}
@@ -956,7 +957,7 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
               />
             ) : null}
 
-            <Icon icon={getIssuePriority(g.priority).icon} size={14} color={colors.foregroundMuted} />
+            <IssuePriorityPicker goal={g} busy={busy} compact={false} colors={colors} palette={palette} onPatchGoal={patchGoal} />
             <Text style={{ minWidth: 34, fontSize: 12, fontFamily: MONO_FONT, color: palette.textMuted }}>
               {g.identifier || "—"}
             </Text>

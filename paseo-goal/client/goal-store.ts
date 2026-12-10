@@ -12,10 +12,12 @@ import {
   patchGoal,
   refreshSessions,
   removeGoal,
+  resolveGoalAttention,
   resumeGoalSession,
   saveGoal,
   subscribeTracker,
   unbindSession,
+  type CommentAttentionKind,
   type GoalInput,
   type GoalPatch,
   type GoalStatus,
@@ -64,6 +66,7 @@ export function useGoalTracker() {
   const rpcRefreshSessions = useRpc(refreshSessions);
   const rpcListTimeline = useRpc(listGoalTimeline);
   const rpcAddComment = useRpc(addGoalComment);
+  const rpcResolveAttention = useRpc(resolveGoalAttention);
   const rpcDeleteComment = useRpc(deleteGoalComment);
 
   const shared = useSharedTrackerSnapshot();
@@ -152,13 +155,27 @@ export function useGoalTracker() {
       [rpcListTimeline],
     ),
     addComment: useCallback(
-      (input: { goalId: string; body: string; nextStatus?: GoalStatus }) =>
+      (input: {
+        goalId: string;
+        body: string;
+        nextStatus?: GoalStatus;
+        needsHuman?: boolean;
+        attentionKind?: CommentAttentionKind;
+        replyToId?: string;
+        resolveAttentionId?: string;
+        notifyAgent?: boolean;
+      }) =>
         run(async () => {
           const res = await rpcAddComment(input);
           apply(res.snapshot);
           return res;
         }),
       [rpcAddComment, run, apply],
+    ),
+    resolveAttention: useCallback(
+      (goalId: string, entryId: string, action: "resolve" | "dismiss" = "resolve", resolution?: string) =>
+        run(() => rpcResolveAttention({ goalId, entryId, action, resolution }).then(apply)),
+      [rpcResolveAttention, run, apply],
     ),
     deleteComment: useCallback(
       (goalId: string, entryId: string) => run(() => rpcDeleteComment({ goalId, entryId }).then(apply)),

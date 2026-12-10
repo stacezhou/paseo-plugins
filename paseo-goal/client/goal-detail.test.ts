@@ -9,9 +9,10 @@ import * as health from "../shared/health.ts";
 import * as deadline from "../shared/deadline.ts";
 import * as computation from "../shared/computation.ts";
 import * as labels from "../shared/labels.ts";
+import * as linearViewModel from "./linear-view-model.ts";
 
 // Exercise the real component's handlers and effect dependencies without a native UI runtime.
-function mountDetail(description: string) {
+function mountDetail(description: string, options?: { compact?: boolean }) {
   const require = createRequire(import.meta.url);
   const slots: any[] = [];
   let cursor = 0;
@@ -26,6 +27,11 @@ function mountDetail(description: string) {
         if (!Object.is(value, slots[index])) changed = true;
         slots[index] = value;
       }];
+    },
+    useRef(initial: unknown) {
+      const index = cursor++;
+      if (!(index in slots)) slots[index] = { current: initial };
+      return slots[index];
     },
     useMemo: (compute: () => unknown) => compute(),
     useEffect(effect: () => void, deps: unknown[]) {
@@ -50,6 +56,14 @@ function mountDetail(description: string) {
       if (id === "../shared/computation") return computation;
       if (id === "../shared/labels") return labels;
       if (id === "./theme") return load("./theme.ts");
+      if (id === "./linear-view-model") return linearViewModel;
+      if (id === "./web") {
+        return {
+          ShimmerText: "ShimmerText",
+          useWebEscapeKey: () => {},
+          extractEventModifiers: () => ({ shiftKey: false, metaKey: false, ctrlKey: false }),
+        };
+      }
       if (["./primitives", "./key-results", "./computation-tasks", "./goal-timeline"].includes(id)) return components;
       return require(id);
     } });
@@ -65,7 +79,7 @@ function mountDetail(description: string) {
       pending = [];
       changed = false;
       const nowMs = Date.parse("2026-12-07T00:00:00Z");
-      const tree = GoalDetail({ goal, allGoals: [goal], radar: health.evaluateGoalRadar([goal], {}, nowMs), liveSessions: {}, hosts: [], nowMs, colors: {}, palette: {}, onPatchGoal: async (patch: unknown) => { patches.push(patch); } });
+      const tree = GoalDetail({ goal, allGoals: [goal], radar: health.evaluateGoalRadar([goal], {}, nowMs), liveSessions: {}, hosts: [], compact: options?.compact ?? false, nowMs, colors: {}, palette: {}, onPatchGoal: async (patch: unknown) => { patches.push(patch); } });
       nodes = [];
       function visit(node: any) {
         if (Array.isArray(node)) node.forEach(visit);
@@ -86,10 +100,13 @@ function mountDetail(description: string) {
     return node.props;
   }
   render();
-  find("accessibilityRole", "tab").onPress(); // Open editing for nonempty descriptions.
-  render();
+  const openEdit = () => {
+    find("accessibilityLabel", "点击编辑目标说明").onPress();
+    render();
+  };
+  openEdit();
   return {
-    render, find, patches,
+    render, find, patches, openEdit,
     input: () => find("accessibilityLabel", "目标说明（Markdown）"),
     updateDescription(value: string) { goal = { ...goal, description: value }; render(); },
   };
@@ -121,6 +138,17 @@ describe("goal description Markdown editing", () => {
     editor.input().onBlur();
     assert.equal(editor.patches.length, 0);
     editor.updateDescription("来自服务器\n");
+    editor.openEdit();
     assert.equal(editor.input().value, "来自服务器\n");
+  });
+
+  it("renders quick property pills, toggles properties card, and edits Markdown cleanly in compact mode", () => {
+    const mobileEditor = mountDetail("移动端正文", { compact: true });
+    mobileEditor.find("accessibilityLabel", "切换属性详情").onPress();
+    mobileEditor.render();
+    mobileEditor.find("accessibilityLabel", "管理标签");
+    mobileEditor.input().onChangeText("移动端更新\n");
+    mobileEditor.render();
+    mobileEditor.find("label", "保存内容");
   });
 });

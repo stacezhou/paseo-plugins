@@ -34,6 +34,7 @@ describe("GoalStore", () => {
             commentCount: 0,
             lastActivityAt: now,
             lastCommentPreview: null,
+            openAttentions: [],
             sessions: [
               {
                 serverId: "srv-mac",

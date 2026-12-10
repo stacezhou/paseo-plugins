@@ -1,6 +1,6 @@
 import { defineAgentTool, type PluginServerContext } from "@getpaseo/plugin/server";
 import { z } from "zod";
-import { computationRegistrationSchema, goalInputSchema, goalStatusSchema } from "../shared/contracts.ts";
+import { commentAttentionKindSchema, computationRegistrationSchema, goalInputSchema, goalStatusSchema } from "../shared/contracts.ts";
 import { isAllowlistedGoalToolPermission } from "./allowlist.ts";
 import { extractParentSessionKey, type FleetBridge, type PaseoApi } from "./fleet.ts";
 import { formatKeyResults, type GoalTrackerEngine } from "./tracker.ts";
@@ -52,7 +52,7 @@ export function registerTrackerHooks(
           }),
         );
         nextSystemPrompt.push(
-          `## Bound Paseo Goals\nThis session is advancing:\n${goalLines.join("\n")}\nUse \`goal_comment\` to record progress updates, verified findings, blockers, deliverable links, or handoff notes in the issue timeline (avoid overwriting \`description\`), and \`goal_timeline\` to inspect full comment/activity history. Use \`goal_list\` / \`goal_save\` to update \`progress\` (0-100), \`labels\`, nested sub-goals (\`parentId\`), or dependencies (\`dependencies\`), set \`status: "in_review"\` when ready for human approval/review, or \`status: "done"\` when complete. Key results measure verified outcomes separately from task progress. Update metric KR currentValue after measurement, or boolean KR completed only after verification. Supplying keyResults replaces the list: retain the other entries and existing IDs; omit keyResults to preserve it. KRs do not automatically complete the goal.`,
+          `## Bound Paseo Goals\nThis session is advancing:\n${goalLines.join("\n")}\nUse \`goal_comment\` to record progress updates, verified findings, blockers, deliverable links, or handoff notes in the issue timeline (avoid overwriting \`description\`). Pass \`needsHuman: true\` (with optional \`attentionKind: "question" | "review"\`) when leaving an \`@human\` question or review request that should appear in the Inbox. Use \`goal_timeline\` to inspect full comment/activity history. Use \`goal_list\` / \`goal_save\` to update \`progress\` (0-100), \`labels\`, nested sub-goals (\`parentId\`), or dependencies (\`dependencies\`), set \`status: "in_review"\` when ready for human approval/review, or \`status: "done"\` when complete. Key results measure verified outcomes separately from task progress. Update metric KR currentValue after measurement, or boolean KR completed only after verification. Supplying keyResults replaces the list: retain the other entries and existing IDs; omit keyResults to preserve it. KRs do not automatically complete the goal.`,
         );
         nextSystemPrompt.push(
           `## Long-running computations
@@ -108,11 +108,13 @@ The tracker consumes reports while this session is idle. Task completion does no
           name: "goal_comment",
           title: "Comment on Goal Timeline",
           description:
-            "Append a Markdown comment to a goal's Activity & Comments timeline (by id or short identifier like G-1). Use this for progress updates, verified results, deliverable links, blockers, or handoff context instead of overwriting description. Optionally pass nextStatus (todo|in_progress|in_review|done) to transition status together with the comment.",
+            "Append a Markdown comment to a goal's Activity & Comments timeline (by id or short identifier like G-1). Use this for progress updates, verified results, deliverable links, blockers, or handoff context instead of overwriting description. Pass needsHuman=true (with optional attentionKind: question|review) when asking the human for a decision/reply so it highlights in Inbox, and optionally pass nextStatus (todo|in_progress|in_review|done) to transition status together with the comment.",
           input: z.object({
             goalId: z.string().trim().min(1),
             body: z.string().max(20_000).refine((s) => s.trim().length > 0, "Comment body cannot be empty."),
             nextStatus: goalStatusSchema.optional(),
+            needsHuman: z.boolean().optional(),
+            attentionKind: commentAttentionKindSchema.optional(),
           }),
           async execute(input) {
             const t = await options.getTracker();
@@ -121,6 +123,8 @@ The tracker consumes reports while this session is idle. Task completion does no
               goalId: input.goalId,
               body: input.body,
               nextStatus: input.nextStatus,
+              needsHuman: input.needsHuman,
+              attentionKind: input.attentionKind,
               actor: sessionActor,
             });
             const goal = snapshot.goals.find((g) => g.id === entry.goalId);

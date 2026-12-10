@@ -76,6 +76,7 @@ export function scopeSnapshot(hostId: string, snapshot: TrackerSnapshot): Tracke
       dependencies: g.dependencies.map((id) => goalKey(hostId, id)),
       sessions: g.sessions.map((s) => ({ ...s, serverId: sessionHost(s.serverId) })),
       tasks: g.tasks.map((task) => ({ ...task, serverId: sessionHost(task.serverId) })),
+      openAttentions: (g.openAttentions ?? []).map((item) => ({ ...item, author: scopeActor(hostId, item.author) })),
       origin: {
         ...g.origin,
         ...(g.origin.sourceSessionKey ? { sourceSessionKey: sessionKey(g.origin.sourceSessionKey) } : {}),

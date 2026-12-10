@@ -392,4 +392,95 @@ describe("GoalTrackerEngine + Health Radar + Cross-Host Handoff + Recovery", () 
     assert.equal(notifications.length, 3);
     assert.match(notifications[2].title, /待人审/);
   });
+
+  it("manages @human attention comments across create, reply-notify, dismiss, and done review resolution", async () => {
+    const store = new MemoryGoalStore();
+    const { fleet, sentPrompts } = createFakeFleet();
+    const { notifier, notifications } = createFakeNotifier();
+    const tracker = new GoalTrackerEngine({ store, fleet, notifier });
+    await tracker.initialize();
+    try {
+      await tracker.saveGoal({ id: "g-attn", title: "联调登录态", description: "", status: "in_progress" });
+      await tracker.bindSession({ goalId: "g-attn", serverId: "srv-mac", agentId: "ag-1", title: "Codex" });
+
+      // 1. Agent comment requesting human decision creates openAttention and notifies human.
+      const q = await tracker.addComment({
+        goalId: "g-attn",
+        body: "请问 Token 刷新走方案 A 还是方案 B？",
+        needsHuman: true,
+        attentionKind: "question",
+        actor: { kind: "agent", label: "Codex", serverId: "srv-mac", agentId: "ag-1", provider: "codex" },
+      });
+      assert.equal(q.entry.attention?.kind, "question");
+      assert.equal(q.entry.attention?.status, "open");
+      assert.equal(q.snapshot.goals[0].openAttentions.length, 1);
+      assert.equal(q.snapshot.goals[0].openAttentions[0].commentId, q.entry.id);
+      assert.equal(notifications.length, 1);
+      assert.match(notifications[0].title, /待回复/);
+
+      // 2. Human replies with replyToId + resolveAttentionId + notifyAgent -> resolves attention & dispatches prompt.
+      const reply = await tracker.addComment({
+        goalId: "g-attn",
+        body: "选方案 A",
+        replyToId: q.entry.id,
+        resolveAttentionId: q.entry.id,
+        notifyAgent: true,
+      });
+      assert.equal(reply.snapshot.goals[0].openAttentions.length, 0);
+      assert.equal(sentPrompts.length, 1);
+      assert.match(sentPrompts[0].text, /选方案 A/);
+
+      const tl1 = await tracker.listTimeline("g-attn", { kind: "comment" });
+      const origQ = tl1.entries.find((e) => e.id === q.entry.id);
+      assert.equal(origQ?.kind, "comment");
+      if (origQ?.kind === "comment") {
+        assert.equal(origQ.attention?.status, "resolved");
+        assert.equal(origQ.attention?.resolvedByCommentId, reply.entry.id);
+      }
+
+      // 3. resolveAttention("dismiss") dismisses an open attention and clears openAttentions.
+      const q2 = await tracker.addComment({
+        goalId: "g-attn",
+        body: "顺便确认下超时配置",
+        needsHuman: true,
+        attentionKind: "question",
+        actor: { kind: "agent", label: "Codex", serverId: "srv-mac", agentId: "ag-1" },
+      });
+      assert.equal(q2.snapshot.goals[0].openAttentions.length, 1);
+      const dismissedSnap = await tracker.resolveAttention({
+        goalId: "g-attn",
+        entryId: q2.entry.id,
+        action: "dismiss",
+        resolution: "已知",
+      });
+      assert.equal(dismissedSnap.goals[0].openAttentions.length, 0);
+      const tl2 = await tracker.listTimeline("g-attn", { kind: "comment" });
+      const origQ2 = tl2.entries.find((e) => e.id === q2.entry.id);
+      if (origQ2?.kind === "comment") {
+        assert.equal(origQ2.attention?.status, "dismissed");
+      }
+
+      // 4. Review attention auto-resolves when patchGoal sets status to "done".
+      const rev = await tracker.addComment({
+        goalId: "g-attn",
+        body: "已完成改造，请验收",
+        nextStatus: "in_review",
+        needsHuman: true,
+        attentionKind: "review",
+        actor: { kind: "agent", label: "Codex", serverId: "srv-mac", agentId: "ag-1" },
+      });
+      assert.equal(rev.snapshot.goals[0].openAttentions.length, 1);
+      assert.equal(rev.snapshot.goals[0].openAttentions[0].kind, "review");
+
+      const doneSnap = await tracker.patchGoal({ id: "g-attn", status: "done" });
+      assert.equal(doneSnap.goals[0].openAttentions.length, 0);
+      const tl3 = await tracker.listTimeline("g-attn", { kind: "comment" });
+      const origRev = tl3.entries.find((e) => e.id === rev.entry.id);
+      if (origRev?.kind === "comment") {
+        assert.equal(origRev.attention?.status, "resolved");
+      }
+    } finally {
+      await tracker.dispose();
+    }
+  });
 });

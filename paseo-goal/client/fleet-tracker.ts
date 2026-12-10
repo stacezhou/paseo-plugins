@@ -3,8 +3,8 @@ import type { z } from "zod";
 import {
   addGoalComment, approveSessionPermission, archiveGoal, bindSession, deleteGoalComment,
   dispatchGoalSession, listGoalTimeline, patchGoal, refreshSessions, removeGoal,
-  resumeGoalSession, saveGoal, unbindSession,
-  type GoalCommentEntry, type GoalInput, type GoalPatch, type GoalStatus,
+  resolveGoalAttention, resumeGoalSession, saveGoal, unbindSession,
+  type CommentAttentionKind, type GoalCommentEntry, type GoalInput, type GoalPatch, type GoalStatus,
   type GoalTimelineListOutput, type TrackerSnapshot,
 } from "../shared/contracts.ts";
 import { fleetStore, goalOwner, localGoalInput, mergeFleet, scopeSnapshot, scopeTimelineEntry, type FleetStore } from "./fleet-store.ts";
@@ -25,8 +25,8 @@ export function createFleetGoalActions(store: FleetStore, defaultHostId: string,
   const ownerHost = (key: string) => goalOwner(key).hostId;
   return {
     createHostId,
-    saveGoal: (input: GoalInput) => {
-      const hostId = input.id ? ownerHost(input.id) : input.parentId ? ownerHost(input.parentId) : createHostId;
+    saveGoal: (input: GoalInput, targetHostId?: string) => {
+      const hostId = targetHostId ?? (input.id ? ownerHost(input.id) : input.parentId ? ownerHost(input.parentId) : createHostId);
       return run(hostId, (client) => client.rpc(saveGoal, localGoalInput(input, hostId)));
     },
     patchGoal: (input: GoalPatch) => run(ownerHost(input.id), (client) => client.rpc(patchGoal, localGoalInput(input, ownerHost(input.id)))),
@@ -53,7 +53,7 @@ export function createFleetGoalActions(store: FleetStore, defaultHostId: string,
       const { hostId, id } = goalOwner(key);
       return run(hostId, (client) => client.rpc(resumeGoalSession, { goalId: id, serverId, agentId, prompt }));
     },
-    dispatchSession: (input: { goalId: string; serverId?: string }) => {
+    dispatchSession: (input: { goalId: string; serverId?: string; workspaceId?: string; provider?: string; prompt?: string }) => {
       const { hostId, id } = goalOwner(input.goalId);
       return run(hostId, (client) => client.rpc(dispatchGoalSession, { ...input, goalId: id }));
     },
@@ -79,17 +79,26 @@ export function createFleetGoalActions(store: FleetStore, defaultHostId: string,
       goalId: string;
       body: string;
       nextStatus?: GoalStatus;
+      needsHuman?: boolean;
+      attentionKind?: CommentAttentionKind;
+      replyToId?: string;
+      resolveAttentionId?: string;
+      notifyAgent?: boolean;
     }): Promise<{ snapshot: TrackerSnapshot; entry: GoalCommentEntry }> => {
       const { hostId, id } = goalOwner(input.goalId);
       const { client } = store.requireHost(hostId);
       let entry!: GoalCommentEntry;
       const snap = await track(async () => {
-        const res = await client.rpc(addGoalComment, { goalId: id, body: input.body, nextStatus: input.nextStatus });
+        const res = await client.rpc(addGoalComment, { ...input, goalId: id });
         store.apply(hostId, client, res.snapshot);
         entry = scopeTimelineEntry(hostId, res.entry) as GoalCommentEntry;
         return scopeSnapshot(hostId, res.snapshot);
       });
       return { snapshot: snap, entry };
+    },
+    resolveAttention: (goalId: string, entryId: string, action: "resolve" | "dismiss" = "resolve", resolution?: string) => {
+      const { hostId, id } = goalOwner(goalId);
+      return run(hostId, (client) => client.rpc(resolveGoalAttention, { goalId: id, entryId, action, resolution }));
     },
     deleteComment: (key: string, entryId: string) => {
       const { hostId, id } = goalOwner(key);

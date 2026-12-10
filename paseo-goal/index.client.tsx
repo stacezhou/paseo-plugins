@@ -20,22 +20,29 @@ function CountTag({ count, color, bg }: { count: number; color: string; bg: stri
   );
 }
 
+import { getGoalOpenAttentions } from "./client/linear-view-model";
+
 function GoalsSidebarItem({ currentScreen, openScreen, theme }: PluginSidebarItemProps) {
   const hosts = useSyncExternalStore(fleetStore.subscribe, fleetStore.read, fleetStore.read);
   const snapshot = mergeFleet(hosts, null);
   const radar = snapshot ? evaluateGoalRadar(snapshot.goals, snapshot.liveSessions) : null;
-  let blockerCount = 0;
+  let attentionGoalCount = 0;
   let runningCount = 0;
-  if (radar) {
+  if (snapshot && radar) {
+    for (const g of snapshot.goals) {
+      if (g.archivedAt) continue;
+      if (getGoalOpenAttentions(g, snapshot.liveSessions, radar).length > 0) {
+        attentionGoalCount += 1;
+      }
+    }
     for (const info of radar.values()) {
-      if (info.level === "blocker") blockerCount += 1;
-      else if (info.level === "on_track" && info.subtreeRunning > 0) runningCount += 1;
+      if (info.subtreeRunning > 0) runningCount += 1;
     }
   }
 
   const trailing =
-    blockerCount > 0 ? (
-      <CountTag count={blockerCount} color={theme.colors.statusDanger} bg={theme.colors.surface2} />
+    attentionGoalCount > 0 ? (
+      <CountTag count={attentionGoalCount} color={theme.colors.statusDanger} bg={theme.colors.surface2} />
     ) : runningCount > 0 ? (
       <CountTag count={runningCount} color={theme.colors.statusSuccess} bg={theme.colors.surface2} />
     ) : undefined;
@@ -62,7 +69,7 @@ export default function contribute(client: PluginClientContext) {
   );
 
   const removeFleetScreen = fleetScreen.register(() => {
-    const removeScreen = client.addScreen({ id: "goals", title: "目标推进雷达", Component: GoalsScreen });
+    const removeScreen = client.addScreen({ id: "goals", title: "目标", Component: GoalsScreen });
     const removeSidebar = client.addSidebarHeaderItem({ id: "goals", title: "目标", Component: GoalsSidebarItem });
     return () => { removeSidebar(); removeScreen(); };
   }, (input) => client.openScreen(input));

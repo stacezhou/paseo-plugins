@@ -228,3 +228,32 @@ export function buildPalette(colors: Colors): GoalPalette {
     dangerBorder: mix(colors.border, colors.statusDanger, 0.45),
   };
 }
+
+export function labelDotColor(label: string, colors: Colors): string {
+  const key = label.trim().toLowerCase();
+  if (key.includes("紧急") || key === "p0" || key.includes("blocker") || key.includes("bug")) {
+    return colors.statusDanger;
+  }
+  if (key.includes("gpu") || key.includes("perf") || key.includes("eval")) {
+    return colors.statusSuccess;
+  }
+  if (key.includes("doc") || key.includes("文档")) {
+    return colors.foregroundMuted;
+  }
+  const palette = [colors.accent, colors.statusSuccess, colors.statusWarning, colors.statusDanger, colors.foregroundMuted];
+  let hash = 0;
+  for (let i = 0; i < key.length; i++) hash = (hash * 31 + key.charCodeAt(i)) >>> 0;
+  return palette[hash % palette.length];
+}
+
+export function formatShortRelativeTime(iso: string | null | undefined, nowMs = Date.now()): string {
+  if (!iso) return "";
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts)) return iso;
+  const diffMs = nowMs - ts;
+  if (diffMs >= 0 && diffMs < 60_000) return "刚刚";
+  if (diffMs >= 0 && diffMs < 3600_000) return `${Math.floor(diffMs / 60_000)}m`;
+  if (diffMs >= 0 && diffMs < 86_400_000) return `${Math.floor(diffMs / 3600_000)}h`;
+  const d = new Date(ts);
+  return `${d.getMonth() + 1}/${d.getDate()}`;
+}

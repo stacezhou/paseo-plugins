@@ -4,6 +4,7 @@ import { computationRegistrationSchema, goalSchema } from "../shared/contracts.t
 import type {
   BoundSession,
   BoundSessionRole,
+  CommentAttentionKind,
   ComputationRegistration,
   ComputationTask,
   Goal,
@@ -19,6 +20,7 @@ import type {
   KeyResult,
   KeyResultInput,
   LiveSession,
+  OpenAttentionSummary,
   TimelineActor,
   TrackerSnapshot,
 } from "../shared/contracts.ts";
@@ -255,6 +257,67 @@ export class GoalTrackerEngine {
     await this.store.appendTimeline?.(goal.id, entries);
     const latest = entries[entries.length - 1];
     goal.lastActivityAt = latest.createdAt;
+  }
+
+  private syncOpenAttentions(target: Goal, entries: readonly GoalTimelineEntry[]): void {
+    const next: OpenAttentionSummary[] = [];
+    for (const entry of entries) {
+      if (entry.kind === "comment" && entry.attention?.status === "open") {
+        next.push({
+          commentId: entry.id,
+          kind: entry.attention.kind,
+          author: entry.author,
+          snippet: summarizeCommentSnippet(entry.body),
+          createdAt: entry.createdAt,
+        });
+      }
+    }
+    target.openAttentions = next;
+  }
+
+  private markAttentionEntries(
+    entries: GoalTimelineEntry[],
+    predicate: (entry: GoalCommentEntry) => boolean,
+    nextStatus: "resolved" | "dismissed",
+    resolution: string,
+    nowIso: string,
+    resolvedByCommentId?: string,
+  ): GoalCommentEntry[] {
+    const touched: GoalCommentEntry[] = [];
+    for (const entry of entries) {
+      if (entry.kind === "comment" && entry.attention?.status === "open" && predicate(entry)) {
+        entry.attention = {
+          ...entry.attention,
+          status: nextStatus,
+          resolution,
+          resolvedAt: nowIso,
+          ...(resolvedByCommentId ? { resolvedByCommentId } : {}),
+        };
+        touched.push(entry);
+      }
+    }
+    return touched;
+  }
+
+  private async syncDoneReviewAttentions(
+    target: Goal,
+    prevStatus: GoalStatus,
+    nowIso: string,
+    entriesToAppend: GoalTimelineEntry[],
+  ): Promise<void> {
+    if (target.status === "done" && prevStatus !== "done" && target.openAttentions.some((a) => a.kind === "review")) {
+      if (this.store.readTimeline && this.store.writeTimeline) {
+        const existing = await this.store.readTimeline(target.id);
+        this.markAttentionEntries(existing, (entry) => entry.attention?.kind === "review", "resolved", "已验收通过 ✓", nowIso);
+        const merged = [...existing, ...entriesToAppend];
+        await this.store.writeTimeline(target.id, merged);
+        if (merged.length > 0) target.lastActivityAt = merged[merged.length - 1].createdAt;
+        this.syncOpenAttentions(target, merged);
+        return;
+      }
+      target.openAttentions = target.openAttentions.filter((a) => a.kind !== "review");
+    }
+    await this.appendTimelineEntries(target, entriesToAppend);
   }
 
   async initialize(): Promise<void> {
@@ -611,6 +674,7 @@ export class GoalTrackerEngine {
       if (input.id) {
         const existing = this.resolveGoal(input.id);
         if (existing) {
+          const prevStatus = existing.status;
           const { enteredReview, activities } = this.applyPatchInMemory(
             existing,
             {
@@ -631,7 +695,7 @@ export class GoalTrackerEngine {
             actor,
           );
           if (enteredReview) reviewGoal = structuredClone(existing);
-          await this.appendTimelineEntries(existing, activities);
+          await this.syncDoneReviewAttentions(existing, prevStatus, nowIso, activities);
           await this.persist();
           return this.snapshot();
         }
@@ -669,6 +733,7 @@ export class GoalTrackerEngine {
         commentCount: 0,
         lastActivityAt: nowIso,
         lastCommentPreview: null,
+        openAttentions: [],
         startAt: input.startAt === undefined ? todayYmd : input.startAt,
         dueAt: dueAt ?? null,
         createdAt: nowIso,
@@ -847,9 +912,11 @@ export class GoalTrackerEngine {
     const snap = await this.enqueueWrite(async () => {
       const target = this.resolveGoal(patch.id);
       if (!target) throw new Error(`找不到目标 ${patch.id}`);
-      const { enteredReview, activities } = this.applyPatchInMemory(target, patch, this.now().toISOString(), actor);
+      const prevStatus = target.status;
+      const nowIso = this.now().toISOString();
+      const { enteredReview, activities } = this.applyPatchInMemory(target, patch, nowIso, actor);
       if (enteredReview) reviewGoal = structuredClone(target);
-      await this.appendTimelineEntries(target, activities);
+      await this.syncDoneReviewAttentions(target, prevStatus, nowIso, activities);
       await this.persist();
       return this.snapshot();
     });
@@ -897,15 +964,28 @@ export class GoalTrackerEngine {
     body: string;
     nextStatus?: GoalStatus;
     actor?: TimelineActor;
+    needsHuman?: boolean;
+    attentionKind?: CommentAttentionKind;
+    replyToId?: string;
+    resolveAttentionId?: string;
+    notifyAgent?: boolean;
   }): Promise<{ snapshot: TrackerSnapshot; entry: GoalCommentEntry }> {
     if (!input.body.trim()) throw new Error("评论内容不能为空。");
     let reviewGoal: Goal | null = null;
+    let openQuestionNotify: { goalId: string; title: string; body: string; key: string } | null = null;
+    let notifyTarget: { serverId: string; agentId: string; prompt: string } | null = null;
     const author = input.actor ?? HUMAN_ACTOR;
 
     const result = await this.enqueueWrite(async () => {
       const target = this.resolveGoal(input.goalId);
       if (!target) throw new Error(`找不到目标 ${input.goalId}`);
       const nowIso = this.now().toISOString();
+      const attentionKind: CommentAttentionKind | null = input.needsHuman
+        ? (input.attentionKind ?? (input.nextStatus === "in_review" ? "review" : "question"))
+        : author.kind === "agent" && input.nextStatus === "in_review"
+          ? (input.attentionKind ?? "review")
+          : null;
+
       const entry: GoalCommentEntry = {
         id: `cmt-${randomUUID().slice(0, 12)}`,
         goalId: target.id,
@@ -914,6 +994,8 @@ export class GoalTrackerEngine {
         updatedAt: null,
         author,
         body: input.body,
+        ...(input.replyToId ? { replyToId: input.replyToId } : {}),
+        ...(attentionKind ? { attention: { kind: attentionKind, status: "open" } } : {}),
       };
       const toAppend: GoalTimelineEntry[] = [entry];
 
@@ -927,6 +1009,78 @@ export class GoalTrackerEngine {
         if (enteredReview) reviewGoal = structuredClone(target);
         toAppend.push(...activities);
       }
+      if (input.notifyAgent && target.recovery.pendingCheck) {
+        target.recovery.pendingCheck = null;
+        target.recovery.attempts = 0;
+      }
+
+      const resolveTargetId = input.resolveAttentionId ?? input.replyToId;
+      const resolveReviewOnDone = input.nextStatus === "done" && target.openAttentions.some((a) => a.kind === "review");
+      const resolveExplicit = Boolean(resolveTargetId && target.openAttentions.some((a) => a.commentId === resolveTargetId));
+      let replyActor: TimelineActor | null = null;
+
+      if ((resolveExplicit || resolveReviewOnDone) && this.store.readTimeline && this.store.writeTimeline) {
+        const existing = await this.store.readTimeline(target.id);
+        const resolution = input.notifyAgent
+          ? "已回复并发送给 Agent ✓"
+          : input.nextStatus === "done"
+            ? "已验收通过 ✓"
+            : input.nextStatus === "in_progress"
+              ? "已打回并发送给 Agent"
+              : "已回复（仅备注） ✓";
+        const resolved = this.markAttentionEntries(
+          existing,
+          (item) => (resolveTargetId ? item.id === resolveTargetId : false) || (input.nextStatus === "done" && item.attention?.kind === "review"),
+          "resolved",
+          resolution,
+          nowIso,
+          entry.id,
+        );
+        if (input.replyToId) {
+          const replied = existing.find((item): item is GoalCommentEntry => item.id === input.replyToId && item.kind === "comment");
+          if (replied) replyActor = replied.author;
+        } else if (resolved[0]) {
+          replyActor = resolved[0].author;
+        }
+        const merged = [...existing, ...toAppend];
+        await this.store.writeTimeline(target.id, merged);
+        target.lastActivityAt = merged[merged.length - 1].createdAt;
+        this.syncOpenAttentions(target, merged);
+      } else {
+        if (input.replyToId && this.store.readTimeline) {
+          const existing = await this.store.readTimeline(target.id);
+          const replied = existing.find((item): item is GoalCommentEntry => item.id === input.replyToId && item.kind === "comment");
+          if (replied) replyActor = replied.author;
+        }
+        await this.appendTimelineEntries(target, toAppend);
+        if (entry.attention?.status === "open") {
+          target.openAttentions = [
+            ...target.openAttentions,
+            {
+              commentId: entry.id,
+              kind: entry.attention.kind,
+              author: entry.author,
+              snippet: summarizeCommentSnippet(entry.body),
+              createdAt: entry.createdAt,
+            },
+          ];
+        }
+      }
+
+      if (input.notifyAgent) {
+        const fallback = target.sessions[0];
+        const sid = replyActor?.kind === "agent" && replyActor.serverId ? replyActor.serverId : fallback?.serverId;
+        const aid = replyActor?.kind === "agent" && replyActor.agentId ? replyActor.agentId : fallback?.agentId;
+        if (sid && aid) {
+          const idRef = target.identifier ? `${target.identifier} / ${target.id}` : target.id;
+          const prefix = input.nextStatus === "in_progress" ? "人类已打回并评论目标" : "来自人类对目标";
+          notifyTarget = {
+            serverId: sid,
+            agentId: aid,
+            prompt: `${prefix}「${target.title}」(${idRef})：\n${input.body.trim()}\n\n请根据人类回复继续推进，完成后使用 \`goal_comment\` 汇报或通过 \`goal_save\` 更新状态。`,
+          };
+        }
+      }
 
       target.commentCount += 1;
       target.lastCommentPreview = {
@@ -935,10 +1089,22 @@ export class GoalTrackerEngine {
         at: nowIso,
       };
       target.updatedAt = nowIso;
-      await this.appendTimelineEntries(target, toAppend);
       await this.persist();
+      if (!reviewGoal && author.kind === "agent" && entry.attention?.status === "open") {
+        openQuestionNotify = {
+          goalId: target.id,
+          title: `${entry.attention.kind === "review" ? "待验收" : "待回复"}：${target.title}`,
+          body: summarizeCommentSnippet(input.body) || "Agent 留下了 @你的评论，点击查看并回复。",
+          key: `goal-comment:${entry.id}`,
+        };
+      }
       return { snapshot: this.snapshot(), entry };
     });
+
+    if (notifyTarget && this.fleet) {
+      const targetInfo = notifyTarget as { serverId: string; agentId: string; prompt: string };
+      await this.fleet.sendPrompt(targetInfo.serverId, targetInfo.agentId, targetInfo.prompt);
+    }
 
     if (reviewGoal) {
       await this.notifyHuman({
@@ -947,8 +1113,53 @@ export class GoalTrackerEngine {
         key: `goal-review:${(reviewGoal as Goal).id}`,
         open: { type: "screen", screenId: "goals", params: { goalId: (reviewGoal as Goal).id } },
       });
+    } else if (openQuestionNotify) {
+      const info = openQuestionNotify as { goalId: string; title: string; body: string; key: string };
+      await this.notifyHuman({
+        title: info.title,
+        body: info.body,
+        key: info.key,
+        open: { type: "screen", screenId: "goals", params: { goalId: info.goalId } },
+      });
     }
     return result;
+  }
+
+  async resolveAttention(input: {
+    goalId: string;
+    entryId: string;
+    action?: "resolve" | "dismiss";
+    resolution?: string;
+  }): Promise<TrackerSnapshot> {
+    return this.enqueueWrite(async () => {
+      const target = this.resolveGoal(input.goalId);
+      if (!target) throw new Error(`找不到目标 ${input.goalId}`);
+      const all = (await this.store.readTimeline?.(target.id)) ?? [];
+      const index = all.findIndex((entry) => entry.id === input.entryId);
+      if (index < 0) throw new Error(`找不到评论 ${input.entryId}`);
+      const targetEntry = all[index];
+      if (targetEntry.kind !== "comment") throw new Error("系统活动记录无需确认。");
+
+      const nowIso = this.now().toISOString();
+      const action = input.action ?? "resolve";
+      const label = input.resolution?.trim() || (action === "dismiss" ? "已忽略" : "已处理 ✓");
+      all[index] = {
+        ...targetEntry,
+        attention: {
+          kind: targetEntry.attention?.kind ?? "question",
+          status: action === "dismiss" ? "dismissed" : "resolved",
+          ...(targetEntry.attention?.requestId ? { requestId: targetEntry.attention.requestId } : {}),
+          resolution: label,
+          resolvedAt: nowIso,
+          ...(targetEntry.attention?.resolvedByCommentId ? { resolvedByCommentId: targetEntry.attention.resolvedByCommentId } : {}),
+        },
+      };
+      await this.store.writeTimeline?.(target.id, all);
+      this.syncOpenAttentions(target, all);
+      target.updatedAt = nowIso;
+      await this.persist();
+      return this.snapshot();
+    });
   }
 
   async deleteComment(goalId: string, entryId: string): Promise<TrackerSnapshot> {
@@ -975,6 +1186,7 @@ export class GoalTrackerEngine {
           }
         : null;
       target.lastActivityAt = lastEntry?.createdAt ?? null;
+      this.syncOpenAttentions(target, remaining);
       target.updatedAt = this.now().toISOString();
       await this.persist();
       return this.snapshot();
@@ -1397,6 +1609,7 @@ export class GoalTrackerEngine {
         commentCount: 0,
         lastActivityAt: nowIso,
         lastCommentPreview: null,
+        openAttentions: [],
         startAt: toDateOnlyString(now),
         dueAt: parentGoal.dueAt,
         createdAt: nowIso,

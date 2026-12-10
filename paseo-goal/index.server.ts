@@ -13,6 +13,7 @@ import {
   patchGoal,
   refreshSessions,
   removeGoal,
+  resolveGoalAttention,
   resumeGoalSession,
   saveGoal,
   subscribeTracker,
@@ -166,9 +167,14 @@ export default function contribute(server: PluginServerContext) {
     return (await requireTracker()).listTimeline(goalId, { limit, kind });
   });
 
-  server.handle(addGoalComment, async ({ goalId, body, nextStatus }, context) => {
+  server.handle(addGoalComment, async (input, context) => {
     rememberPaseo(context.paseo);
-    return (await requireTracker()).addComment({ goalId, body, nextStatus });
+    return (await requireTracker()).addComment(input);
+  });
+
+  server.handle(resolveGoalAttention, async (input, context) => {
+    rememberPaseo(context.paseo);
+    return (await requireTracker()).resolveAttention(input);
   });
 
   server.handle(deleteGoalComment, async ({ goalId, entryId }, context) => {

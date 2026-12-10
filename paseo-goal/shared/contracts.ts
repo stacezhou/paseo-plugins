@@ -24,6 +24,26 @@ export const commentPreviewSchema = z.object({
   at: z.string(),
 });
 
+export const commentAttentionKindSchema = z.enum(["question", "review", "permission", "session_stopped"]);
+export const commentAttentionStatusSchema = z.enum(["open", "resolved", "dismissed"]);
+
+export const commentAttentionSchema = z.object({
+  kind: commentAttentionKindSchema.default("question"),
+  status: commentAttentionStatusSchema.default("open"),
+  requestId: z.string().nullable().optional(),
+  resolution: z.string().nullable().optional(),
+  resolvedAt: z.string().nullable().optional(),
+  resolvedByCommentId: z.string().nullable().optional(),
+});
+
+export const openAttentionSummarySchema = z.object({
+  commentId: z.string(),
+  kind: commentAttentionKindSchema,
+  author: timelineActorSchema,
+  snippet: z.string(),
+  createdAt: z.string(),
+});
+
 const dueAtInputSchema = z.string().trim().min(1).max(64)
   .refine(isValidDeadline, "Use YYYY-MM-DD or an ISO timestamp with timezone")
   .nullable();
@@ -219,6 +239,8 @@ export const goalCommentEntrySchema = z.object({
   updatedAt: z.string().nullable().default(null),
   author: timelineActorSchema,
   body: z.string(),
+  replyToId: z.string().nullable().optional(),
+  attention: commentAttentionSchema.nullable().optional(),
 });
 
 export const goalActivityEntrySchema = z.object({
@@ -267,6 +289,7 @@ export const goalSchema = z.object({
   commentCount: z.number().int().nonnegative().default(0),
   lastActivityAt: z.string().nullable().default(null),
   lastCommentPreview: commentPreviewSchema.nullable().default(null),
+  openAttentions: z.array(openAttentionSummarySchema).default([]),
 
   // Schedule & duration ledger
   startAt: z.string().nullable().default(null),
@@ -376,6 +399,10 @@ export type ComputationTask = z.infer<typeof computationTaskSchema>;
 export type ComputationRegistration = z.infer<typeof computationRegistrationSchema>;
 export type TimelineActor = z.infer<typeof timelineActorSchema>;
 export type CommentPreview = z.infer<typeof commentPreviewSchema>;
+export type CommentAttentionKind = z.infer<typeof commentAttentionKindSchema>;
+export type CommentAttentionStatus = z.infer<typeof commentAttentionStatusSchema>;
+export type CommentAttention = z.infer<typeof commentAttentionSchema>;
+export type OpenAttentionSummary = z.infer<typeof openAttentionSummarySchema>;
 export type GoalActivityEvent = z.infer<typeof goalActivityEventSchema>;
 export type GoalCommentEntry = z.infer<typeof goalCommentEntrySchema>;
 export type GoalActivityEntry = z.infer<typeof goalActivityEntrySchema>;
@@ -524,11 +551,27 @@ export const addGoalComment = defineRpc({
     goalId: z.string().trim().min(1),
     body: z.string().max(20_000).refine((s) => s.trim().length > 0, "评论内容不能为空"),
     nextStatus: goalStatusSchema.optional(),
+    needsHuman: z.boolean().optional(),
+    attentionKind: commentAttentionKindSchema.optional(),
+    replyToId: z.string().trim().min(1).optional(),
+    resolveAttentionId: z.string().trim().min(1).optional(),
+    notifyAgent: z.boolean().optional(),
   }),
   output: z.object({
     snapshot: trackerSnapshotSchema,
     entry: goalCommentEntrySchema,
   }),
+});
+
+export const resolveGoalAttention = defineRpc({
+  name: "goal.comment.resolve",
+  input: z.object({
+    goalId: z.string().trim().min(1),
+    entryId: z.string().trim().min(1),
+    action: z.enum(["resolve", "dismiss"]).default("resolve"),
+    resolution: z.string().trim().max(120).optional(),
+  }),
+  output: trackerSnapshotSchema,
 });
 
 export const deleteGoalComment = defineRpc({

@@ -1,0 +1,408 @@
+import { COMPUTATION_STATUS_LABEL, getTaskAttention, isSessionActive } from "../shared/computation.ts";
+import type {
+  BoundSession,
+  CommentAttentionKind,
+  Goal,
+  GoalStatus,
+  LiveSession,
+  TimelineActor,
+} from "../shared/contracts.ts";
+import { boundSessionKey, type GoalHealth } from "../shared/health.ts";
+
+export const LINEAR_STATUS_ORDER: readonly GoalStatus[] = ["in_review", "in_progress", "todo", "done"];
+
+export type AttentionKind = CommentAttentionKind;
+export type IssueScope = "active" | "all" | "archived";
+
+export interface IssueFilters {
+  onlyAttention: boolean;
+  hostId: string | null;
+  label: string | null;
+}
+
+export interface PersistedInboxItem {
+  key: string;
+  source: "comment";
+  commentId: string;
+  goal: Goal;
+  kind: AttentionKind;
+  status: "open";
+  author: TimelineActor;
+  snippet: string;
+  createdAt: string;
+}
+
+export interface LiveInboxItem {
+  key: string;
+  source: "live";
+  virtualId: string;
+  goal: Goal;
+  kind: AttentionKind;
+  status: "open";
+  author: TimelineActor;
+  snippet: string;
+  createdAt: string;
+  serverId?: string;
+  agentId?: string;
+  requestId?: string | null;
+  taskId?: string;
+}
+
+export type InboxItem = PersistedInboxItem | LiveInboxItem;
+
+export type SessionDisplayStatus = "running" | "permission" | "error" | "idle";
+
+export interface ResolvedSessionItem {
+  bound: BoundSession;
+  live: LiveSession | undefined;
+  status: SessionDisplayStatus;
+  title: string;
+  provider: string;
+  hostLabel: string;
+  workspaceName: string;
+  summary: string | null;
+}
+
+export interface IssueGroup {
+  id: GoalStatus | "archived";
+  label: string;
+  items: Goal[];
+  allInGroup: Goal[];
+}
+
+export interface ViewportLayout {
+  isMobile: boolean;
+  isNarrowPhone: boolean;
+  isDesktopTwoPane: boolean;
+  inboxPaneWidth: number;
+  detailCompactStandalone: boolean;
+  detailCompactInbox: boolean;
+}
+
+export function resolveViewportMode(compactFlag: boolean, width: number): ViewportLayout {
+  const safeWidth = Number.isFinite(width) && width > 0 ? width : 1120;
+  const isMobile = compactFlag || safeWidth < 768;
+  const isNarrowPhone = safeWidth < 440;
+  const isDesktopTwoPane = !isMobile && safeWidth >= 780;
+  const inboxPaneWidth = safeWidth >= 1120 ? 348 : 300;
+  return {
+    isMobile,
+    isNarrowPhone,
+    isDesktopTwoPane,
+    inboxPaneWidth,
+    detailCompactStandalone: isMobile,
+    detailCompactInbox: isMobile || safeWidth - inboxPaneWidth < 660,
+  };
+}
+
+const STATUS_GROUP_LABEL: Record<GoalStatus, string> = {
+  todo: "待启动",
+  in_progress: "推进中",
+  in_review: "待人审",
+  done: "已完成",
+};
+
+const ATTENTION_PRIORITY: Record<AttentionKind, number> = {
+  permission: 0,
+  review: 1,
+  question: 2,
+  session_stopped: 3,
+};
+
+const SESSION_PRIORITY: Record<SessionDisplayStatus, number> = {
+  running: 0,
+  permission: 1,
+  error: 2,
+  idle: 3,
+};
+
+function defaultHostIdOfGoal(goal: Goal): string {
+  try {
+    const parsed = JSON.parse(goal.id);
+    if (Array.isArray(parsed) && typeof parsed[0] === "string") return parsed[0];
+  } catch {
+    // Plain un-scoped goal ID on single-host tests.
+  }
+  return goal.sessions[0]?.serverId ?? "local";
+}
+
+export function inferProvider(providerOrTitle: string | null | undefined): "claude" | "codex" | "gemini" | "other" {
+  const s = (providerOrTitle ?? "").trim().toLowerCase();
+  if (s.includes("codex") || s.includes("openai")) return "codex";
+  if (s.includes("claude") || s.includes("anthropic")) return "claude";
+  if (s.includes("gemini") || s.includes("google")) return "gemini";
+  return "other";
+}
+
+export function resolveSessionStatus(live: LiveSession | undefined): SessionDisplayStatus {
+  if (live && live.hostOnline) {
+    if (live.attentionReason === "permission" || Boolean(live.pendingPermissionId)) return "permission";
+    if (isSessionActive(live)) return "running";
+    if (live.status === "error" || live.attentionReason === "error") return "error";
+  } else if (live?.status === "error" || live?.attentionReason === "error") {
+    return "error";
+  }
+  return "idle";
+}
+
+export function pickPrimarySessions(
+  goal: Goal,
+  liveSessions: Readonly<Record<string, LiveSession>>,
+): ResolvedSessionItem[] {
+  return goal.sessions
+    .map((bs) => {
+      const live = liveSessions[boundSessionKey(bs)];
+      const status = resolveSessionStatus(live);
+      return {
+        bound: bs,
+        live,
+        status,
+        title: live?.title || bs.title || bs.agentId.slice(0, 8),
+        provider: live?.provider || bs.provider || "",
+        hostLabel: live?.hostLabel || bs.hostLabel || bs.serverId,
+        workspaceName: live?.workspaceName || bs.workspaceName || "",
+        summary: live?.pendingPermissionTitle || live?.lastSummary || null,
+      };
+    })
+    .sort((a, b) => SESSION_PRIORITY[a.status] - SESSION_PRIORITY[b.status]);
+}
+
+export function getGoalOpenAttentions(
+  goal: Goal,
+  liveSessions: Readonly<Record<string, LiveSession>>,
+  radar?: ReadonlyMap<string, GoalHealth>,
+): InboxItem[] {
+  if (goal.archivedAt) return [];
+  const items: InboxItem[] = [];
+  const coveredKinds = new Set<AttentionKind>();
+
+  for (const attn of goal.openAttentions ?? []) {
+    coveredKinds.add(attn.kind);
+    items.push({
+      key: `${goal.id}::${attn.commentId}`,
+      source: "comment",
+      commentId: attn.commentId,
+      goal,
+      kind: attn.kind,
+      status: "open",
+      author: attn.author,
+      snippet: attn.snippet,
+      createdAt: attn.createdAt,
+    });
+  }
+
+  if (goal.status !== "done") {
+    if (!coveredKinds.has("permission")) {
+      const permBound = goal.sessions.find((bs) => {
+        const live = liveSessions[boundSessionKey(bs)];
+        return Boolean(live?.hostOnline && (live.attentionReason === "permission" || live.pendingPermissionId));
+      });
+      if (permBound) {
+        const live = liveSessions[boundSessionKey(permBound)]!;
+        coveredKinds.add("permission");
+        items.push({
+          key: `${goal.id}::live:permission`,
+          source: "live",
+          virtualId: "live:permission",
+          goal,
+          kind: "permission",
+          status: "open",
+          author: {
+            kind: "agent",
+            label: live.title || permBound.title || permBound.agentId.slice(0, 8),
+            serverId: permBound.serverId,
+            agentId: permBound.agentId,
+            provider: live.provider || permBound.provider,
+          },
+          snippet: live.pendingPermissionTitle || "请求批准工具执行权限，批准后继续推进",
+          createdAt: live.lastActivityAt || goal.updatedAt,
+          serverId: permBound.serverId,
+          agentId: permBound.agentId,
+          requestId: live.pendingPermissionId,
+        });
+      }
+    }
+
+    if (!coveredKinds.has("review") && goal.status === "in_review") {
+      const primary = goal.sessions[0];
+      const primaryLive = primary ? liveSessions[boundSessionKey(primary)] : undefined;
+      coveredKinds.add("review");
+      items.push({
+        key: `${goal.id}::live:review`,
+        source: "live",
+        virtualId: "live:review",
+        goal,
+        kind: "review",
+        status: "open",
+        author: primary
+          ? {
+              kind: "agent",
+              label: primaryLive?.title || primary.title || primary.agentId.slice(0, 8),
+              serverId: primary.serverId,
+              agentId: primary.agentId,
+              provider: primaryLive?.provider || primary.provider,
+            }
+          : { kind: "system", label: "系统" },
+        snippet: goal.recovery.pendingCheck?.summary || "已提交阶段成果，等待验收确认完成或打回继续",
+        createdAt: goal.updatedAt,
+        serverId: primary?.serverId,
+        agentId: primary?.agentId,
+      });
+    }
+
+    if (!coveredKinds.has("session_stopped")) {
+      const taskAttention = getTaskAttention(goal);
+      const info = radar?.get(goal.id);
+      if (taskAttention) {
+        const taskTag = COMPUTATION_STATUS_LABEL[taskAttention.status] ?? taskAttention.status;
+        coveredKinds.add("session_stopped");
+        items.push({
+          key: `${goal.id}::live:task:${taskAttention.id}`,
+          source: "live",
+          virtualId: `live:task:${taskAttention.id}`,
+          goal,
+          kind: "session_stopped",
+          status: "open",
+          author: {
+            kind: "agent",
+            label: taskAttention.title,
+            serverId: taskAttention.serverId,
+            agentId: taskAttention.agentId,
+          },
+          snippet: `${taskTag}${taskAttention.progress === null ? "" : ` (${Math.round(taskAttention.progress)}%)`}${taskAttention.message ? ` · ${taskAttention.message}` : ""}`,
+          createdAt: taskAttention.attentionAt || goal.updatedAt,
+          serverId: taskAttention.serverId,
+          agentId: taskAttention.agentId,
+          taskId: taskAttention.id,
+        });
+      } else if (goal.recovery.pendingCheck && (info ? info.ownRunning === 0 : true)) {
+        const pc = goal.recovery.pendingCheck;
+        const [sid, aid] = pc.sessionKey.split(":");
+        coveredKinds.add("session_stopped");
+        items.push({
+          key: `${goal.id}::live:stopped`,
+          source: "live",
+          virtualId: "live:stopped",
+          goal,
+          kind: "session_stopped",
+          status: "open",
+          author: {
+            kind: "agent",
+            label: pc.sessionTitle || aid || "Agent",
+            serverId: sid,
+            agentId: aid,
+          },
+          snippet: pc.summary || `会话「${pc.sessionTitle || aid}」已结束，目标仍未完成`,
+          createdAt: pc.at || goal.updatedAt,
+          serverId: sid,
+          agentId: aid,
+        });
+      }
+    }
+  }
+
+  return items.sort((a, b) => {
+    const pDiff = ATTENTION_PRIORITY[a.kind] - ATTENTION_PRIORITY[b.kind];
+    if (pDiff !== 0) return pDiff;
+    return Date.parse(b.createdAt) - Date.parse(a.createdAt);
+  });
+}
+
+export function buildInboxItems(
+  goals: readonly Goal[],
+  liveSessions: Readonly<Record<string, LiveSession>>,
+  radar?: ReadonlyMap<string, GoalHealth>,
+): InboxItem[] {
+  const all: InboxItem[] = [];
+  for (const goal of goals) {
+    if (goal.archivedAt) continue;
+    all.push(...getGoalOpenAttentions(goal, liveSessions, radar));
+  }
+  return all.sort((a, b) => {
+    const pDiff = ATTENTION_PRIORITY[a.kind] - ATTENTION_PRIORITY[b.kind];
+    if (pDiff !== 0) return pDiff;
+    const tA = Date.parse(a.createdAt);
+    const tB = Date.parse(b.createdAt);
+    if (Number.isFinite(tA) && Number.isFinite(tB) && tA !== tB) return tB - tA;
+    return 0;
+  });
+}
+
+export function computeIssueGroups(
+  goals: readonly Goal[],
+  scope: IssueScope,
+  filters: IssueFilters,
+  openGoalIds: ReadonlySet<string>,
+  quickAddGroup: GoalStatus | null,
+  getHostId: (goal: Goal) => string = defaultHostIdOfGoal,
+): IssueGroup[] {
+  const labelKey = filters.label?.trim().toLowerCase() ?? null;
+  const visible = goals.filter((g) => {
+    if (scope === "archived") {
+      if (!g.archivedAt) return false;
+    } else if (scope === "active") {
+      if (g.archivedAt || g.status === "done") return false;
+    } else if (g.archivedAt) {
+      return false;
+    }
+    if (filters.onlyAttention && !openGoalIds.has(g.id)) return false;
+    if (filters.hostId && getHostId(g) !== filters.hostId) return false;
+    if (labelKey && !(g.labels ?? []).some((l) => l.toLowerCase() === labelKey)) return false;
+    return true;
+  });
+
+  if (scope === "archived") {
+    return visible.length === 0
+      ? []
+      : [{ id: "archived", label: "已归档", items: visible, allInGroup: visible }];
+  }
+
+  return LINEAR_STATUS_ORDER
+    .filter((st) => scope === "all" || st !== "done")
+    .map((st) => {
+      const inStatus = visible.filter((g) => g.status === st);
+      const idSet = new Set(inStatus.map((g) => g.id));
+      const roots = inStatus.filter((g) => !g.parentId || !idSet.has(g.parentId));
+      return { id: st, label: STATUS_GROUP_LABEL[st], items: roots, allInGroup: inStatus };
+    })
+    .filter((grp) => grp.items.length > 0 || quickAddGroup === grp.id);
+}
+
+export function getDisplayedIssueIds(
+  groups: readonly IssueGroup[],
+  collapsedGroups: Readonly<Record<string, boolean>>,
+): string[] {
+  const ids: string[] = [];
+  for (const grp of groups) {
+    if (collapsedGroups[grp.id]) continue;
+    for (const root of grp.items) {
+      ids.push(root.id);
+      if (grp.id !== "archived") {
+        for (const child of grp.allInGroup) {
+          if (child.parentId === root.id) ids.push(child.id);
+        }
+      }
+    }
+  }
+  return ids;
+}
+
+export function computeRangeSelection(
+  orderedIds: readonly string[],
+  currentSelected: readonly string[],
+  anchorId: string | null,
+  targetId: string,
+  shiftKey = true,
+): string[] {
+  if (shiftKey && anchorId && orderedIds.includes(anchorId) && orderedIds.includes(targetId)) {
+    const a = orderedIds.indexOf(anchorId);
+    const b = orderedIds.indexOf(targetId);
+    const [start, end] = a <= b ? [a, b] : [b, a];
+    const next = new Set(currentSelected);
+    for (let i = start; i <= end; i++) next.add(orderedIds[i]);
+    return [...next];
+  }
+  return currentSelected.includes(targetId)
+    ? currentSelected.filter((id) => id !== targetId)
+    : [...currentSelected, targetId];
+}

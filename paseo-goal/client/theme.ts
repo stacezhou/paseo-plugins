@@ -3,6 +3,7 @@ import type { PluginScreenProps } from "@getpaseo/plugin/client";
 import type { GoalStatus, LiveSession, RecoveryMode } from "../shared/contracts";
 import type { HealthLevel } from "../shared/health";
 import { addDaysDeadline } from "../shared/deadline";
+import { hasHealthyNativeHeartbeat } from "../shared/native-heartbeat.ts";
 
 export type Colors = PluginScreenProps["theme"]["colors"];
 
@@ -133,6 +134,9 @@ export function sessionVisual(
   }
   if (live.status === "closed") {
     return { label: "已关闭", color: colors.foregroundMuted, running: false, permission: false, offline: false };
+  }
+  if (hasHealthyNativeHeartbeat(live)) {
+    return { label: "心跳等待中", color: colors.statusSuccess, running: true, permission: false, offline: false };
   }
   return { label: "空闲", color: colors.foregroundMuted, running: false, permission: false, offline: false };
 }

@@ -432,7 +432,7 @@ export function evaluateGoalRadar(
       }
       if (live.attentionReason === "permission" || Boolean(live.pendingPermissionId)) ownPerm += 1;
       if (isLiveSessionError(live) && !isSessionErrorDismissed(g, key, live)) ownError += 1;
-      if (isSessionActive(live)) {
+      if (isSessionActive(live, nowMs)) {
         ownRunning += 1;
         if (live.status === "running" || live.status === "initializing") {
           const tMs = liveSessionTurnMs(live, nowMs);
@@ -455,7 +455,7 @@ export function evaluateGoalRadar(
         const live = liveSessions[boundSessionKey(bs)];
         if (!live || !live.hostOnline) continue;
         if (live.attentionReason === "permission" || Boolean(live.pendingPermissionId)) subtreePerm += 1;
-        if (isSessionActive(live)) {
+        if (isSessionActive(live, nowMs)) {
           subtreeRunning += 1;
           if (live.status === "running" || live.status === "initializing") cLive += liveSessionTurnMs(live, nowMs);
         }

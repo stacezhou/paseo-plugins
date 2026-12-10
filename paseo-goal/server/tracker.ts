@@ -11,6 +11,7 @@ import {
 import { getComputationStatusLabel, isComputationHealthy } from "../shared/computation.ts";
 import { computationRegistrationSchema, goalSchema } from "../shared/contracts.ts";
 import { hasOpenHumanAttention } from "../shared/interruption.ts";
+import { hasHealthyNativeHeartbeat } from "../shared/native-heartbeat.ts";
 import type {
   BoundSession,
   BoundSessionRole,
@@ -30,6 +31,7 @@ import type {
   KeyResult,
   KeyResultInput,
   LiveSession,
+  NativeHeartbeat,
   OpenAttentionSummary,
   RemoteObservedComputation,
   TimelineActor,
@@ -510,6 +512,7 @@ export class GoalTrackerEngine {
     if (!live || !live.hostOnline) return false;
     if (live.status === "running" || live.status === "initializing") return true;
     if (live.attentionReason === "permission" || Boolean(live.pendingPermissionId)) return true;
+    if (hasHealthyNativeHeartbeat(live, this.now().getTime())) return true;
     if (
       live.status !== "closed" &&
       live.status !== "error" &&
@@ -2124,7 +2127,10 @@ export class GoalTrackerEngine {
     if (this.disposed || !this.fleet) return this.snapshot();
     try {
       const prevSessions = new Map(this.liveSessions);
-      const { selfHost, hosts, discovered = [], liveSessions } = await this.fleet.syncAllHosts(paseo);
+      const previousLive = Object.fromEntries(prevSessions);
+      const heartbeatSessionKeys = new Set(this.goals.filter((goal) => !goal.archivedAt && goal.status !== "done" && goal.status !== "in_review")
+        .flatMap((goal) => getEffectiveBoundSessions(goal, previousLive).map(boundSessionKey)));
+      const { selfHost, hosts, discovered = [], liveSessions } = await this.fleet.syncAllHosts(paseo, heartbeatSessionKeys);
       if (this.disposed) return this.snapshot();
       this.selfHost = selfHost;
       this.hosts = hosts;
@@ -2163,6 +2169,8 @@ export class GoalTrackerEngine {
             ? fresh.turnStartedAt ?? prev?.turnStartedAt ?? nowIso
             : null;
         const isError = fresh.status === "error" || fresh.attentionReason === "error";
+        const heartbeatObservation = (Date.parse(fresh.nativeHeartbeatsObservedAt ?? "") || 0) >=
+          (Date.parse(remote.nativeHeartbeatsObservedAt ?? "") || 0) ? fresh : remote;
         nextMap.set(key, {
           ...fresh,
           workspaceName: remote.workspaceName ?? fresh.workspaceName ?? prev?.workspaceName ?? null,
@@ -2182,6 +2190,8 @@ export class GoalTrackerEngine {
           lastSummary: prev?.lastSummary ?? fresh.lastSummary,
           parentSessionKey: remote.parentSessionKey ?? fresh.parentSessionKey ?? prev?.parentSessionKey ?? null,
           background: remote.background ?? fresh.background ?? prev?.background ?? false,
+          nativeHeartbeats: heartbeatObservation.nativeHeartbeats ?? [],
+          nativeHeartbeatsObservedAt: heartbeatObservation.nativeHeartbeatsObservedAt ?? null,
         });
 
         if (fresh.status === "running" || fresh.status === "initializing") {
@@ -2582,6 +2592,8 @@ export class GoalTrackerEngine {
               provider: ev.session.provider,
               parentSessionKey: ev.session.parentSessionKey,
               background: ev.session.background,
+              nativeHeartbeats: ev.session.nativeHeartbeats,
+              nativeHeartbeatsObservedAt: ev.session.nativeHeartbeatsObservedAt,
             },
             ev.outcome,
             ev.outcome === "failed" ? (ev.session.lastError ?? null) : null,
@@ -2671,6 +2683,8 @@ export class GoalTrackerEngine {
       lastSummary: prev?.lastSummary ?? null,
       parentSessionKey: nextParentKey,
       background: nextBackground,
+      nativeHeartbeats: prev?.nativeHeartbeats,
+      nativeHeartbeatsObservedAt: prev?.nativeHeartbeatsObservedAt,
     });
 
     const autoBoundMetadataTargets: Array<{ serverId: string; agentId: string; goalId: string }> = [];
@@ -2730,6 +2744,8 @@ export class GoalTrackerEngine {
       provider?: string;
       parentSessionKey?: string | null;
       background?: boolean;
+      nativeHeartbeats?: NativeHeartbeat[];
+      nativeHeartbeatsObservedAt?: string | null;
     },
     outcome: "completed" | "failed" | "canceled",
     lastSummary: string | null = null,
@@ -2794,6 +2810,8 @@ export class GoalTrackerEngine {
       lastSummary: lastSummary ?? prev?.lastSummary ?? null,
       parentSessionKey: nextParentKey,
       background: nextBackground,
+      nativeHeartbeats: agent.nativeHeartbeats ?? prev?.nativeHeartbeats,
+      nativeHeartbeatsObservedAt: agent.nativeHeartbeatsObservedAt ?? prev?.nativeHeartbeatsObservedAt,
     });
 
     // Determine follow-up actions for each bound active goal
@@ -2823,10 +2841,10 @@ export class GoalTrackerEngine {
         // Already finished -> nothing to recover
         if (g.status === "done") continue;
 
-        // Waiting for healthy background computation is intentional idle time.
+        // Healthy computations and verified native heartbeat waits are intentional idle time.
         // A genuine failed Agent turn still follows its existing recovery policy.
-        if (outcome === "completed" && g.tasks.some((task) =>
-          makeSessionKey(task.serverId, task.agentId) === key && this.computationIsBound(g, task) && this.computationIsHealthy(task))) {
+        if (outcome === "completed" && (hasHealthyNativeHeartbeat(this.liveSessions.get(key), nowMs) || g.tasks.some((task) =>
+          makeSessionKey(task.serverId, task.agentId) === key && this.computationIsBound(g, task) && this.computationIsHealthy(task)))) {
           if (g.recovery.pendingCheck?.reason === "session_completed_unfinished") {
             g.recovery.pendingCheck = null;
             dirty = true;
@@ -3462,7 +3480,8 @@ export class GoalTrackerEngine {
     if (active.length === 0) return "No active issues yet. Use `issue_save` to create one.";
 
     const liveObj = this.snapshot().liveSessions;
-    const radar = evaluateGoalRadar(this.goals, liveObj, this.now().getTime());
+    const nowMs = this.now().getTime();
+    const radar = evaluateGoalRadar(this.goals, liveObj, nowMs);
 
     const lines: string[] = [];
     const walk = (parentId: string | null, depth: number) => {
@@ -3488,6 +3507,12 @@ export class GoalTrackerEngine {
         for (const result of formatKeyResults(g)) lines.push(`${indent}  ${result}`);
         for (const task of g.tasks) {
           lines.push(`${indent}  computation ${task.id}: ${task.title} [${task.status}, ${task.progress ?? "unknown"}%]${task.message ? ` ${task.message}` : ""}${task.attentionAt && !task.acknowledgedAt ? " [NEEDS ATTENTION]" : ""}`);
+        }
+        for (const session of getEffectiveBoundSessions(g, liveObj)) {
+          const live = liveObj[boundSessionKey(session)];
+          for (const heartbeat of live?.nativeHeartbeats ?? []) {
+            lines.push(`${indent}  heartbeat ${heartbeat.id}: ${heartbeat.name ?? "会话心跳"} [${heartbeat.lastOutcome}] lastWake:${heartbeat.lastWakeAt ?? "unknown"}${hasHealthyNativeHeartbeat({ ...live!, nativeHeartbeats: [heartbeat] }, nowMs) ? " [ACTIVE]" : ""}`);
+          }
         }
         walk(g.id, depth + 1);
       }

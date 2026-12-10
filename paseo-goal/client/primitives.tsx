@@ -3,6 +3,7 @@ import { Platform, Pressable, Text, View, type ViewStyle } from "react-native";
 import { Icon, ProviderIcon } from "@getpaseo/plugin/client/ui";
 import type { Goal, GoalStatus, LiveSession } from "../shared/contracts";
 import type { HealthLevel } from "../shared/health";
+import { hasHealthyNativeHeartbeat } from "../shared/native-heartbeat.ts";
 import { buildStatusSvg, PROVIDER_SVG } from "../shared/icons";
 import { inferProvider, pickPrimarySessions, type SessionDisplayStatus } from "./linear-view-model";
 import { extractEventModifiers, ShimmerText } from "./web";
@@ -201,7 +202,7 @@ export function WorkingCapsule({
         }}
       >
         <ShimmerText
-          text="Working..."
+          text={hasHealthyNativeHeartbeat(primary.live) ? "心跳等待中" : "Working..."}
           isDark={palette.isDark}
           fontSize={compact ? 11 : 11.5}
           fallbackColor={colors.foregroundMuted}

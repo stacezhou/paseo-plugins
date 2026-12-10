@@ -7,8 +7,9 @@ import {
   PENDING_BIND_METADATA_KEY,
   type SyncedComputationObservation,
 } from "../shared/binding-metadata.ts";
-import type { HostInfo, LiveSession, LiveSessionStatus } from "../shared/contracts.ts";
+import type { HostInfo, LiveSession, LiveSessionStatus, NativeHeartbeat } from "../shared/contracts.ts";
 import { makeSessionKey, resolveSessionDisplayTitle } from "../shared/health.ts";
+import { NativeHeartbeatObserver, nativeHeartbeatOutcomeMetadata, NATIVE_HEARTBEAT_METADATA_KEY } from "./native-heartbeat.ts";
 
 export type PaseoApi = PluginHandlerContext["paseo"];
 
@@ -112,6 +113,13 @@ export class FleetBridge {
   private hosts: HostInfo[] = [{ serverId: "local", label: "本机", self: true, status: "online" }];
   private remoteClients = new Map<string, PaseoApi>();
   private lastUserMessageCache = new Map<string, { stamp: string | null; text: string | null }>();
+  private heartbeatObserver = new NativeHeartbeatObserver();
+  private heartbeatTurnWork = new Map<string, Promise<NativeHeartbeat[]>>();
+  private readonly now: () => Date;
+
+  constructor(options: { now?: () => Date } = {}) {
+    this.now = options.now ?? (() => new Date());
+  }
 
   setLocalPaseo(paseo: PaseoApi | null): void {
     if (paseo) this.localPaseo = paseo;
@@ -193,7 +201,7 @@ export class FleetBridge {
     }
   }
 
-  async syncAllHosts(paseoInput?: PaseoApi): Promise<{
+  async syncAllHosts(paseoInput?: PaseoApi, boundSessionKeys?: ReadonlySet<string>): Promise<{
     selfHost: { serverId: string; label: string };
     hosts: HostInfo[];
     discovered: DiscoveredAgent[];
@@ -203,6 +211,12 @@ export class FleetBridge {
     const discovered: DiscoveredAgent[] = [];
     const liveSessions: Record<string, LiveSession> = {};
     const scannedServerIds = new Set<string>();
+    const pendingHeartbeatFetches: Array<{
+      key: string;
+      client: PaseoApi;
+      rec: DiscoveredAgent;
+      activeTurnId: string | null;
+    }> = [];
     const pendingUserMessageFetches: Array<{
       key: string;
       client: PaseoApi;
@@ -341,7 +355,13 @@ export class FleetBridge {
               lastSummary: null,
               parentSessionKey: rec.parentSessionKey,
               background: rec.background,
+              nativeHeartbeats: [],
+              nativeHeartbeatsObservedAt: null,
             };
+
+            if (!rec.background) pendingHeartbeatFetches.push({
+              key, client, rec, activeTurnId: readString(ag.activeTurn?.turnId),
+            });
 
             const needsUserMsgFetch =
               !rec.background &&
@@ -364,6 +384,39 @@ export class FleetBridge {
       });
 
     await Promise.all(tasks);
+
+    const trackedKeys = boundSessionKeys ? new Set([...boundSessionKeys].map((key) =>
+      key.startsWith("local:") ? `${this.selfHost.serverId}:${key.slice("local:".length)}` : key)) : null;
+    if (trackedKeys) {
+      // Newly discovered children participate before their inherited binding is persisted.
+      let changed = true;
+      while (changed) {
+        changed = false;
+        for (const rec of discovered) {
+          const key = makeSessionKey(rec.serverId, rec.agentId);
+          if (!rec.background && rec.parentSessionKey && trackedKeys.has(rec.parentSessionKey) && !trackedKeys.has(key)) {
+            trackedKeys.add(key); changed = true;
+          }
+        }
+      }
+    }
+    const heartbeatBatch = pendingHeartbeatFetches.filter((item) => !trackedKeys || trackedKeys.has(item.key));
+    let heartbeatCursor = 0;
+    await Promise.all(Array.from({ length: Math.min(4, heartbeatBatch.length) }, async () => {
+      while (heartbeatCursor < heartbeatBatch.length) {
+        const { key, client, rec, activeTurnId } = heartbeatBatch[heartbeatCursor++];
+        const observedAt = this.now().toISOString();
+        try {
+          liveSessions[key].nativeHeartbeats = await this.heartbeatObserver.observe(key, client.agents.ref(rec.agentId), {
+            lastActivityAt: rec.lastActivityAt, status: rec.status, activeTurnId, metadata: rec.metadata,
+          });
+        } catch {
+          liveSessions[key].nativeHeartbeats = [];
+        }
+        liveSessions[key].nativeHeartbeatsObservedAt = observedAt;
+      }
+    }));
+    this.heartbeatObserver.retain(new Set(heartbeatBatch.map(({ key }) => key)));
 
     if (pendingUserMessageFetches.length > 0) {
       pendingUserMessageFetches.sort((a, b) => {
@@ -400,6 +453,51 @@ export class FleetBridge {
     }
 
     return { selfHost: this.getSelfHost(), hosts, discovered, liveSessions };
+  }
+
+  async fetchNativeHeartbeatsForTurn(
+    serverId: string,
+    agentId: string,
+    turnId: string | null,
+    outcome: "completed" | "failed" | "canceled",
+  ): Promise<NativeHeartbeat[]> {
+    const key = makeSessionKey(serverId === "local" ? this.selfHost.serverId : serverId, agentId);
+    const previous = this.heartbeatTurnWork.get(key) ?? Promise.resolve([]);
+    const pending = previous.catch(() => []).then(() => this.readNativeHeartbeatsForTurn(serverId, agentId, turnId, outcome));
+    this.heartbeatTurnWork.set(key, pending);
+    try {
+      return await pending;
+    } finally {
+      if (this.heartbeatTurnWork.get(key) === pending) this.heartbeatTurnWork.delete(key);
+    }
+  }
+
+  private async readNativeHeartbeatsForTurn(
+    serverId: string,
+    agentId: string,
+    turnId: string | null,
+    outcome: "completed" | "failed" | "canceled",
+  ): Promise<NativeHeartbeat[]> {
+    const client = await this.getClient(serverId);
+    if (!client) return [];
+    const handle = client.agents.ref(agentId);
+    const snapshot = await handle.refresh().catch(() => null);
+    const agent = snapshot?.agent;
+    const key = makeSessionKey(serverId === "local" ? this.selfHost.serverId : serverId, agentId);
+    const nativeHeartbeats = await this.heartbeatObserver.observe(key, handle, {
+      lastActivityAt: agent?.updatedAt ?? null,
+      status: agent?.status,
+      activeTurnId: agent?.activeTurn?.turnId ?? null,
+      metadata: (agent?.metadata ?? {}) as Record<string, unknown>,
+      ...(turnId ? { turnOutcome: { turnId, kind: outcome } } : {}),
+    });
+    if (turnId && nativeHeartbeats.some((heartbeat) => heartbeat.lastTurnId === turnId)) {
+      // Own metadata is a federation/restart record, validated against native evidence on every read.
+      await handle.setMetadata({
+        [NATIVE_HEARTBEAT_METADATA_KEY]: nativeHeartbeatOutcomeMetadata(nativeHeartbeats),
+      }).catch(() => undefined);
+    }
+    return nativeHeartbeats;
   }
 
   async approvePermission(serverId: string, agentId: string, requestId?: string): Promise<boolean> {
@@ -577,5 +675,6 @@ export class FleetBridge {
   dispose(): void {
     this.remoteClients.clear();
     this.lastUserMessageCache.clear();
+    this.heartbeatObserver.clear();
   }
 }

@@ -397,6 +397,17 @@ export const hostInfoSchema = z.object({
 
 export const liveSessionStatusSchema = z.enum(["initializing", "idle", "running", "error", "closed"]);
 
+export const nativeHeartbeatSchema = z.object({
+  id: z.string(),
+  name: z.string().nullable(),
+  startedAt: z.string(),
+  lastWakeAt: z.string().nullable(),
+  lastRunId: z.string().nullable(),
+  lastTurnId: z.string().nullable(),
+  lastOutcome: z.enum(["unknown", "running", "completed", "failed", "canceled"]),
+});
+export type NativeHeartbeat = z.infer<typeof nativeHeartbeatSchema>;
+
 export const liveSessionSchema = z.object({
   key: z.string(), // `${serverId}:${agentId}`
   serverId: z.string(),
@@ -425,6 +436,8 @@ export const liveSessionSchema = z.object({
   parentSessionKey: z.string().nullable().default(null),
   background: z.boolean().default(false),
   computationActive: z.boolean().optional(),
+  nativeHeartbeats: z.array(nativeHeartbeatSchema).optional(),
+  nativeHeartbeatsObservedAt: z.string().nullable().optional(),
 });
 
 export const trackerSnapshotSchema = z.object({

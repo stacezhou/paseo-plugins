@@ -512,6 +512,10 @@ The tracker consumes reports while this session is idle. Task completion does no
         bound.length > 0 && outcome.kind !== "canceled"
           ? errorMessage ?? (await options.fleet.fetchLastTurnSummary(selfId, agent.id, turnId).catch(() => null))
           : errorMessage;
+      const nativeHeartbeatsObservedAt = new Date().toISOString();
+      const nativeHeartbeats = bound.length > 0 || parseAgentGoalBinding(agent.metadata)
+        ? await options.fleet.fetchNativeHeartbeatsForTurn?.(selfId, agent.id, turnId, outcome.kind).catch(() => [])
+        : undefined;
       await tracker.onTurnAfter(
         {
           serverId: selfId,
@@ -521,6 +525,7 @@ The tracker consumes reports while this session is idle. Task completion does no
           provider: agent.provider,
           parentSessionKey,
           background: agent.background,
+          ...(nativeHeartbeats ? { nativeHeartbeats, nativeHeartbeatsObservedAt } : {}),
         },
         outcome.kind,
         summary,

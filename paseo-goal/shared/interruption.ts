@@ -1,5 +1,6 @@
 import { getComputationStatusLabel, isComputationHealthy, isSessionActive } from "./computation.ts";
 import type { BoundSession, ComputationTask, Goal, LiveSession } from "./contracts.ts";
+import { hasHealthyNativeHeartbeat } from "./native-heartbeat.ts";
 import {
   boundSessionKey,
   getEffectiveBoundSessions,
@@ -109,6 +110,9 @@ export function classifyAgentNode(
     if (completedTask) {
       return { bound, key, live, status: "computation_completed", hasHealthyComputation: false, faultTask, completedTask };
     }
+    if (hasHealthyNativeHeartbeat(live, nowMs)) {
+      return { bound, key, live, status: "active", hasHealthyComputation: false };
+    }
     return { bound, key, live, status: "idle", hasHealthyComputation: false, faultTask, completedTask };
   }
 
@@ -176,7 +180,7 @@ export function buildExecutionTrees(
       }
     }
     const nodes = [root, ...subagents];
-    const active = nodes.some((n) => n.status === "active" || isSessionActive(n.live));
+    const active = nodes.some((n) => n.status === "active" || isSessionActive(n.live, nowMs));
     trees.push({ root, subagents, nodes, active });
   }
   return trees;

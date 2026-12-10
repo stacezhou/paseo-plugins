@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { FleetBridge, type PaseoApi } from "./fleet.ts";
+import { NATIVE_HEARTBEAT_METADATA_KEY } from "./native-heartbeat.ts";
 
 describe("FleetBridge session metadata sync", () => {
   it("extracts git branch (agent checkout first, workspace fallback) and caches latest user message per lastUserMessageAt", async () => {
@@ -304,5 +305,139 @@ describe("FleetBridge session metadata sync", () => {
     assert.equal(res.liveSessions["mac_pro:ag_parent"].title, "重构目标引擎");
     assert.equal(res.liveSessions["mac_pro:ag_sub"].title, "调研子代理行为");
     assert.equal(res.liveSessions["mac_pro:ag_sub"].parentSessionKey, "mac_pro:ag_parent");
+  });
+});
+
+describe("FleetBridge native heartbeats", () => {
+  it("persists verified turn evidence through public metadata, restores remotely and invalidates a new run", async () => {
+    let metadata: Record<string, unknown> = {};
+    let runId = "run-1";
+    let turnId = "turn-1";
+    let clock = new Date("2026-12-10T10:06:00Z");
+    let items = [{ id: "heartbeat:hb", kind: "heartbeat", description: "Watch CI", startedAt: "2026-12-10T10:00:00Z" }];
+    let unavailable = false;
+    const handle = {
+      refresh: async () => ({ agent: { metadata, updatedAt: clock.toISOString(), status: "idle" } }),
+      setMetadata: async (patch: Record<string, unknown>) => { metadata = { ...metadata, ...patch }; },
+      backgroundWork: { list: async () => { if (unavailable) throw new Error("offline"); return items; } },
+      timeline: { refetch: async () => ({ entries: [{ turnId, timestamp: "2026-12-10T10:05:00Z", seqStart: 1,
+        item: { type: "tool_call", name: "heartbeat", callId: `paseo-system:${runId}`, status: "completed", error: null,
+          detail: { type: "plain_text", text: `Schedule fired (id=hb, run=${runId}).\nCheck CI.` } } }] }) },
+    };
+    const remote = {
+      workspaces: { list: async () => ({ entries: [] }) },
+      agents: { list: async () => ({ entries: [{ agent: { id: "agent", status: "idle", metadata, updatedAt: clock.toISOString() } }] }), ref: () => handle },
+    };
+    const paseo = {
+      hosts: { list: async () => ({ self: { serverId: "hub" }, hosts: [{ serverId: "worker", status: "online" }] }), client: async () => remote },
+      workspaces: { list: async () => ({ entries: [] }) }, agents: { list: async () => ({ entries: [] }) },
+    } as unknown as PaseoApi;
+    const bridge = new FleetBridge({ now: () => clock });
+    await bridge.syncAllHosts(paseo, new Set(["worker:agent"]));
+    const confirmed = await bridge.fetchNativeHeartbeatsForTurn("worker", "agent", "turn-1", "completed");
+    assert.equal(confirmed[0].lastOutcome, "completed");
+    assert.ok(metadata[NATIVE_HEARTBEAT_METADATA_KEY]);
+    const restarted = new FleetBridge({ now: () => clock });
+    const restored = await restarted.syncAllHosts(paseo, new Set(["worker:agent"]));
+    assert.equal(restored.liveSessions["worker:agent"].nativeHeartbeats?.[0].lastOutcome, "completed");
+    assert.equal(restored.liveSessions["worker:agent"].nativeHeartbeatsObservedAt, clock.toISOString());
+    runId = "run-2"; turnId = "turn-2"; clock = new Date(clock.getTime() + 1000);
+    const next = await restarted.syncAllHosts(paseo, new Set(["worker:agent"]));
+    assert.equal(next.liveSessions["worker:agent"].nativeHeartbeats?.[0].lastOutcome, "unknown");
+    unavailable = true;
+    assert.deepEqual((await restarted.syncAllHosts(paseo)).liveSessions["worker:agent"].nativeHeartbeats, []);
+    unavailable = false; items = [];
+    assert.deepEqual((await restarted.syncAllHosts(paseo)).liveSessions["worker:agent"].nativeHeartbeats, []);
+  });
+
+  it("only observes bound sessions and descendants, accepts bootstrap local keys, and caps concurrency at four", async () => {
+    const seen: string[] = [];
+    let running = 0;
+    let maximum = 0;
+    const agents = Array.from({ length: 7 }, (_, i) => ({
+      agent: { id: `agent-${i}`, status: "idle", updatedAt: "2026-12-10T10:00:00Z", lastUserMessageAt: null,
+        ...(i === 6 ? { parentAgentId: "agent-0" } : {}) },
+    }));
+    agents.push({ agent: { id: "unbound", status: "idle", updatedAt: "2026-12-10T10:00:00Z", lastUserMessageAt: null } });
+    const paseo = {
+      hosts: { list: async () => ({ self: { serverId: "self" }, hosts: [] }) },
+      workspaces: { list: async () => ({ entries: [] }) },
+      agents: {
+        list: async () => ({ entries: agents }),
+        ref: (id: string) => ({
+          backgroundWork: { list: async () => {
+            seen.push(id); running++; maximum = Math.max(maximum, running);
+            await new Promise((resolve) => setTimeout(resolve, 2)); running--; return [];
+          } },
+          timeline: { refetch: async () => ({ entries: [] }) },
+        }),
+      },
+    } as unknown as PaseoApi;
+    const bound = new Set(Array.from({ length: 6 }, (_, i) => `local:agent-${i}`));
+    await new FleetBridge().syncAllHosts(paseo, bound);
+    assert.deepEqual(seen.sort(), Array.from({ length: 7 }, (_, i) => `agent-${i}`));
+    assert.equal(maximum, 4);
+  });
+
+  it("timestamps scan starts and serializes overlapping hook metadata writes", async () => {
+    let clock = new Date("2026-12-10T10:06:00Z");
+    const scanStart = clock.toISOString();
+    let metadata: Record<string, unknown> = {};
+    let runId = "run-1";
+    let turnId = "turn-1";
+    let releaseScan!: () => void;
+    let markScanStarted!: () => void;
+    let releaseWrite!: () => void;
+    let markWriteStarted!: () => void;
+    const scanStarted = new Promise<void>((resolve) => { markScanStarted = resolve; });
+    const scanBlocked = new Promise<void>((resolve) => { releaseScan = resolve; });
+    const writeStarted = new Promise<void>((resolve) => { markWriteStarted = resolve; });
+    const writeBlocked = new Promise<void>((resolve) => { releaseWrite = resolve; });
+    let timelineReads = 0;
+    let writes = 0;
+    const handle = {
+      refresh: async () => ({ agent: { metadata, updatedAt: clock.toISOString(), status: "idle" } }),
+      setMetadata: async (patch: Record<string, unknown>) => {
+        writes++;
+        if (writes === 1) { markWriteStarted(); await writeBlocked; }
+        metadata = { ...metadata, ...patch };
+      },
+      backgroundWork: { list: async () => [{ id: "heartbeat:hb", kind: "heartbeat", description: null, startedAt: "2026-12-10T10:00:00Z" }] },
+      timeline: { refetch: async (options: { limit?: number }) => {
+        if (options.limit !== 100) return { entries: [] };
+        timelineReads++;
+        if (timelineReads === 1) { markScanStarted(); await scanBlocked; }
+        return { entries: [{ turnId, timestamp: "2026-12-10T10:05:00Z", item: {
+          type: "tool_call", name: "heartbeat", callId: `paseo-system:${runId}`, status: "completed", error: null,
+          detail: { type: "plain_text", text: `Schedule fired (id=hb, run=${runId}).\nCheck.` },
+        } }] };
+      } },
+    };
+    const paseo = {
+      hosts: { list: async () => ({ self: { serverId: "self" }, hosts: [] }) },
+      workspaces: { list: async () => ({ entries: [] }) },
+      agents: { list: async () => ({ entries: [{ agent: { id: "agent", status: "idle", metadata, updatedAt: clock.toISOString() } }] }), ref: () => handle },
+    } as unknown as PaseoApi;
+    const bridge = new FleetBridge({ now: () => clock });
+    const scan = bridge.syncAllHosts(paseo, new Set(["self:agent"]));
+    await scanStarted;
+    clock = new Date(clock.getTime() + 1000);
+    const firstHook = bridge.fetchNativeHeartbeatsForTurn("self", "agent", "turn-1", "completed");
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(timelineReads, 1);
+    releaseScan();
+    const scanned = await scan;
+    assert.equal(scanned.liveSessions["self:agent"].nativeHeartbeatsObservedAt, scanStart);
+    await writeStarted;
+    runId = "run-2"; turnId = "turn-2";
+    clock = new Date(clock.getTime() + 1000);
+    const secondHook = bridge.fetchNativeHeartbeatsForTurn("self", "agent", "turn-2", "completed");
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(writes, 1, "a newer hook cannot write before the older hook finishes");
+    releaseWrite();
+    await firstHook;
+    assert.equal((await secondHook)[0].lastRunId, "run-2");
+    const saved = metadata[NATIVE_HEARTBEAT_METADATA_KEY] as { results: Array<{ lastRunId: string }> };
+    assert.equal(saved.results[0].lastRunId, "run-2");
   });
 });

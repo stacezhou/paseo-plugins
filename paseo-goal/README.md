@@ -87,6 +87,14 @@ For example, a confirmed successful outcome can end with:
 
 In goal details, **后台计算** shows status, progress, recent heartbeat, and follow-up actions. **授权此目标自动催促 Agent** separately authorizes a nudge when an event remains unhandled after a one-minute grace period and the session is online and idle. Existing session recovery policies do not grant that authorization. Event delivery markers persist across restarts. Task completion never marks the whole goal complete. **停止监控** removes plugin tracking without terminating the business process; the Agent manages its independently created observer's lifecycle.
 
+### Native Paseo session heartbeats
+
+Bound sessions also show their existing native Paseo heartbeats, latest observed wake, and turn outcome. An online idle session counts as active while a heartbeat remains in the daemon's background-work inventory and its latest observed heartbeat turn completed normally. The UI labels this wait **心跳等待中**. Waiting does not add Agent execution time, change issue progress, or consume automatic recovery attempts. Failed turns, permission requests, closed sessions, and offline hosts retain their existing handling.
+
+The plugin reads public `backgroundWork.list()` and timeline APIs. The native heartbeat delivery marker is matched to its exact schedule, run, and turn; a completed marker alone is not a successful Agent turn. Turn outcomes recorded by the plugin persist in agent metadata and can be read across hosts and plugin restarts. New heartbeat runs invalidate older outcomes. Deleted heartbeats and failed inventory/timeline reads stop contributing activity; inventory observations expire after 60 seconds without refresh.
+
+Existing heartbeats without a plugin-recorded outcome show an unknown result until their next observed turn finishes. The public SDK does not expose cron, the next scheduled time, or scheduling failures before a prompt is delivered (such as an already-busy Agent); this integration reports observed wake outcomes rather than the private scheduler's complete run history. Timeline recovery is bounded to three pages of 100 entries, expanded to whole turns; missing evidence stays unknown. Native heartbeats are observed, never created or stopped by Issue Tracker.
+
 ## Strict Tool Allowlist
 
 Only the 7 Issue Tracker tools on Paseo's built-in `paseo` MCP server are auto-approved:

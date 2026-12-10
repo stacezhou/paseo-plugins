@@ -4,7 +4,7 @@ import { createRequire } from "node:module";
 import { describe, it } from "node:test";
 import { runInNewContext } from "node:vm";
 import ts from "typescript";
-import { goalSchema, liveSessionSchema, type LiveSession } from "../shared/contracts.ts";
+import { boundSessionSchema, goalSchema, liveSessionSchema, type Goal, type LiveSession } from "../shared/contracts.ts";
 import * as health from "../shared/health.ts";
 import * as deadline from "../shared/deadline.ts";
 import * as computation from "../shared/computation.ts";
@@ -12,7 +12,7 @@ import * as labels from "../shared/labels.ts";
 import * as linearViewModel from "./linear-view-model.ts";
 
 // Exercise the real component's handlers and effect dependencies without a native UI runtime.
-function mountDetail(description: string, options?: { compact?: boolean; autoOpenEdit?: boolean; liveSessions?: Record<string, LiveSession>; onRefreshSessions?: () => void }) {
+function mountDetail(description: string, options?: { compact?: boolean; autoOpenEdit?: boolean; liveSessions?: Record<string, LiveSession>; boundSessions?: Goal["sessions"]; onRefreshSessions?: () => void }) {
   const require = createRequire(import.meta.url);
   const slots: any[] = [];
   let cursor = 0;
@@ -71,7 +71,7 @@ function mountDetail(description: string, options?: { compact?: boolean; autoOpe
     return module.exports;
   }
   const { GoalDetail } = load("./goal-detail.tsx");
-  let goal = goalSchema.parse({ id: "goal", title: "Goal", description, createdAt: "2026-12-07T00:00:00Z", updatedAt: "2026-12-07T00:00:00Z" });
+  let goal = goalSchema.parse({ id: "goal", title: "Goal", description, sessions: options?.boundSessions, createdAt: "2026-12-07T00:00:00Z", updatedAt: "2026-12-07T00:00:00Z" });
   const patches: any[] = [];
   let nodes: any[] = [];
   function render() {
@@ -115,6 +115,20 @@ function mountDetail(description: string, options?: { compact?: boolean; autoOpe
 }
 
 describe("goal description Markdown editing", () => {
+  it("records native heartbeat names and last wake outcomes beside bound sessions", () => {
+    const now = "2026-12-07T00:00:00Z";
+    const live = liveSessionSchema.parse({
+      key: "local:agent", serverId: "local", agentId: "agent", status: "idle",
+      nativeHeartbeatsObservedAt: now,
+      nativeHeartbeats: [{ id: "heartbeat:ci", name: "检查 CI", startedAt: now, lastWakeAt: now,
+        lastRunId: "run", lastTurnId: "turn", lastOutcome: "completed" }],
+    });
+    const view = mountDetail("", { autoOpenEdit: false, liveSessions: { [live.key]: live },
+      boundSessions: [boundSessionSchema.parse({ serverId: "local", agentId: "agent", boundAt: now })] });
+    assert.ok(view.nodes().some((node) => node.type === "Text" && typeof node.props.children === "string" &&
+      node.props.children.startsWith("原生心跳 · 检查 CI · 上轮正常结束 · 最近唤醒")));
+  });
+
   it("keeps Enter, consecutive blank lines and whitespace changes until saved", () => {
     const editor = mountDetail("已有内容");
     for (const value of ["已有内容\n", "已有内容\n\n", "已有内容\n\n下一段  "]) {

@@ -12,6 +12,7 @@ import type {
   RecoveryMode,
 } from "../shared/contracts";
 import { normalizeLabels } from "../shared/labels";
+import { NATIVE_HEARTBEAT_OUTCOME_LABEL } from "../shared/native-heartbeat.ts";
 import {
   formatClock,
   getAncestors,
@@ -721,6 +722,11 @@ export function GoalDetail({
               <Text numberOfLines={1} style={{ paddingLeft: 27, fontSize: 11, color: colors.foregroundMuted }}>
                 {subMeta}
               </Text>
+              {live?.nativeHeartbeats?.map((heartbeat) => (
+                <Text key={heartbeat.id} numberOfLines={2} style={{ paddingLeft: 27, fontSize: 11, color: colors.foregroundMuted }}>
+                  {`原生心跳 · ${heartbeat.name || heartbeat.id} · ${NATIVE_HEARTBEAT_OUTCOME_LABEL[heartbeat.lastOutcome]}${heartbeat.lastWakeAt ? ` · 最近唤醒 ${formatShortRelativeTime(heartbeat.lastWakeAt, nowMs)}` : ""}`}
+                </Text>
+              ))}
               {item.summary ? (
                 <Text numberOfLines={1} style={{ paddingLeft: 27, fontSize: 11, color: colors.foreground }}>
                   {item.summary}

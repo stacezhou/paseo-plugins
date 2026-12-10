@@ -1450,11 +1450,6 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
             >
               {inboxActiveGoal ? (
                 <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flex: 1, minWidth: 0 }}>
-                  {inboxActiveGoal.identifier ? (
-                    <Text style={{ fontSize: 12, fontFamily: MONO_FONT, color: palette.textMuted }}>
-                      {inboxActiveGoal.identifier}
-                    </Text>
-                  ) : null}
                   <Text numberOfLines={1} style={{ fontSize: 13, fontWeight: "600", color: colors.foreground, flexShrink: 1 }}>
                     {inboxActiveGoal.title}
                   </Text>
@@ -1613,7 +1608,7 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
                       backgroundColor: pressed ? palette.hover : "transparent",
                     })}
                   >
-                    <Text style={{ fontSize: 12.5, color: colors.foreground }}>复制编号 ({inboxActiveGoal.identifier})</Text>
+                    <Text style={{ fontSize: 12.5, color: colors.foreground }}>复制编号</Text>
                   </Pressable>
                 ) : null}
                 <Pressable

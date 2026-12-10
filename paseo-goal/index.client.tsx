@@ -117,7 +117,7 @@ export default function contribute(client: PluginClientContext) {
     ? client.addComposerItem({ id: "bind-issue", Component: BoundComposerIssueField })
     : () => {};
   const removeComposerPill = typeof client.addComposerPillItem === "function"
-    ? client.addComposerPillItem({ id: "issue-computation", title: "关联 Issue 与后台计算", Component: IssueComposerPill })
+    ? client.addComposerPillItem({ id: "issue-computation", title: "后台计算", Component: IssueComposerPill })
     : () => {};
 
   return () => {

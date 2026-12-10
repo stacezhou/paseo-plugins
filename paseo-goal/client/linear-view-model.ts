@@ -387,6 +387,18 @@ export function getDisplayedIssueIds(
   return ids;
 }
 
+export function stripMarkdownPreview(raw: string): string {
+  return raw
+    .replace(/```[^\n]*\n?([\s\S]*?)```/g, "$1")
+    .replace(/!\[([^\]]*)\]\([^)]+\)/g, "$1")
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+    .replace(/`([^`]+)`/g, "$1")
+    .replace(/^\s{0,3}(#{1,6}\s+|>\s?|[-*+]\s+(\[[ xX]\]\s+)?|\d+\.\s+)/gm, "")
+    .replace(/(\*\*|__|\*|_|~~)/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
 export function computeRangeSelection(
   orderedIds: readonly string[],
   currentSelected: readonly string[],

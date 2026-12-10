@@ -390,7 +390,7 @@ export function ModeSwitch({
         gap: 2,
         padding: 2,
         borderRadius: 7,
-        backgroundColor: palette.canvas,
+        backgroundColor: palette.subtle,
         borderWidth: hairline(),
         borderColor: palette.border,
       }}
@@ -589,7 +589,7 @@ export function ActionBtn({
 }: {
   label?: string;
   icon?: string;
-  variant?: "default" | "primary" | "amber" | "danger" | "dangerGhost" | "ghost";
+  variant?: "default" | "primary" | "outline" | "success" | "amber" | "danger" | "dangerGhost" | "ghost";
   size?: "xs" | "sm" | "md";
   disabled?: boolean;
   colors: Colors;
@@ -599,40 +599,52 @@ export function ActionBtn({
 }) {
   const bg =
     variant === "primary"
-      ? colors.accent
-      : variant === "amber"
-        ? colors.statusWarning
-        : variant === "danger"
-          ? colors.statusDanger
-          : variant === "ghost" || variant === "dangerGhost"
-            ? "transparent"
-            : palette.elevated;
+      ? colors.foreground
+      : variant === "outline"
+        ? palette.surface
+        : variant === "success"
+          ? palette.successSoft
+          : variant === "amber"
+            ? palette.warningSoft
+            : variant === "danger"
+              ? colors.statusDanger
+              : variant === "ghost" || variant === "dangerGhost"
+                ? "transparent"
+                : palette.elevated;
 
   const bd =
     variant === "primary"
-      ? colors.accent
-      : variant === "amber"
-        ? colors.statusWarning
-        : variant === "danger"
-          ? colors.statusDanger
-          : variant === "ghost" || variant === "dangerGhost"
-            ? "transparent"
-            : palette.borderStrong;
+      ? colors.foreground
+      : variant === "outline"
+        ? palette.borderStrong
+        : variant === "success"
+          ? palette.successBorder
+          : variant === "amber"
+            ? palette.warningBorder
+            : variant === "danger"
+              ? colors.statusDanger
+              : variant === "ghost" || variant === "dangerGhost"
+                ? "transparent"
+                : palette.borderStrong;
 
   const fg =
-    variant === "primary" || variant === "danger"
-      ? colors.accentForeground
-      : variant === "amber"
-        ? "#0B0D11"
-        : variant === "dangerGhost"
-          ? colors.statusDanger
-          : variant === "ghost"
-            ? colors.foregroundMuted
-            : colors.foreground;
+    variant === "primary"
+      ? colors.surface0
+      : variant === "danger"
+        ? colors.accentForeground
+        : variant === "success"
+          ? colors.statusSuccess
+          : variant === "amber"
+            ? colors.statusWarning
+            : variant === "dangerGhost"
+              ? colors.statusDanger
+              : variant === "ghost"
+                ? colors.foregroundMuted
+                : colors.foreground;
 
   const padV = size === "xs" ? 3 : size === "sm" ? 5 : 7;
-  const padH = size === "xs" ? 7 : size === "sm" ? 9 : 12;
-  const fontSize = size === "xs" ? 11 : size === "sm" ? 11.5 : 12.5;
+  const padH = size === "xs" ? 8 : size === "sm" ? 10 : 12;
+  const fontSize = size === "xs" ? 11.5 : size === "sm" ? 12.5 : 13;
 
   return (
     <Pressable

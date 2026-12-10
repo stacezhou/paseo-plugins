@@ -13,9 +13,10 @@ import type {
 } from "../shared/contracts";
 import { formatDeadlineAt } from "../shared/deadline";
 import { COMPUTATION_STATUS_LABEL } from "../shared/computation";
-import type { LiveInboxItem } from "./linear-view-model";
+import { stripMarkdownPreview, type LiveInboxItem } from "./linear-view-model";
 import { ActionBtn, MONO_FONT, ProviderBadge } from "./primitives";
 import { formatShortRelativeTime, hairline, STATUS_META, type Colors, type GoalPalette } from "./theme";
+import { borderlessInputStyle } from "./web";
 
 export interface GoalTimelineProps {
   goal: Goal;
@@ -106,7 +107,7 @@ function attentionTone(
   }
 }
 
-type ReplyMode = "question_send" | "reject_review" | "deny_permission";
+type ReplyMode = "question_send" | "question_note" | "reject_review" | "deny_permission";
 
 export function GoalTimeline({
   goal,
@@ -253,14 +254,16 @@ export function GoalTimeline({
         ? "说明需要返工或补充的点，发送后自动退回「推进中」并通知 Agent…"
         : replyMode === "deny_permission"
           ? "说明拒绝权限的原因或替代方案，发送给 Agent…"
-          : "回复 Agent（发送会立即唤醒空闲会话，仅备注则只写入评论时间线）…";
+          : replyMode === "question_note"
+            ? "仅作为时间线备注记录（不会唤醒空闲 Agent）…"
+            : "回复 Agent（发送会立即唤醒空闲会话，仅备注则只写入评论时间线）…";
     return (
       <View
         style={{
           marginTop: 4,
           padding: 10,
           borderRadius: 8,
-          backgroundColor: palette.canvas,
+          backgroundColor: palette.subtle,
           borderWidth: hairline(),
           borderColor: palette.borderStrong,
           gap: 8,
@@ -271,17 +274,23 @@ export function GoalTimeline({
           onChangeText={setReplyDraft}
           multiline
           placeholder={placeholder}
-          placeholderTextColor={colors.foregroundMuted}
-          style={{
-            minHeight: 48,
-            fontSize: 13,
-            lineHeight: 19,
-            color: colors.foreground,
-            textAlignVertical: "top",
-          }}
+          placeholderTextColor={palette.textMuted}
+          style={[
+            {
+              minHeight: 48,
+              fontSize: 13,
+              lineHeight: 19,
+              color: colors.foreground,
+              backgroundColor: "transparent",
+              textAlignVertical: "top",
+            },
+            borderlessInputStyle(),
+          ]}
         />
         <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 6 }}>
-          <Text style={{ fontSize: 11, color: colors.foregroundMuted }}>支持 Markdown</Text>
+          <Text style={{ fontSize: 11, color: palette.textMuted }}>
+            {replyMode === "question_note" ? "仅记录备注，不唤醒空闲 Agent · 支持 Markdown" : "支持标准 Markdown"}
+          </Text>
           <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
             <ActionBtn label="取消" size="xs" variant="ghost" colors={colors} palette={palette} onPress={() => { setReplyingKey(null); setReplyDraft(""); }} />
             {replyMode === "reject_review" ? (
@@ -304,11 +313,22 @@ export function GoalTimeline({
                 palette={palette}
                 onPress={() => void submitInlineReply({ replyToCommentId: opts.replyToCommentId, resolveAttentionId: opts.resolveAttentionId, mode: "deny_permission", notifyAgent: true })}
               />
+            ) : replyMode === "question_note" ? (
+              <ActionBtn
+                label="仅留备注"
+                size="xs"
+                variant="primary"
+                disabled={busy || submitting || !replyDraft.trim()}
+                colors={colors}
+                palette={palette}
+                onPress={() => void submitInlineReply({ replyToCommentId: opts.replyToCommentId, resolveAttentionId: opts.resolveAttentionId, mode: "question_note", notifyAgent: false })}
+              />
             ) : (
               <>
                 <ActionBtn
                   label="仅留备注"
                   size="xs"
+                  variant="outline"
                   disabled={busy || submitting || !replyDraft.trim()}
                   colors={colors}
                   palette={palette}
@@ -339,7 +359,7 @@ export function GoalTimeline({
           style={{
             flexDirection: "row",
             borderRadius: 6,
-            backgroundColor: palette.canvas,
+            backgroundColor: palette.subtle,
             borderWidth: hairline(),
             borderColor: palette.border,
             padding: 2,
@@ -510,18 +530,20 @@ export function GoalTimeline({
                       paddingHorizontal: 9,
                       borderLeftWidth: 2,
                       borderLeftColor: palette.borderStrong,
-                      backgroundColor: palette.canvas,
+                      backgroundColor: palette.subtle,
                       borderTopRightRadius: 5,
                       borderBottomRightRadius: 5,
                     }}
                   >
-                    <Text numberOfLines={1} style={{ fontSize: 12, color: colors.foregroundMuted }}>
-                      回复 @{quoted.author.label}：{quoted.body.replace(/\s+/g, " ").trim()}
+                    <Text numberOfLines={1} style={{ fontSize: 12, color: palette.textMuted }}>
+                      回复 @{quoted.author.label}：{stripMarkdownPreview(quoted.body)}
                     </Text>
                   </View>
                 ) : null}
 
-                <Markdown>{entry.body}</Markdown>
+                <View style={{ width: "100%", minWidth: 0 }}>
+                  <Markdown>{entry.body}</Markdown>
+                </View>
 
                 {isOpenAttn && attn && !goal.archivedAt ? (
                   <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6, paddingTop: 2 }}>
@@ -531,7 +553,7 @@ export function GoalTimeline({
                           <ActionBtn
                             label="验收通过"
                             size="xs"
-                            variant="primary"
+                            variant="success"
                             disabled={busy}
                             colors={colors}
                             palette={palette}
@@ -539,8 +561,9 @@ export function GoalTimeline({
                           />
                         ) : null}
                         <ActionBtn
-                          label="打回并说明"
+                          label="打回并回复"
                           size="xs"
+                          variant="outline"
                           disabled={busy}
                           colors={colors}
                           palette={palette}
@@ -581,6 +604,7 @@ export function GoalTimeline({
                         <ActionBtn
                           label="拒绝并说明"
                           size="xs"
+                          variant="outline"
                           disabled={busy}
                           colors={colors}
                           palette={palette}
@@ -614,6 +638,19 @@ export function GoalTimeline({
                           onPress={() => {
                             setReplyingKey(entry.id);
                             setReplyMode("question_send");
+                            setReplyDraft("");
+                          }}
+                        />
+                        <ActionBtn
+                          label="仅留备注"
+                          size="xs"
+                          variant="outline"
+                          disabled={busy}
+                          colors={colors}
+                          palette={palette}
+                          onPress={() => {
+                            setReplyingKey(entry.id);
+                            setReplyMode("question_note");
                             setReplyDraft("");
                           }}
                         />
@@ -689,7 +726,9 @@ export function GoalTimeline({
                   </View>
                 </View>
 
-                <Text style={{ fontSize: 13.5, lineHeight: 20, color: colors.foreground }}>{item.snippet}</Text>
+                <View style={{ width: "100%", minWidth: 0 }}>
+                  <Markdown>{item.snippet}</Markdown>
+                </View>
 
                 {!goal.archivedAt ? (
                   <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
@@ -709,7 +748,7 @@ export function GoalTimeline({
                           <ActionBtn
                             label="验收通过"
                             size="xs"
-                            variant="primary"
+                            variant="success"
                             disabled={busy}
                             colors={colors}
                             palette={palette}
@@ -717,8 +756,9 @@ export function GoalTimeline({
                           />
                         ) : null}
                         <ActionBtn
-                          label="打回并说明"
+                          label="打回并回复"
                           size="xs"
+                          variant="outline"
                           disabled={busy}
                           colors={colors}
                           palette={palette}
@@ -757,6 +797,7 @@ export function GoalTimeline({
                             <ActionBtn
                               label="送人审"
                               size="xs"
+                              variant="outline"
                               disabled={busy}
                               colors={colors}
                               palette={palette}
@@ -804,18 +845,22 @@ export function GoalTimeline({
             multiline
             accessibilityLabel="发表评论（Markdown）"
             placeholder="Leave a comment..."
-            placeholderTextColor={colors.foregroundMuted}
-            style={{
-              minHeight: 50,
-              fontSize: 13.5,
-              lineHeight: 20,
-              color: colors.foreground,
-              textAlignVertical: "top",
-            }}
+            placeholderTextColor={palette.textMuted}
+            style={[
+              {
+                minHeight: 50,
+                fontSize: 13.5,
+                lineHeight: 20,
+                color: colors.foreground,
+                backgroundColor: "transparent",
+                textAlignVertical: "top",
+              },
+              borderlessInputStyle(),
+            ]}
           />
           <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
-            <Text style={{ fontSize: 11.5, color: colors.foregroundMuted }}>
-              默认仅记录备注，不唤醒空闲 Agent · 支持 Markdown
+            <Text style={{ fontSize: 11.5, color: palette.textMuted }}>
+              默认仅记录备注，不唤醒空闲 Agent · 支持标准 Markdown
             </Text>
             <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
               {goal.status === "in_review" ? (
@@ -823,6 +868,7 @@ export function GoalTimeline({
                   <ActionBtn
                     label="评论并打回"
                     size="xs"
+                    variant="outline"
                     disabled={busy || submitting || !draft.trim()}
                     colors={colors}
                     palette={palette}
@@ -831,7 +877,7 @@ export function GoalTimeline({
                   <ActionBtn
                     label="评论并通过"
                     size="xs"
-                    variant="primary"
+                    variant="success"
                     disabled={busy || submitting || !draft.trim()}
                     colors={colors}
                     palette={palette}
@@ -848,10 +894,10 @@ export function GoalTimeline({
                   width: compact ? 32 : 26,
                   height: compact ? 32 : 26,
                   borderRadius: compact ? 16 : 13,
-                  backgroundColor: draft.trim() ? colors.foreground : palette.elevated,
+                  backgroundColor: draft.trim() ? colors.foreground : palette.active,
                   alignItems: "center",
                   justifyContent: "center",
-                  opacity: draft.trim() ? 1 : 0.45,
+                  opacity: draft.trim() ? 1 : 0.6,
                 }}
               >
                 <Icon name="ArrowUp" size={compact ? 15 : 13} color={draft.trim() ? colors.surface0 : colors.foregroundMuted} />

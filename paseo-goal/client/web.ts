@@ -1,5 +1,5 @@
 import { createElement, useEffect, useRef } from "react";
-import { Animated, Platform } from "react-native";
+import { Animated, Platform, type TextStyle } from "react-native";
 
 interface WebStyleNode {
   id: string;
@@ -148,4 +148,8 @@ export function extractEventModifiers(event: unknown): { shiftKey: boolean; meta
     metaKey: Boolean(ev.metaKey ?? ev.nativeEvent?.metaKey),
     ctrlKey: Boolean(ev.ctrlKey ?? ev.nativeEvent?.ctrlKey),
   };
+}
+
+export function borderlessInputStyle(): TextStyle {
+  return (Platform.OS === "web" ? { outlineStyle: "none" } : {}) as TextStyle;
 }

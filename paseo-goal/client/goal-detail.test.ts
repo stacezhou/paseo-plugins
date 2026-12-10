@@ -12,7 +12,7 @@ import * as labels from "../shared/labels.ts";
 import * as linearViewModel from "./linear-view-model.ts";
 
 // Exercise the real component's handlers and effect dependencies without a native UI runtime.
-function mountDetail(description: string, options?: { compact?: boolean }) {
+function mountDetail(description: string, options?: { compact?: boolean; autoOpenEdit?: boolean }) {
   const require = createRequire(import.meta.url);
   const slots: any[] = [];
   let cursor = 0;
@@ -62,6 +62,7 @@ function mountDetail(description: string, options?: { compact?: boolean }) {
           ShimmerText: "ShimmerText",
           useWebEscapeKey: () => {},
           extractEventModifiers: () => ({ shiftKey: false, metaKey: false, ctrlKey: false }),
+          borderlessInputStyle: () => ({}),
         };
       }
       if (["./primitives", "./key-results", "./computation-tasks", "./goal-timeline"].includes(id)) return components;
@@ -81,11 +82,11 @@ function mountDetail(description: string, options?: { compact?: boolean }) {
       const nowMs = Date.parse("2026-12-07T00:00:00Z");
       const tree = GoalDetail({ goal, allGoals: [goal], radar: health.evaluateGoalRadar([goal], {}, nowMs), liveSessions: {}, hosts: [], compact: options?.compact ?? false, nowMs, colors: {}, palette: {}, onPatchGoal: async (patch: unknown) => { patches.push(patch); } });
       nodes = [];
-      function visit(node: any) {
-        if (Array.isArray(node)) node.forEach(visit);
+      function visit(node: any, insidePressable = false) {
+        if (Array.isArray(node)) node.forEach((child) => visit(child, insidePressable));
         else if (node && typeof node === "object" && node.props) {
-          nodes.push(node);
-          visit(node.props.children);
+          nodes.push({ ...node, insidePressable });
+          visit(node.props.children, insidePressable || node.type === "Pressable");
         }
       }
       visit(tree);
@@ -104,9 +105,10 @@ function mountDetail(description: string, options?: { compact?: boolean }) {
     find("accessibilityLabel", "点击编辑目标说明").onPress();
     render();
   };
-  openEdit();
+  if (options?.autoOpenEdit !== false) openEdit();
   return {
     render, find, patches, openEdit,
+    nodes: () => nodes,
     input: () => find("accessibilityLabel", "目标说明（Markdown）"),
     updateDescription(value: string) { goal = { ...goal, description: value }; render(); },
   };
@@ -150,5 +152,17 @@ describe("goal description Markdown editing", () => {
     mobileEditor.input().onChangeText("移动端更新\n");
     mobileEditor.render();
     mobileEditor.find("label", "保存内容");
+  });
+
+  it("renders non-empty descriptions with standard Markdown outside Pressable and opens editor via 编辑 button", () => {
+    const markdown = "## 标题\n\n- 列表项\n\n[链接](https://paseo.sh)";
+    const view = mountDetail(markdown, { autoOpenEdit: false });
+    const markdownNode = view.nodes().find((node) => node.type === "Markdown" && node.props.children === markdown);
+    assert.ok(markdownNode, "Expected Markdown node for persisted description");
+    assert.equal(markdownNode.insidePressable, false);
+    const editBtn = view.find("accessibilityLabel", "点击编辑目标说明");
+    assert.equal(editBtn.accessibilityRole, "button");
+    view.openEdit();
+    assert.equal(view.input().value, markdown);
   });
 });

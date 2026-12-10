@@ -186,10 +186,14 @@ export interface GoalPalette {
   isDark: boolean;
   canvas: string;
   surface: string;
+  subtle: string;
+  groupBg: string;
   elevated: string;
   hover: string;
+  active: string;
   selected: string;
   selectedBorder: string;
+  textMuted: string;
   border: string;
   borderStrong: string;
   accentSoft: string;
@@ -212,10 +216,14 @@ export function buildPalette(colors: Colors): GoalPalette {
     isDark,
     canvas,
     surface,
+    subtle: mix(surface, colors.foreground, isDark ? 0.04 : 0.028),
+    groupBg: mix(surface, colors.foreground, isDark ? 0.03 : 0.024),
     elevated,
     hover: mix(surface, colors.foreground, isDark ? 0.05 : 0.035),
+    active: mix(surface, colors.foreground, isDark ? 0.09 : 0.055),
     selected: mix(surface, colors.accent, isDark ? 0.14 : 0.08),
     selectedBorder: mix(colors.border, colors.accent, 0.55),
+    textMuted: mix(colors.foregroundMuted, surface, isDark ? 0.22 : 0.2),
     border: colors.border,
     borderStrong: mix(colors.border, colors.foreground, isDark ? 0.12 : 0.08),
     accentSoft: mix(canvas, colors.accent, isDark ? 0.16 : 0.1),

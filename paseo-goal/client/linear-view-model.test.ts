@@ -9,6 +9,7 @@ import {
   getDisplayedIssueIds,
   getGoalOpenAttentions,
   resolveViewportMode,
+  stripMarkdownPreview,
 } from "./linear-view-model.ts";
 
 function makeGoal(overrides: Record<string, unknown> & { id: string; title: string }): Goal {
@@ -215,5 +216,23 @@ describe("linear-view-model", () => {
       detailCompactStandalone: true,
       detailCompactInbox: true,
     });
+  });
+
+  it("strips Markdown syntax into a clean single-line preview for Inbox excerpts", () => {
+    const raw = [
+      "## 架构设计说明",
+      "",
+      "> 关键结论：先完成 `schema` 校验，再查看 [设计文档](https://paseo.sh/docs)。",
+      "",
+      "- **第一项**：*支持* ~~旧字段~~ 迁移",
+      "```ts",
+      "const secret = 42;",
+      "```",
+    ].join("\n");
+    assert.equal(
+      stripMarkdownPreview(raw),
+      "架构设计说明 关键结论：先完成 schema 校验，再查看 设计文档。 第一项：支持 旧字段 迁移 const secret = 42;",
+    );
+    assert.equal(stripMarkdownPreview("   "), "");
   });
 });

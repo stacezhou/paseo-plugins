@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Pressable, Text, useWindowDimensions, View } from "react-native";
+import { Platform, Pressable, Text, useWindowDimensions, View, type ViewStyle } from "react-native";
 import type { PluginScreenProps } from "@getpaseo/plugin/client";
 import { copyText, Icon, Loading, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import type { Goal, GoalStatus, LiveSession } from "../shared/contracts";
@@ -19,6 +19,7 @@ import {
   getGoalOpenAttentions,
   pickPrimarySessions,
   resolveViewportMode,
+  stripMarkdownPreview,
   type InboxItem,
   type IssueFilters,
   type IssueScope,
@@ -26,7 +27,7 @@ import {
 import { ActionBtn, LiveDot, ModeSwitch, MONO_FONT, ProviderBadge, RowCheckbox, StatusRing, WorkingCapsule } from "./primitives";
 import { openGoalSession } from "./session-navigation";
 import { buildPalette, formatShortRelativeTime, hairline, labelDotColor, STATUS_META, type Colors, type GoalPalette } from "./theme";
-import { extractEventModifiers, useWebEscapeKey } from "./web";
+import { borderlessInputStyle, extractEventModifiers, useWebEscapeKey } from "./web";
 
 type InboxKindFilter = "all" | "human" | "runtime";
 
@@ -39,26 +40,26 @@ const SCOPE_LABELS: Record<IssueScope, string> = {
 function attentionPrefixText(item: InboxItem): string {
   switch (item.kind) {
     case "review":
-      return "[待验收]";
+      return "待验收";
     case "question":
-      return "[@我 待回复]";
+      return "@我 待回复";
     case "permission":
-      return "[待审批]";
+      return "待审批";
     case "session_stopped":
-      return "[会话已停]";
+      return "会话已停";
   }
 }
 
 function attentionBadgeColor(kind: InboxItem["kind"], colors: Colors): string {
   switch (kind) {
     case "review":
-      return colors.accent;
+      return colors.statusSuccess;
     case "question":
-      return colors.statusDanger;
+      return colors.accent;
     case "permission":
       return colors.statusWarning;
     case "session_stopped":
-      return colors.statusDanger;
+      return colors.statusWarning;
   }
 }
 
@@ -67,15 +68,15 @@ function rowAttentionHint(
   liveSessions: Readonly<Record<string, LiveSession>>,
   radar: ReadonlyMap<string, GoalHealth>,
   hasCapsulePermission: boolean,
-): { text: string; tone: "danger" | "warning" | "accent" } | null {
+): { text: string; tone: "danger" | "warning" | "accent" | "success" } | null {
   const items = getGoalOpenAttentions(goal, liveSessions, radar);
   if (items.length === 0) return null;
   const top = items[0];
   if (top.kind === "permission" && hasCapsulePermission) return null;
-  if (top.kind === "review") return { text: "待验收", tone: "accent" };
-  if (top.kind === "question") return { text: "@我 待回复", tone: "danger" };
+  if (top.kind === "review") return { text: "待验收", tone: "success" };
+  if (top.kind === "question") return { text: "@我 待回复", tone: "accent" };
   if (top.kind === "permission") return { text: "待审批", tone: "warning" };
-  return { text: "会话已停", tone: "danger" };
+  return { text: "会话已停", tone: "warning" };
 }
 
 function FilterChip({
@@ -98,18 +99,37 @@ function FilterChip({
         gap: 5,
         height: 24,
         paddingHorizontal: 8,
-        borderRadius: 6,
-        backgroundColor: pressed ? palette.elevated : palette.surface,
-        borderWidth: hairline(),
-        borderColor: palette.borderStrong,
+        borderRadius: 999,
+        backgroundColor: palette.accentSoft,
+        opacity: pressed ? 0.78 : 1,
       })}
     >
-      <Text numberOfLines={1} style={{ fontSize: 11.5, fontWeight: "500", color: colors.foreground, maxWidth: 160 }}>
+      <Text numberOfLines={1} style={{ fontSize: 11.5, fontWeight: "500", color: colors.accent, maxWidth: 160 }}>
         {label}
       </Text>
-      <Icon name="X" size={11} color={colors.foregroundMuted} />
+      <Icon name="X" size={11} color={colors.accent} />
     </Pressable>
   );
+}
+
+function popoverContainerStyle(palette: GoalPalette): ViewStyle {
+  return {
+    position: "absolute",
+    zIndex: 100,
+    minWidth: 220,
+    maxWidth: 280,
+    padding: 8,
+    borderRadius: 9,
+    backgroundColor: palette.surface,
+    borderWidth: hairline(),
+    borderColor: palette.borderStrong,
+    gap: 4,
+    shadowColor: "#000000",
+    shadowOpacity: palette.isDark ? 0.45 : 0.12,
+    shadowRadius: Platform.OS === "web" ? 24 : 14,
+    shadowOffset: { width: 0, height: 8 },
+    elevation: 6,
+  };
 }
 
 export function GoalsScreen({ theme, layout, navigation, params, host }: PluginScreenProps) {
@@ -201,14 +221,10 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
     }
   }, [isMobile]);
 
-  // Quick-add & create composer state
+  // Inline quick-add state (matching HTML .quick-add-row)
   const [quickAddGroup, setQuickAddGroup] = useState<GoalStatus | null>(null);
   const [quickTitle, setQuickTitle] = useState("");
-  const [createComposerOpen, setCreateComposerOpen] = useState(false);
-  const [createTitle, setCreateTitle] = useState("");
-  const [createDesc, setCreateDesc] = useState("");
-  const [createStatus, setCreateStatus] = useState<GoalStatus>("todo");
-  const [createHostIdChoice, setCreateHostIdChoice] = useState<string | null>(null);
+  const [quickHostId, setQuickHostId] = useState<string | null>(null);
 
   // Drag-and-drop state
   const [draggedId, setDraggedId] = useState<string | null>(null);
@@ -319,6 +335,30 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
     return map;
   }, [trackerHosts]);
 
+  const closeAllPopovers = useCallback(() => {
+    setFilterMenuOpen(false);
+    setInboxFilterMenuOpen(false);
+    setInboxOverflowOpen(false);
+    setInboxDetailMenuOpen(false);
+  }, []);
+
+  const openNewIssueQuickAdd = useCallback(
+    (groupStatus: GoalStatus = "todo") => {
+      setView("issues");
+      setSelectedId(null);
+      closeAllPopovers();
+      setConfirmDeleteInbox(false);
+      setConfirmBatchDelete(false);
+      setManualSelectMode(false);
+      if (scope === "archived") setScope("active");
+      setCollapsedGroups((prev) => ({ ...prev, [groupStatus]: false }));
+      setQuickAddGroup(groupStatus);
+      setQuickTitle("");
+      setQuickHostId(filters.hostId ?? null);
+    },
+    [closeAllPopovers, scope, filters.hostId],
+  );
+
   const handleClosePopovers = useCallback(() => {
     if (filterMenuOpen) return setFilterMenuOpen(false);
     if (inboxFilterMenuOpen) return setInboxFilterMenuOpen(false);
@@ -326,7 +366,6 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
     if (inboxDetailMenuOpen) return setInboxDetailMenuOpen(false);
     if (confirmDeleteInbox) return setConfirmDeleteInbox(false);
     if (confirmBatchDelete) return setConfirmBatchDelete(false);
-    if (createComposerOpen) return setCreateComposerOpen(false);
     if (quickAddGroup) {
       setQuickAddGroup(null);
       setQuickTitle("");
@@ -344,7 +383,6 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
     inboxDetailMenuOpen,
     confirmDeleteInbox,
     confirmBatchDelete,
-    createComposerOpen,
     quickAddGroup,
     activeSelectedIds.length,
     manualSelectMode,
@@ -358,7 +396,6 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
         inboxDetailMenuOpen ||
         confirmDeleteInbox ||
         confirmBatchDelete ||
-        createComposerOpen ||
         quickAddGroup ||
         activeSelectedIds.length > 0 ||
         manualSelectMode,
@@ -500,7 +537,7 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
     async (groupStatus: GoalStatus) => {
       const parsed = parseQuickGoalInput(quickTitle);
       if (!parsed.title) return;
-      const targetHost = filters.hostId ?? createHostId;
+      const targetHost = quickHostId ?? filters.hostId ?? createHostId;
       try {
         const nextSnap = await saveGoal(
           {
@@ -522,39 +559,8 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
         toast.error(err instanceof Error ? err.message : "创建 Issue 失败");
       }
     },
-    [quickTitle, filters.hostId, createHostId, saveGoal, scope, toast],
+    [quickTitle, quickHostId, filters.hostId, createHostId, saveGoal, scope, toast],
   );
-
-  const handleSubmitCreateComposer = useCallback(async () => {
-    const parsed = parseQuickGoalInput(createTitle);
-    if (!parsed.title) return;
-    const targetHost = createHostIdChoice ?? filters.hostId ?? createHostId;
-    try {
-      const nextSnap = await saveGoal(
-        {
-          title: parsed.title,
-          description: createDesc.trim(),
-          status: createStatus,
-          labels: parsed.labels,
-        },
-        targetHost,
-      );
-      const created = [...nextSnap.goals]
-        .filter((g) => g.title === parsed.title)
-        .sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0];
-      setCreateComposerOpen(false);
-      setCreateTitle("");
-      setCreateDesc("");
-      if (created) {
-        const matched = goalKey(targetHost, created.id);
-        setView("issues");
-        setSelectedId(matched);
-      }
-      toast.show(`已创建 ${created?.identifier ? `${created.identifier} ` : ""}${parsed.title}`, { variant: "success" });
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : "创建 Issue 失败");
-    }
-  }, [createTitle, createDesc, createStatus, createHostIdChoice, filters.hostId, createHostId, saveGoal, toast]);
 
   const handleBatchDismissInbox = useCallback(async () => {
     const persisted = visibleInboxItems.filter((item) => item.source === "comment");
@@ -731,150 +737,12 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
 
   if (loading && !snapshot) {
     return (
-      <View style={{ flex: 1, backgroundColor: palette.canvas, alignItems: "center", justifyContent: "center", padding: 24, gap: 10 }}>
+      <View style={{ flex: 1, backgroundColor: palette.surface, alignItems: "center", justifyContent: "center", padding: 24, gap: 10 }}>
         <Loading />
         <Text style={{ fontSize: 12.5, color: colors.foregroundMuted }}>加载目标队列...</Text>
       </View>
     );
   }
-
-  // Inline Create Composer
-  const renderCreateComposer = () =>
-    createComposerOpen ? (
-      <View
-        style={{
-          marginHorizontal: isMobile ? 12 : 18,
-          marginTop: 10,
-          marginBottom: 4,
-          padding: 12,
-          borderRadius: 10,
-          backgroundColor: palette.surface,
-          borderWidth: hairline(),
-          borderColor: palette.borderStrong,
-          gap: 8,
-        }}
-      >
-        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-            <StatusRing status={createStatus} size={13} colors={colors} />
-            <Text style={{ fontSize: 12.5, fontWeight: "600", color: colors.foreground }}>新建 Issue</Text>
-          </View>
-          <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 4 }}>
-            {(["todo", "in_progress"] as GoalStatus[]).map((st) => {
-              const active = createStatus === st;
-              return (
-                <Pressable
-                  key={st}
-                  onPress={() => setCreateStatus(st)}
-                  style={{
-                    height: isMobile ? 28 : 22,
-                    paddingHorizontal: isMobile ? 10 : 8,
-                    borderRadius: 5,
-                    justifyContent: "center",
-                    backgroundColor: active ? palette.accentSoft : "transparent",
-                    borderWidth: hairline(),
-                    borderColor: active ? palette.accentBorder : palette.border,
-                  }}
-                >
-                  <Text style={{ fontSize: 11, color: active ? colors.accent : colors.foregroundMuted, fontWeight: active ? "600" : "400" }}>
-                    {STATUS_META[st].label}
-                  </Text>
-                </Pressable>
-              );
-            })}
-            {trackerHosts.length > 1 ? (
-              <Pressable
-                onPress={() => {
-                  const writable = trackerHosts.filter((h) => Boolean(h.client));
-                  if (writable.length === 0) return;
-                  const current = createHostIdChoice ?? filters.hostId ?? createHostId;
-                  const idx = writable.findIndex((h) => h.hostId === current);
-                  const next = writable[(idx + 1) % writable.length];
-                  if (next) setCreateHostIdChoice(next.hostId);
-                }}
-                style={{
-                  height: isMobile ? 28 : 22,
-                  paddingHorizontal: isMobile ? 10 : 8,
-                  borderRadius: 5,
-                  flexDirection: "row",
-                  alignItems: "center",
-                  gap: 4,
-                  backgroundColor: palette.elevated,
-                  borderWidth: hairline(),
-                  borderColor: palette.border,
-                }}
-              >
-                <Icon name="Server" size={11} color={colors.foregroundMuted} />
-                <Text style={{ fontSize: 11, color: colors.foregroundMuted }}>
-                  {hostLabelMap.get(createHostIdChoice ?? filters.hostId ?? createHostId) ?? host.label}
-                </Text>
-              </Pressable>
-            ) : null}
-          </View>
-        </View>
-        <TextInput
-          autoFocus
-          value={createTitle}
-          onChangeText={setCreateTitle}
-          onSubmitEditing={() => void handleSubmitCreateComposer()}
-          placeholder="Issue 标题（支持 #标签，例如 修复 SSE 重连 #bug #高优）"
-          placeholderTextColor={colors.foregroundMuted}
-          style={{
-            fontSize: 13.5,
-            fontWeight: "500",
-            color: colors.foreground,
-            paddingHorizontal: 10,
-            paddingVertical: 7,
-            borderRadius: 7,
-            backgroundColor: palette.canvas,
-            borderWidth: hairline(),
-            borderColor: palette.borderStrong,
-          }}
-        />
-        <TextInput
-          multiline
-          value={createDesc}
-          onChangeText={setCreateDesc}
-          placeholder="补充说明（可选 Markdown）"
-          placeholderTextColor={colors.foregroundMuted}
-          style={{
-            fontSize: 12.5,
-            color: colors.foreground,
-            minHeight: 54,
-            paddingHorizontal: 10,
-            paddingVertical: 7,
-            borderRadius: 7,
-            backgroundColor: palette.canvas,
-            borderWidth: hairline(),
-            borderColor: palette.border,
-            textAlignVertical: "top",
-          }}
-        />
-        <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 6 }}>
-          <ActionBtn
-            label="取消"
-            variant="ghost"
-            size="xs"
-            colors={colors}
-            palette={palette}
-            onPress={() => {
-              setCreateComposerOpen(false);
-              setCreateTitle("");
-              setCreateDesc("");
-            }}
-          />
-          <ActionBtn
-            label="创建"
-            variant="primary"
-            size="xs"
-            disabled={busy || !parseQuickGoalInput(createTitle).title}
-            colors={colors}
-            palette={palette}
-            onPress={() => void handleSubmitCreateComposer()}
-          />
-        </View>
-      </View>
-    ) : null;
 
   // Shared Issue Row Renderer (keeps visual order 1-to-1 with getDisplayedIssueIds)
   const renderIssueRow = (g: Goal, indented: boolean) => {
@@ -891,6 +759,16 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
     const dateText = due ? due.label : formatShortRelativeTime(g.updatedAt, nowMs);
     const dateColor = due?.overdue ? colors.statusDanger : due?.dueSoon ? colors.statusWarning : colors.foregroundMuted;
     const parentGoal = !indented && g.parentId ? goalsById.get(g.parentId) ?? null : null;
+
+    const hintColor = hint
+      ? hint.tone === "success"
+        ? colors.statusSuccess
+        : hint.tone === "warning"
+          ? colors.statusWarning
+          : hint.tone === "accent"
+            ? colors.accent
+            : colors.statusDanger
+      : colors.foregroundMuted;
 
     if (isMobile) {
       return (
@@ -963,8 +841,9 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
                   flex: 1,
                   fontSize: 14,
                   lineHeight: 20,
-                  fontWeight: "500",
-                  color: g.status === "done" ? colors.foregroundMuted : colors.foreground,
+                  fontWeight: hasUnread ? "600" : "500",
+                  color: g.status === "done" ? palette.textMuted : colors.foreground,
+                  textDecorationLine: g.status === "done" ? "line-through" : "none",
                 }}
               >
                 {g.title}
@@ -993,7 +872,7 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
               }}
             >
               {g.identifier ? (
-                <Text style={{ fontSize: 11.5, fontFamily: MONO_FONT, color: colors.foregroundMuted }}>{g.identifier}</Text>
+                <Text style={{ fontSize: 11.5, fontFamily: MONO_FONT, color: palette.textMuted }}>{g.identifier}</Text>
               ) : null}
 
               {sessions.length > 0 ? (
@@ -1011,59 +890,27 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
               ) : null}
 
               {hint ? (
-                <View
-                  style={{
-                    height: 20,
-                    paddingHorizontal: 7,
-                    borderRadius: 99,
-                    backgroundColor:
-                      hint.tone === "danger"
-                        ? palette.dangerSoft
-                        : hint.tone === "warning"
-                          ? palette.warningSoft
-                          : palette.accentSoft,
-                    borderWidth: hairline(),
-                    borderColor:
-                      hint.tone === "danger"
-                        ? palette.dangerBorder
-                        : hint.tone === "warning"
-                          ? palette.warningBorder
-                          : palette.accentBorder,
-                    justifyContent: "center",
-                  }}
-                >
-                  <Text
-                    style={{
-                      fontSize: 10.5,
-                      fontWeight: "600",
-                      color:
-                        hint.tone === "danger"
-                          ? colors.statusDanger
-                          : hint.tone === "warning"
-                            ? colors.statusWarning
-                            : colors.accent,
-                    }}
-                  >
-                    {hint.text}
-                  </Text>
-                </View>
+                <Text style={{ fontSize: 11.5, fontWeight: "500", color: hintColor }}>
+                  {hint.text}
+                </Text>
               ) : null}
 
               {childGoals.length > 0 ? (
                 <View
                   style={{
-                    height: 20,
-                    paddingHorizontal: 6,
-                    borderRadius: 99,
+                    height: 21,
+                    paddingHorizontal: 7,
+                    borderRadius: 999,
                     borderWidth: hairline(),
                     borderColor: palette.border,
+                    backgroundColor: palette.surface,
                     flexDirection: "row",
                     alignItems: "center",
                     gap: 4,
                   }}
                 >
-                  <Icon name="GitBranch" size={10.5} color={colors.foregroundMuted} />
-                  <Text style={{ fontSize: 10.5, fontFamily: MONO_FONT, color: colors.foregroundMuted }}>
+                  <StatusRing status={childDone === childGoals.length ? "done" : "todo"} size={11} colors={colors} />
+                  <Text style={{ fontSize: 11, fontFamily: MONO_FONT, color: colors.foregroundMuted }}>
                     {childDone}/{childGoals.length}
                   </Text>
                 </View>
@@ -1071,8 +918,8 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
 
               {g.commentCount > 0 ? (
                 <View style={{ flexDirection: "row", alignItems: "center", gap: 3 }}>
-                  <Icon name="MessageSquare" size={11.5} color={colors.foregroundMuted} />
-                  <Text style={{ fontSize: 11, fontFamily: MONO_FONT, color: colors.foregroundMuted }}>{g.commentCount}</Text>
+                  <Icon name="MessageSquare" size={11.5} color={palette.textMuted} />
+                  <Text style={{ fontSize: 11, fontFamily: MONO_FONT, color: palette.textMuted }}>{g.commentCount}</Text>
                 </View>
               ) : null}
 
@@ -1088,7 +935,7 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
                     style={{
                       height: 21,
                       paddingHorizontal: 8,
-                      borderRadius: 99,
+                      borderRadius: 999,
                       borderWidth: hairline(),
                       borderColor: activeLbl ? palette.accentBorder : palette.border,
                       backgroundColor: activeLbl ? palette.accentSoft : palette.surface,
@@ -1098,7 +945,7 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
                     }}
                   >
                     <View style={{ width: 6, height: 6, borderRadius: 99, backgroundColor: labelDotColor(lbl, colors) }} />
-                    <Text numberOfLines={1} style={{ fontSize: 11, color: activeLbl ? colors.accent : colors.foregroundMuted, maxWidth: 84 }}>
+                    <Text numberOfLines={1} style={{ fontSize: 11.5, color: activeLbl ? colors.accent : colors.foregroundMuted, maxWidth: 84 }}>
                       {lbl}
                     </Text>
                   </Pressable>
@@ -1106,7 +953,7 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
               })}
 
               {parentGoal ? (
-                <Text numberOfLines={1} style={{ fontSize: 11.5, color: colors.foregroundMuted, opacity: 0.72, maxWidth: 150 }}>
+                <Text numberOfLines={1} style={{ fontSize: 11.5, color: palette.textMuted, maxWidth: 150 }}>
                   › {parentGoal.title}
                 </Text>
               ) : null}
@@ -1131,7 +978,7 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
           onPress={(e) => handleRowPress(g.id, e)}
           style={({ pressed }) => ({
             height: 42,
-            paddingLeft: 8,
+            paddingLeft: 12,
             paddingRight: 18,
             borderBottomWidth: hairline(),
             borderBottomColor: palette.border,
@@ -1142,12 +989,13 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
                 : "transparent",
             flexDirection: "row",
             alignItems: "center",
-            gap: 6,
+            justifyContent: "space-between",
+            gap: 12,
             opacity: g.archivedAt ? 0.55 : 1,
           })}
         >
-          {/* Left rail Checkbox */}
-          <View style={{ width: 22, alignItems: "center", justifyContent: "center" }}>
+          {/* Left Cluster (HTML .issue-left) */}
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 9, flex: 1, minWidth: 0 }}>
             <RowCheckbox
               checked={isRowSelected}
               visible={showCheckbox}
@@ -1156,83 +1004,80 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
               palette={palette}
               onPress={(mods) => handleToggleRowSelection(g.id, mods)}
             />
-          </View>
 
-          {/* Unread red dot gutter */}
-          <View style={{ width: 10, alignItems: "center", justifyContent: "center" }}>
-            {hasUnread ? <View style={{ width: 6, height: 6, borderRadius: 99, backgroundColor: colors.statusDanger }} /> : null}
-          </View>
+            <View style={{ width: 8, height: 14, alignItems: "center", justifyContent: "center" }}>
+              {hasUnread ? <View style={{ width: 6, height: 6, borderRadius: 99, backgroundColor: colors.statusDanger }} /> : null}
+            </View>
 
-          {/* Sub-issue indent if grouped under parent */}
-          {indented ? (
-            <View
-              style={{
-                width: 12,
-                height: 18,
-                borderLeftWidth: hairline(),
-                borderBottomWidth: hairline(),
-                borderColor: palette.borderStrong,
-                marginRight: 2,
-                marginTop: -6,
-                borderBottomLeftRadius: 3,
-              }}
-            />
-          ) : null}
+            {indented ? (
+              <View
+                style={{
+                  width: 18,
+                  height: 22,
+                  marginLeft: 2,
+                  marginRight: -2,
+                  borderLeftWidth: hairline(),
+                  borderBottomWidth: hairline(),
+                  borderColor: palette.borderStrong,
+                  borderBottomLeftRadius: 5,
+                  marginTop: -12,
+                }}
+              />
+            ) : null}
 
-          {/* Code (G-x) */}
-          <Text style={{ minWidth: 42, fontSize: 12, fontFamily: MONO_FONT, color: colors.foregroundMuted }}>
-            {g.identifier || "—"}
-          </Text>
+            <Text style={{ minWidth: 34, fontSize: 12, fontFamily: MONO_FONT, color: palette.textMuted }}>
+              {g.identifier || "—"}
+            </Text>
 
-          {/* Non-clickable Read-only StatusRing */}
-          <View style={{ marginRight: 2 }}>
-            <StatusRing status={g.status} size={14} colors={colors} />
-          </View>
+            <View style={{ width: 16, height: 16, alignItems: "center", justifyContent: "center" }}>
+              <StatusRing status={g.status} size={15} colors={colors} />
+            </View>
 
-          {/* Title + optional inline parent breadcrumb when parent is in another group */}
-          <View style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 6 }}>
             <Text
               numberOfLines={1}
               style={{
                 fontSize: 13,
-                fontWeight: "500",
-                color: g.status === "done" ? colors.foregroundMuted : colors.foreground,
+                fontWeight: hasUnread ? "600" : "500",
+                color: g.status === "done" ? palette.textMuted : colors.foreground,
+                textDecorationLine: g.status === "done" ? "line-through" : "none",
                 flexShrink: 1,
               }}
             >
               {g.title}
             </Text>
+
+            {g.commentCount > 0 ? (
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 3 }}>
+                <Icon name="MessageSquare" size={11} color={palette.textMuted} />
+                <Text style={{ fontSize: 11, fontFamily: MONO_FONT, color: palette.textMuted }}>{g.commentCount}</Text>
+              </View>
+            ) : null}
+
             {parentGoal ? (
-              <Text numberOfLines={1} style={{ fontSize: 11.5, color: colors.foregroundMuted, opacity: 0.72, flexShrink: 2 }}>
+              <Text numberOfLines={1} style={{ fontSize: 11.5, color: palette.textMuted, flexShrink: 2 }}>
                 › {parentGoal.title}
               </Text>
             ) : null}
           </View>
 
-          {/* Trailing metadata cluster */}
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 7, flexShrink: 0 }}>
-            {g.commentCount > 0 ? (
-              <View style={{ flexDirection: "row", alignItems: "center", gap: 3 }}>
-                <Icon name="MessageSquare" size={11.5} color={colors.foregroundMuted} />
-                <Text style={{ fontSize: 11, fontFamily: MONO_FONT, color: colors.foregroundMuted }}>{g.commentCount}</Text>
-              </View>
-            ) : null}
-
+          {/* Right Cluster (HTML .issue-right) */}
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 10, flexShrink: 0 }}>
             {childGoals.length > 0 && !compact ? (
               <View
                 style={{
-                  height: 20,
-                  paddingHorizontal: 6,
-                  borderRadius: 99,
+                  height: 22,
+                  paddingHorizontal: 7,
+                  borderRadius: 999,
                   borderWidth: hairline(),
                   borderColor: palette.border,
+                  backgroundColor: palette.surface,
                   flexDirection: "row",
                   alignItems: "center",
                   gap: 4,
                 }}
               >
-                <Icon name="GitBranch" size={10.5} color={colors.foregroundMuted} />
-                <Text style={{ fontSize: 10.5, fontFamily: MONO_FONT, color: colors.foregroundMuted }}>
+                <StatusRing status={childDone === childGoals.length ? "done" : "todo"} size={11} colors={colors} />
+                <Text style={{ fontSize: 11, fontFamily: MONO_FONT, color: colors.foregroundMuted }}>
                   {childDone}/{childGoals.length}
                 </Text>
               </View>
@@ -1251,7 +1096,7 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
                       style={{
                         height: 21,
                         paddingHorizontal: 8,
-                        borderRadius: 99,
+                        borderRadius: 999,
                         borderWidth: hairline(),
                         borderColor: activeLbl ? palette.accentBorder : palette.border,
                         backgroundColor: activeLbl ? palette.accentSoft : palette.surface,
@@ -1261,7 +1106,7 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
                       }}
                     >
                       <View style={{ width: 6, height: 6, borderRadius: 99, backgroundColor: labelDotColor(lbl, colors) }} />
-                      <Text numberOfLines={1} style={{ fontSize: 11, color: activeLbl ? colors.accent : colors.foregroundMuted, maxWidth: 84 }}>
+                      <Text numberOfLines={1} style={{ fontSize: 11.5, color: activeLbl ? colors.accent : colors.foregroundMuted, maxWidth: 84 }}>
                         {lbl}
                       </Text>
                     </Pressable>
@@ -1270,42 +1115,9 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
               : null}
 
             {hint && !compact ? (
-              <View
-                style={{
-                  height: 20,
-                  paddingHorizontal: 7,
-                  borderRadius: 99,
-                  backgroundColor:
-                    hint.tone === "danger"
-                      ? palette.dangerSoft
-                      : hint.tone === "warning"
-                        ? palette.warningSoft
-                        : palette.accentSoft,
-                  borderWidth: hairline(),
-                  borderColor:
-                    hint.tone === "danger"
-                      ? palette.dangerBorder
-                      : hint.tone === "warning"
-                        ? palette.warningBorder
-                        : palette.accentBorder,
-                  justifyContent: "center",
-                }}
-              >
-                <Text
-                  style={{
-                    fontSize: 10.5,
-                    fontWeight: "600",
-                    color:
-                      hint.tone === "danger"
-                        ? colors.statusDanger
-                        : hint.tone === "warning"
-                          ? colors.statusWarning
-                          : colors.accent,
-                  }}
-                >
-                  {hint.text}
-                </Text>
-              </View>
+              <Text style={{ fontSize: 11.5, fontWeight: "500", color: hintColor }}>
+                {hint.text}
+              </Text>
             ) : null}
 
             {sessions.length > 0 ? (
@@ -1323,19 +1135,48 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
 
             <Text
               style={{
-                minWidth: 46,
+                minWidth: 56,
                 textAlign: "right",
-                fontSize: 11.5,
-                fontFamily: MONO_FONT,
+                fontSize: 12,
                 color: dateColor,
-                opacity: due ? 1 : 0.72,
               }}
             >
-              {dateText}
+              {due ? dateText : ""}
             </Text>
           </View>
         </Pressable>
       </GoalDragTarget>
+    );
+  };
+
+  const renderQuickAddHostChip = () => {
+    const writable = trackerHosts.filter((h) => Boolean(h.client));
+    if (writable.length <= 1) return null;
+    const activeHost = quickHostId ?? filters.hostId ?? createHostId;
+    return (
+      <Pressable
+        onPress={() => {
+          const idx = writable.findIndex((h) => h.hostId === activeHost);
+          const next = writable[(idx + 1) % writable.length];
+          if (next) setQuickHostId(next.hostId);
+        }}
+        style={{
+          height: 24,
+          paddingHorizontal: 8,
+          borderRadius: 6,
+          backgroundColor: palette.surface,
+          borderWidth: hairline(),
+          borderColor: palette.border,
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 4,
+        }}
+      >
+        <Icon name="Server" size={11} color={palette.textMuted} />
+        <Text style={{ fontSize: 11.5, color: colors.foregroundMuted }}>
+          {hostLabelMap.get(activeHost) ?? host.label}
+        </Text>
+      </Pressable>
     );
   };
 
@@ -1345,7 +1186,7 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
   if (view === "inbox") {
     if (!isDesktopTwoPane && inboxMobileOpen && activeInboxItem) {
       return (
-        <View style={{ flex: 1, backgroundColor: palette.canvas }}>
+        <View style={{ flex: 1, backgroundColor: palette.surface }}>
           {renderGoalDetail(activeInboxItem.goal, {
             embeddedInInbox: false,
             showProps: inboxShowProps,
@@ -1359,24 +1200,43 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
     }
 
     const inboxActiveGoal = activeInboxItem?.goal ?? null;
+    const anyInboxPopoverOpen = inboxFilterMenuOpen || inboxOverflowOpen || inboxDetailMenuOpen;
 
     return (
-      <View style={{ flex: 1, backgroundColor: palette.canvas, flexDirection: "row" }}>
+      <View style={{ flex: 1, backgroundColor: palette.surface, flexDirection: "row", position: "relative" }}>
+        {anyInboxPopoverOpen ? (
+          <Pressable
+            onPress={closeAllPopovers}
+            accessibilityLabel="关闭弹窗"
+            style={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0, zIndex: 90 }}
+          />
+        ) : null}
+
         {/* Left Inbox Feed */}
         <View
           style={{
             width: isDesktopTwoPane ? inboxPaneWidth : "100%",
             borderRightWidth: isDesktopTwoPane ? hairline() : 0,
             borderRightColor: palette.border,
-            backgroundColor: palette.canvas,
+            backgroundColor: palette.surface,
+            position: "relative",
+            zIndex: inboxFilterMenuOpen || inboxOverflowOpen ? 100 : 10,
           }}
         >
+          {inboxFilterMenuOpen || inboxOverflowOpen ? (
+            <Pressable
+              onPress={closeAllPopovers}
+              accessibilityLabel="关闭弹窗"
+              style={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0, zIndex: 95 }}
+            />
+          ) : null}
+
           {/* Header */}
           <View
             style={{
               height: isMobile ? 48 : 44,
               paddingLeft: 12,
-              paddingRight: isMobile ? 12 : 10,
+              paddingRight: 12,
               flexDirection: "row",
               alignItems: "center",
               justifyContent: "space-between",
@@ -1386,11 +1246,12 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
             }}
           >
             <ModeSwitch view={view} unreadCount={allInboxItems.length} compact={isNarrowPhone} onChange={handleSwitchView} colors={colors} palette={palette} />
-            <View style={{ flexDirection: "row", alignItems: "center", gap: isMobile ? 6 : 4 }}>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: isMobile ? 6 : 3 }}>
               <Pressable
                 onPress={() => {
                   setInboxFilterMenuOpen((v) => !v);
                   setInboxOverflowOpen(false);
+                  setInboxDetailMenuOpen(false);
                 }}
                 accessibilityLabel="筛选 Inbox"
                 style={({ pressed }) => ({
@@ -1401,18 +1262,19 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
                   justifyContent: "center",
                   backgroundColor:
                     inboxKindFilter !== "all" || inboxFilterMenuOpen
-                      ? palette.accentSoft
+                      ? palette.active
                       : pressed
-                        ? palette.surface
+                        ? palette.hover
                         : "transparent",
                 })}
               >
-                <Icon name="SlidersHorizontal" size={14} color={inboxKindFilter !== "all" ? colors.accent : colors.foregroundMuted} />
+                <Icon name="SlidersHorizontal" size={14} color={inboxKindFilter !== "all" || inboxFilterMenuOpen ? colors.foreground : colors.foregroundMuted} />
               </Pressable>
               <Pressable
                 onPress={() => {
                   setInboxOverflowOpen((v) => !v);
                   setInboxFilterMenuOpen(false);
+                  setInboxDetailMenuOpen(false);
                 }}
                 accessibilityLabel="更多 Inbox 操作"
                 style={({ pressed }) => ({
@@ -1421,14 +1283,14 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
                   borderRadius: 6,
                   alignItems: "center",
                   justifyContent: "center",
-                  backgroundColor: inboxOverflowOpen ? palette.elevated : pressed ? palette.surface : "transparent",
+                  backgroundColor: inboxOverflowOpen ? palette.active : pressed ? palette.hover : "transparent",
                 })}
               >
-                <Icon name="MoreHorizontal" size={14} color={colors.foregroundMuted} />
+                <Icon name="MoreHorizontal" size={14} color={inboxOverflowOpen ? colors.foreground : colors.foregroundMuted} />
               </Pressable>
               {!isDesktopTwoPane ? (
                 <Pressable
-                  onPress={() => setCreateComposerOpen((v) => !v)}
+                  onPress={() => openNewIssueQuickAdd("todo")}
                   accessibilityLabel="新建 Issue"
                   style={({ pressed }) => ({
                     width: isNarrowPhone ? 32 : undefined,
@@ -1436,17 +1298,17 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
                     paddingHorizontal: isNarrowPhone ? 0 : 10,
                     borderRadius: 6,
                     borderWidth: hairline(),
-                    borderColor: createComposerOpen ? palette.accentBorder : palette.borderStrong,
-                    backgroundColor: createComposerOpen ? palette.accentSoft : pressed ? palette.surface : "transparent",
+                    borderColor: palette.borderStrong,
+                    backgroundColor: pressed ? palette.hover : palette.surface,
                     flexDirection: "row",
                     alignItems: "center",
                     justifyContent: "center",
                     gap: 4,
                   })}
                 >
-                  <Icon name="Plus" size={13} color={createComposerOpen ? colors.accent : colors.foreground} />
+                  <Icon name="Plus" size={13} color={colors.foreground} />
                   {!isNarrowPhone ? (
-                    <Text style={{ fontSize: 12, fontWeight: "500", color: createComposerOpen ? colors.accent : colors.foreground }}>新建</Text>
+                    <Text style={{ fontSize: 12, fontWeight: "500", color: colors.foreground }}>New issue</Text>
                   ) : null}
                 </Pressable>
               ) : null}
@@ -1454,19 +1316,8 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
           </View>
 
           {inboxFilterMenuOpen ? (
-            <View
-              style={{
-                marginHorizontal: 10,
-                marginTop: 6,
-                padding: 8,
-                borderRadius: 8,
-                backgroundColor: palette.surface,
-                borderWidth: hairline(),
-                borderColor: palette.borderStrong,
-                gap: 4,
-              }}
-            >
-              <Text style={{ fontSize: 11, fontWeight: "600", color: colors.foregroundMuted, paddingHorizontal: 6, paddingBottom: 2 }}>
+            <View style={[popoverContainerStyle(palette), { top: isMobile ? 50 : 44, right: 10 }]}>
+              <Text style={{ fontSize: 11, fontWeight: "600", color: palette.textMuted, paddingHorizontal: 8, paddingTop: 4, paddingBottom: 2 }}>
                 Inbox 过滤
               </Text>
               {(
@@ -1490,20 +1341,21 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
                       setInboxKindFilter(opt.id);
                       setInboxFilterMenuOpen(false);
                     }}
-                    style={{
+                    style={({ pressed }) => ({
+                      height: isMobile ? 32 : 28,
+                      paddingHorizontal: 8,
+                      borderRadius: 5,
                       flexDirection: "row",
                       alignItems: "center",
                       justifyContent: "space-between",
-                      paddingHorizontal: 8,
-                      paddingVertical: 6,
-                      borderRadius: 6,
-                      backgroundColor: active ? palette.accentSoft : "transparent",
-                    }}
+                      gap: 8,
+                      backgroundColor: active ? palette.active : pressed ? palette.hover : "transparent",
+                    })}
                   >
-                    <Text style={{ fontSize: 12, color: active ? colors.accent : colors.foreground, fontWeight: active ? "600" : "400" }}>
+                    <Text style={{ fontSize: 12.5, color: colors.foreground, fontWeight: active ? "600" : "400" }}>
                       {opt.label}
                     </Text>
-                    {active ? <Icon name="Check" size={12} color={colors.accent} /> : null}
+                    {active ? <Icon name="Check" size={12} color={colors.foreground} /> : null}
                   </Pressable>
                 );
               })}
@@ -1511,32 +1363,21 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
           ) : null}
 
           {inboxOverflowOpen ? (
-            <View
-              style={{
-                marginHorizontal: 10,
-                marginTop: 6,
-                padding: 8,
-                borderRadius: 8,
-                backgroundColor: palette.surface,
-                borderWidth: hairline(),
-                borderColor: palette.borderStrong,
-                gap: 4,
-              }}
-            >
+            <View style={[popoverContainerStyle(palette), { top: isMobile ? 50 : 44, right: 10, minWidth: 186 }]}>
               <Pressable
                 onPress={() => void handleBatchDismissInbox()}
                 style={({ pressed }) => ({
+                  height: isMobile ? 32 : 28,
+                  paddingHorizontal: 8,
+                  borderRadius: 5,
                   flexDirection: "row",
                   alignItems: "center",
                   gap: 8,
-                  paddingHorizontal: 8,
-                  paddingVertical: 6,
-                  borderRadius: 6,
-                  backgroundColor: pressed ? palette.elevated : "transparent",
+                  backgroundColor: pressed ? palette.hover : "transparent",
                 })}
               >
                 <Icon name="Check" size={13} color={colors.foreground} />
-                <Text style={{ fontSize: 12, color: colors.foreground }}>清空全部已知评论提醒</Text>
+                <Text style={{ fontSize: 12.5, color: colors.foreground }}>清空全部已知评论提醒</Text>
               </Pressable>
               <Pressable
                 onPress={() => {
@@ -1544,22 +1385,20 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
                   void refreshSessions();
                 }}
                 style={({ pressed }) => ({
+                  height: isMobile ? 32 : 28,
+                  paddingHorizontal: 8,
+                  borderRadius: 5,
                   flexDirection: "row",
                   alignItems: "center",
                   gap: 8,
-                  paddingHorizontal: 8,
-                  paddingVertical: 6,
-                  borderRadius: 6,
-                  backgroundColor: pressed ? palette.elevated : "transparent",
+                  backgroundColor: pressed ? palette.hover : "transparent",
                 })}
               >
                 <Icon name="RefreshCw" size={13} color={colors.foregroundMuted} />
-                <Text style={{ fontSize: 12, color: colors.foreground }}>刷新会话与状态</Text>
+                <Text style={{ fontSize: 12.5, color: colors.foreground }}>刷新会话与状态</Text>
               </Pressable>
             </View>
           ) : null}
-
-          {!isDesktopTwoPane ? renderCreateComposer() : null}
 
           {error ? (
             <View style={{ margin: 12, padding: 10, borderRadius: 8, backgroundColor: palette.dangerSoft, borderWidth: hairline(), borderColor: palette.dangerBorder }}>
@@ -1567,15 +1406,15 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
             </View>
           ) : null}
 
-          <ScrollView style={{ flex: 1 }}>
+          <ScrollView style={{ flex: 1 }} contentContainerStyle={{ paddingVertical: 6 }}>
             {visibleInboxItems.length === 0 ? (
-              <View style={{ paddingHorizontal: 22, paddingVertical: 44, alignItems: "center", gap: 10 }}>
-                <Icon name="Inbox" size={26} color={colors.foregroundMuted} />
+              <View style={{ paddingHorizontal: 22, paddingVertical: 48, alignItems: "center", gap: 10 }}>
+                <Icon name="Inbox" size={26} color={palette.textMuted} />
                 <Text style={{ fontSize: 14, fontWeight: "600", color: colors.foreground }}>Inbox 已清空</Text>
-                <Text style={{ fontSize: 12.5, color: colors.foregroundMuted, textAlign: "center", lineHeight: 18 }}>
+                <Text style={{ fontSize: 12.5, color: palette.textMuted, textAlign: "center", lineHeight: 18 }}>
                   当前没有需要你回复、审批或验收的事项。
                 </Text>
-                <ActionBtn label="浏览 Issues 列表" colors={colors} palette={palette} onPress={() => handleSwitchView("issues")} />
+                <ActionBtn label="浏览 Issues 列表" variant="outline" colors={colors} palette={palette} onPress={() => handleSwitchView("issues")} />
               </View>
             ) : (
               visibleInboxItems.map((item) => {
@@ -1598,64 +1437,93 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
                       if (!isDesktopTwoPane) setInboxMobileOpen(true);
                     }}
                     style={({ pressed }) => ({
-                      minHeight: isMobile ? 64 : undefined,
-                      paddingHorizontal: 14,
-                      paddingVertical: isMobile ? 12 : 11,
-                      borderBottomWidth: hairline(),
-                      borderBottomColor: palette.border,
-                      backgroundColor: isSelected ? palette.selected : pressed ? palette.hover : "transparent",
+                      minHeight: isMobile ? 60 : undefined,
+                      marginHorizontal: 8,
+                      marginVertical: 2,
+                      paddingHorizontal: 10,
+                      paddingVertical: isMobile ? 11 : 9,
+                      borderRadius: 7,
+                      backgroundColor: isSelected ? palette.active : pressed ? palette.hover : "transparent",
                       flexDirection: "row",
                       alignItems: "flex-start",
                       gap: 9,
                     })}
                   >
-                    <View style={{ flexDirection: "row", alignItems: "center", gap: 6, marginTop: 2 }}>
-                      <View style={{ width: 6, height: 6, borderRadius: 99, backgroundColor: colors.statusDanger }} />
+                    <View
+                      style={{
+                        position: "relative",
+                        width: 28,
+                        height: 22,
+                        flexDirection: "row",
+                        alignItems: "center",
+                        justifyContent: "flex-end",
+                        flexShrink: 0,
+                        marginTop: 1,
+                      }}
+                    >
+                      <View
+                        style={{
+                          position: "absolute",
+                          left: 0,
+                          top: 8,
+                          width: 6,
+                          height: 6,
+                          borderRadius: 99,
+                          backgroundColor: colors.statusDanger,
+                        }}
+                      />
                       {itemProvider ? (
-                        <ProviderBadge provider={itemProvider} size={18} colors={colors} palette={palette} />
+                        <ProviderBadge provider={itemProvider} size={20} showDot={false} dimIdle={false} colors={colors} palette={palette} />
                       ) : (
                         <View
                           style={{
-                            width: 18,
-                            height: 18,
-                            borderRadius: 99,
-                            backgroundColor: palette.accentSoft,
-                            borderWidth: hairline(),
-                            borderColor: palette.accentBorder,
+                            width: 22,
+                            height: 22,
+                            borderRadius: 999,
+                            backgroundColor: item.author.kind === "agent" ? palette.accentSoft : palette.active,
                             alignItems: "center",
                             justifyContent: "center",
                           }}
                         >
-                          <LiveDot color={badgeTone} size={6} />
+                          <Text
+                            style={{
+                              fontSize: 10.5,
+                              fontWeight: "600",
+                              color: item.author.kind === "agent" ? colors.accent : colors.foregroundMuted,
+                            }}
+                          >
+                            {item.author.label.slice(0, 1)}
+                          </Text>
                         </View>
                       )}
                     </View>
 
-                    <View style={{ flex: 1, minWidth: 0, gap: 4 }}>
+                    <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
                       <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
                         <Text
                           numberOfLines={1}
                           style={{
                             flex: 1,
                             fontSize: isMobile ? 14 : 13,
-                            fontWeight: isSelected ? "600" : "500",
+                            fontWeight: "600",
                             color: colors.foreground,
                           }}
                         >
                           {item.goal.title}
                         </Text>
-                        <Text style={{ fontSize: 11, fontFamily: MONO_FONT, color: colors.foregroundMuted, opacity: 0.72 }}>
+                        <Text style={{ fontSize: 11, fontFamily: MONO_FONT, color: palette.textMuted }}>
                           {formatShortRelativeTime(item.createdAt, nowMs)}
                         </Text>
                       </View>
                       <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                        <Text numberOfLines={1} style={{ flex: 1, fontSize: isMobile ? 12.5 : 12, color: colors.foregroundMuted }}>
-                          <Text style={{ color: badgeTone, fontWeight: "600" }}>{attentionPrefixText(item)} </Text>
-                          {item.snippet}
+                        <Text numberOfLines={1} style={{ flex: 1, fontSize: isMobile ? 12.5 : 12, color: palette.textMuted }}>
+                          <Text style={{ color: badgeTone, fontWeight: "500" }}>{attentionPrefixText(item)}</Text>
+                          {" · "}
+                          {stripMarkdownPreview(item.snippet)}
                         </Text>
                         <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
                           {item.goal.identifier ? (
-                            <Text style={{ fontSize: 11, fontFamily: MONO_FONT, color: colors.foregroundMuted, opacity: 0.72 }}>
+                            <Text style={{ fontSize: 11, fontFamily: MONO_FONT, color: palette.textMuted }}>
                               {item.goal.identifier}
                             </Text>
                           ) : null}
@@ -1672,7 +1540,22 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
 
         {/* Right Detail Pane on Desktop */}
         {isDesktopTwoPane ? (
-          <View style={{ flex: 1, minWidth: 0, backgroundColor: palette.canvas }}>
+          <View
+            style={{
+              flex: 1,
+              minWidth: 0,
+              backgroundColor: palette.surface,
+              position: "relative",
+              zIndex: inboxDetailMenuOpen ? 100 : 10,
+            }}
+          >
+            {inboxDetailMenuOpen ? (
+              <Pressable
+                onPress={closeAllPopovers}
+                accessibilityLabel="关闭弹窗"
+                style={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0, zIndex: 95 }}
+              />
+            ) : null}
             <View
               style={{
                 height: 44,
@@ -1689,31 +1572,34 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
               {inboxActiveGoal ? (
                 <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flex: 1, minWidth: 0 }}>
                   {inboxActiveGoal.identifier ? (
-                    <Text style={{ fontSize: 12, fontFamily: MONO_FONT, color: colors.foregroundMuted }}>
+                    <Text style={{ fontSize: 12, fontFamily: MONO_FONT, color: palette.textMuted }}>
                       {inboxActiveGoal.identifier}
                     </Text>
                   ) : null}
-                  <Text style={{ fontSize: 12, color: colors.foregroundMuted, opacity: 0.6 }}>/</Text>
-                  <Text numberOfLines={1} style={{ fontSize: 13, fontWeight: "500", color: colors.foreground, flexShrink: 1 }}>
+                  <Text numberOfLines={1} style={{ fontSize: 13, fontWeight: "600", color: colors.foreground, flexShrink: 1 }}>
                     {inboxActiveGoal.title}
                   </Text>
                   <Pressable
-                    onPress={() => setInboxDetailMenuOpen((v) => !v)}
+                    onPress={() => {
+                      setInboxDetailMenuOpen((v) => !v);
+                      setInboxFilterMenuOpen(false);
+                      setInboxOverflowOpen(false);
+                    }}
                     accessibilityLabel="Issue 快捷菜单"
                     style={({ pressed }) => ({
-                      width: 24,
-                      height: 24,
-                      borderRadius: 5,
+                      width: 28,
+                      height: 28,
+                      borderRadius: 6,
                       alignItems: "center",
                       justifyContent: "center",
-                      backgroundColor: inboxDetailMenuOpen || pressed ? palette.elevated : "transparent",
+                      backgroundColor: inboxDetailMenuOpen ? palette.active : pressed ? palette.hover : "transparent",
                     })}
                   >
-                    <Icon name="MoreHorizontal" size={14} color={colors.foregroundMuted} />
+                    <Icon name="MoreHorizontal" size={14} color={inboxDetailMenuOpen ? colors.foreground : colors.foregroundMuted} />
                   </Pressable>
                 </View>
               ) : (
-                <Text style={{ fontSize: 12.5, color: colors.foregroundMuted }}>选择左侧提醒查看详情</Text>
+                <Text style={{ fontSize: 13, color: palette.textMuted }}>Inbox</Text>
               )}
 
               <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
@@ -1723,21 +1609,23 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
                       onPress={() => {
                         const text = `${inboxActiveGoal.identifier ? `${inboxActiveGoal.identifier} ` : ""}${inboxActiveGoal.title}`;
                         void copyText(text).then(
-                          () => toast.show("已复制 Issue 引用", { variant: "success" }),
+                          () => toast.show("已复制目标路径", { variant: "success" }),
                           (err) => toast.error(err instanceof Error ? err.message : "复制失败"),
                         );
                       }}
-                      accessibilityLabel="复制 Issue 标题与编号"
+                      accessibilityLabel="复制目标路径"
                       style={({ pressed }) => ({
                         width: 28,
                         height: 28,
-                        borderRadius: 6,
+                        borderRadius: 999,
+                        borderWidth: hairline(),
+                        borderColor: palette.border,
                         alignItems: "center",
                         justifyContent: "center",
-                        backgroundColor: pressed ? palette.surface : "transparent",
+                        backgroundColor: pressed ? palette.hover : "transparent",
                       })}
                     >
-                      <Icon name="Link2" size={14} color={colors.foregroundMuted} />
+                      <Icon name="Link2" size={13} color={colors.foregroundMuted} />
                     </Pressable>
                     <Pressable
                       onPress={() => {
@@ -1751,13 +1639,15 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
                       style={({ pressed }) => ({
                         width: 28,
                         height: 28,
-                        borderRadius: 6,
+                        borderRadius: 999,
+                        borderWidth: hairline(),
+                        borderColor: palette.border,
                         alignItems: "center",
                         justifyContent: "center",
-                        backgroundColor: pressed ? palette.surface : "transparent",
+                        backgroundColor: pressed ? palette.hover : "transparent",
                       })}
                     >
-                      <Icon name="Copy" size={14} color={colors.foregroundMuted} />
+                      <Icon name="Copy" size={13} color={colors.foregroundMuted} />
                     </Pressable>
                     <Pressable
                       onPress={() => setInboxShowProps((v) => !v)}
@@ -1768,10 +1658,10 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
                         borderRadius: 6,
                         alignItems: "center",
                         justifyContent: "center",
-                        backgroundColor: inboxShowProps ? palette.accentSoft : pressed ? palette.surface : "transparent",
+                        backgroundColor: inboxShowProps ? palette.active : pressed ? palette.hover : "transparent",
                       })}
                     >
-                      <Icon name="PanelRight" size={14} color={inboxShowProps ? colors.accent : colors.foregroundMuted} />
+                      <Icon name="PanelRight" size={14} color={inboxShowProps ? colors.foreground : colors.foregroundMuted} />
                     </Pressable>
                   </>
                 ) : null}
@@ -1785,80 +1675,99 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
                     borderRadius: 6,
                     alignItems: "center",
                     justifyContent: "center",
-                    backgroundColor: pressed ? palette.surface : "transparent",
+                    backgroundColor: pressed ? palette.hover : "transparent",
                   })}
                 >
                   <Icon name="RefreshCw" size={13.5} color={colors.foregroundMuted} />
                 </Pressable>
                 <Pressable
-                  onPress={() => setCreateComposerOpen((v) => !v)}
+                  onPress={() => openNewIssueQuickAdd("todo")}
                   style={({ pressed }) => ({
                     height: 28,
                     paddingHorizontal: 10,
                     borderRadius: 6,
                     borderWidth: hairline(),
-                    borderColor: createComposerOpen ? palette.accentBorder : palette.borderStrong,
-                    backgroundColor: createComposerOpen ? palette.accentSoft : pressed ? palette.surface : "transparent",
+                    borderColor: palette.borderStrong,
+                    backgroundColor: pressed ? palette.hover : palette.surface,
                     flexDirection: "row",
                     alignItems: "center",
                     gap: 5,
                   })}
                 >
-                  <Icon name="Plus" size={12.5} color={createComposerOpen ? colors.accent : colors.foreground} />
-                  <Text style={{ fontSize: 12, fontWeight: "500", color: createComposerOpen ? colors.accent : colors.foreground }}>
-                    New issue
-                  </Text>
+                  <Icon name="Plus" size={13} color={colors.foreground} />
+                  <Text style={{ fontSize: 12.5, fontWeight: "500", color: colors.foreground }}>New issue</Text>
                 </Pressable>
               </View>
             </View>
 
             {inboxDetailMenuOpen && inboxActiveGoal ? (
-              <View
-                style={{
-                  marginHorizontal: 18,
-                  marginTop: 6,
-                  padding: 8,
-                  borderRadius: 8,
-                  backgroundColor: palette.surface,
-                  borderWidth: hairline(),
-                  borderColor: palette.borderStrong,
-                  flexDirection: "row",
-                  flexWrap: "wrap",
-                  gap: 6,
-                }}
-              >
-                <ActionBtn
-                  label="在 Issues 中打开"
-                  size="xs"
-                  colors={colors}
-                  palette={palette}
+              <View style={[popoverContainerStyle(palette), { top: 44, left: 18, minWidth: 196 }]}>
+                <Pressable
                   onPress={() => {
                     setInboxDetailMenuOpen(false);
                     setView("issues");
                     setSelectedId(inboxActiveGoal.id);
                   }}
-                />
-                <ActionBtn
-                  label={inboxActiveGoal.archivedAt ? "取消归档" : "归档 Issue"}
-                  size="xs"
-                  colors={colors}
-                  palette={palette}
+                  style={({ pressed }) => ({
+                    height: 28,
+                    paddingHorizontal: 8,
+                    borderRadius: 5,
+                    justifyContent: "center",
+                    backgroundColor: pressed ? palette.hover : "transparent",
+                  })}
+                >
+                  <Text style={{ fontSize: 12.5, color: colors.foreground }}>在 Issues 中打开</Text>
+                </Pressable>
+                {inboxActiveGoal.identifier ? (
+                  <Pressable
+                    onPress={() => {
+                      setInboxDetailMenuOpen(false);
+                      void copyText(inboxActiveGoal.identifier!).then(
+                        () => toast.show(`已复制 ${inboxActiveGoal.identifier}`, { variant: "success" }),
+                        (err) => toast.error(err instanceof Error ? err.message : "复制失败"),
+                      );
+                    }}
+                    style={({ pressed }) => ({
+                      height: 28,
+                      paddingHorizontal: 8,
+                      borderRadius: 5,
+                      justifyContent: "center",
+                      backgroundColor: pressed ? palette.hover : "transparent",
+                    })}
+                  >
+                    <Text style={{ fontSize: 12.5, color: colors.foreground }}>复制编号 ({inboxActiveGoal.identifier})</Text>
+                  </Pressable>
+                ) : null}
+                <Pressable
                   onPress={() => {
                     setInboxDetailMenuOpen(false);
                     void archiveGoal(inboxActiveGoal.id, !inboxActiveGoal.archivedAt);
                   }}
-                />
-                <ActionBtn
-                  label="删除 Issue"
-                  variant="dangerGhost"
-                  size="xs"
-                  colors={colors}
-                  palette={palette}
+                  style={({ pressed }) => ({
+                    height: 28,
+                    paddingHorizontal: 8,
+                    borderRadius: 5,
+                    justifyContent: "center",
+                    backgroundColor: pressed ? palette.hover : "transparent",
+                  })}
+                >
+                  <Text style={{ fontSize: 12.5, color: colors.foreground }}>{inboxActiveGoal.archivedAt ? "恢复目标" : "归档目标"}</Text>
+                </Pressable>
+                <Pressable
                   onPress={() => {
                     setInboxDetailMenuOpen(false);
                     setConfirmDeleteInbox(true);
                   }}
-                />
+                  style={({ pressed }) => ({
+                    height: 28,
+                    paddingHorizontal: 8,
+                    borderRadius: 5,
+                    justifyContent: "center",
+                    backgroundColor: pressed ? palette.hover : "transparent",
+                  })}
+                >
+                  <Text style={{ fontSize: 12.5, color: colors.statusDanger }}>删除目标</Text>
+                </Pressable>
               </View>
             ) : null}
 
@@ -1900,8 +1809,6 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
               </View>
             ) : null}
 
-            {renderCreateComposer()}
-
             {inboxActiveGoal ? (
               <View style={{ flex: 1, minHeight: 0 }}>
                 {renderGoalDetail(inboxActiveGoal, {
@@ -1913,14 +1820,10 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
                 })}
               </View>
             ) : (
-              <View style={{ flex: 1, alignItems: "center", justifyContent: "center", padding: 32, gap: 10 }}>
-                <Text style={{ fontSize: 14, fontWeight: "600", color: colors.foreground }}>一切已处理完毕</Text>
-                <Text style={{ fontSize: 12.5, color: colors.foregroundMuted, textAlign: "center" }}>
-                  你可以新建 Issue 或切换到 Issues 视图查看全部推进中的目标。
-                </Text>
+              <View style={{ flex: 1, alignItems: "center", justifyContent: "center", padding: 32, gap: 12 }}>
+                <Text style={{ fontSize: 14, fontWeight: "600", color: colors.foreground }}>所有 @我 消息已处理完成</Text>
                 <View style={{ flexDirection: "row", gap: 8 }}>
-                  <ActionBtn label="+ New issue" colors={colors} palette={palette} onPress={() => setCreateComposerOpen(true)} />
-                  <ActionBtn label="查看 Issues" variant="primary" colors={colors} palette={palette} onPress={() => handleSwitchView("issues")} />
+                  <ActionBtn label="查看全部 Issues" variant="outline" colors={colors} palette={palette} onPress={() => handleSwitchView("issues")} />
                 </View>
               </View>
             )}
@@ -1935,7 +1838,7 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
   // ---------------------------------------------------------------------------
   if (selectedGoal) {
     return (
-      <View style={{ flex: 1, backgroundColor: palette.canvas }}>
+      <View style={{ flex: 1, backgroundColor: palette.surface }}>
         {renderGoalDetail(selectedGoal, {
           embeddedInInbox: false,
           showProps: issueDetailShowProps,
@@ -1956,7 +1859,15 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
     scope !== "active" || filters.onlyAttention || filters.hostId !== null || filters.label !== null;
 
   return (
-    <View style={{ flex: 1, backgroundColor: palette.canvas }}>
+    <View style={{ flex: 1, backgroundColor: palette.surface, position: "relative" }}>
+      {filterMenuOpen ? (
+        <Pressable
+          onPress={closeAllPopovers}
+          accessibilityLabel="关闭筛选菜单"
+          style={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0, zIndex: 90 }}
+        />
+      ) : null}
+
       <View
         style={{
           height: isMobile ? 48 : 44,
@@ -2054,17 +1965,19 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
             {isSelecting ? (
               <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
                 <Text style={{ fontSize: 12, fontWeight: "500", color: colors.foregroundMuted }}>
-                  已选 <Text style={{ color: colors.foreground, fontFamily: MONO_FONT }}>{activeSelectedIds.length}</Text> 项
+                  已选 <Text style={{ fontFamily: MONO_FONT }}>{activeSelectedIds.length}</Text> 项
                 </Text>
-                <Pressable
-                  onPress={() => {
-                    setSelectedIds(new Set(displayedIds));
-                    setSelectionAnchorId(displayedIds[0] ?? null);
-                  }}
-                  style={{ paddingHorizontal: 4, paddingVertical: 3 }}
-                >
-                  <Text style={{ fontSize: 12, color: colors.accent, fontWeight: "500" }}>全选</Text>
-                </Pressable>
+                {activeSelectedIds.length < displayedIds.length ? (
+                  <Pressable
+                    onPress={() => {
+                      setSelectedIds(new Set(displayedIds));
+                      setSelectionAnchorId(displayedIds[0] ?? null);
+                    }}
+                    style={{ height: 24, paddingHorizontal: 7, justifyContent: "center" }}
+                  >
+                    <Text style={{ fontSize: 12, color: colors.foregroundMuted, fontWeight: "500" }}>全选</Text>
+                  </Pressable>
+                ) : null}
                 <Pressable
                   onPress={() => {
                     setSelectedIds(new Set());
@@ -2072,7 +1985,7 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
                     setConfirmBatchDelete(false);
                     setManualSelectMode(false);
                   }}
-                  style={{ paddingHorizontal: 4, paddingVertical: 3 }}
+                  style={{ height: 24, paddingHorizontal: 7, justifyContent: "center" }}
                 >
                   <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>取消</Text>
                 </Pressable>
@@ -2092,50 +2005,48 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
                     disabled={batchBusy || busy}
                     onPress={() => void handleBatchComplete()}
                     style={({ pressed }) => ({
-                      height: 27,
-                      paddingHorizontal: 10,
+                      height: 28,
+                      paddingHorizontal: 11,
                       flexDirection: "row",
                       alignItems: "center",
                       gap: 5,
-                      backgroundColor: pressed ? palette.elevated : "transparent",
+                      backgroundColor: pressed ? palette.hover : "transparent",
                     })}
                   >
-                    <Icon name="Check" size={12.5} color={colors.statusSuccess} />
-                    <Text style={{ fontSize: 12, fontWeight: "500", color: colors.foreground }}>完成</Text>
+                    <Icon name="Check" size={12} color={colors.foreground} />
+                    <Text style={{ fontSize: 12.5, fontWeight: "500", color: colors.foreground }}>完成</Text>
                   </Pressable>
-                  <View style={{ width: hairline(), height: 16, backgroundColor: palette.borderStrong }} />
+                  <View style={{ width: hairline(), height: 28, backgroundColor: palette.border }} />
                   <Pressable
                     disabled={batchBusy || busy}
                     onPress={() => void handleBatchArchiveToggle()}
                     style={({ pressed }) => ({
-                      height: 27,
-                      paddingHorizontal: 10,
+                      height: 28,
+                      paddingHorizontal: 11,
                       flexDirection: "row",
                       alignItems: "center",
                       gap: 5,
-                      backgroundColor: pressed ? palette.elevated : "transparent",
+                      backgroundColor: pressed ? palette.hover : "transparent",
                     })}
                   >
-                    <Icon name={batchAllArchived ? "ArchiveRestore" : "Archive"} size={12.5} color={colors.foregroundMuted} />
-                    <Text style={{ fontSize: 12, fontWeight: "500", color: colors.foreground }}>
+                    <Text style={{ fontSize: 12.5, fontWeight: "500", color: colors.foreground }}>
                       {batchAllArchived ? "恢复" : "归档"}
                     </Text>
                   </Pressable>
-                  <View style={{ width: hairline(), height: 16, backgroundColor: palette.borderStrong }} />
+                  <View style={{ width: hairline(), height: 28, backgroundColor: palette.border }} />
                   <Pressable
                     disabled={batchBusy || busy}
                     onPress={() => setConfirmBatchDelete((v) => !v)}
                     style={({ pressed }) => ({
-                      height: 27,
-                      paddingHorizontal: 10,
+                      height: 28,
+                      paddingHorizontal: 11,
                       flexDirection: "row",
                       alignItems: "center",
                       gap: 5,
                       backgroundColor: confirmBatchDelete || pressed ? palette.dangerSoft : "transparent",
                     })}
                   >
-                    <Icon name="Trash2" size={12.5} color={colors.statusDanger} />
-                    <Text style={{ fontSize: 12, fontWeight: "500", color: colors.statusDanger }}>删除</Text>
+                    <Text style={{ fontSize: 12.5, fontWeight: "500", color: colors.statusDanger }}>删除</Text>
                   </Pressable>
                 </View>
               </View>
@@ -2151,7 +2062,7 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
                       borderRadius: 6,
                       alignItems: "center",
                       justifyContent: "center",
-                      backgroundColor: pressed ? palette.surface : "transparent",
+                      backgroundColor: pressed ? palette.hover : "transparent",
                     })}
                   >
                     <Icon name="ListChecks" size={14} color={colors.foregroundMuted} />
@@ -2167,10 +2078,10 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
                     alignItems: "center",
                     justifyContent: "center",
                     backgroundColor:
-                      hasNonDefaultFilter || filterMenuOpen ? palette.accentSoft : pressed ? palette.surface : "transparent",
+                      hasNonDefaultFilter || filterMenuOpen ? palette.active : pressed ? palette.hover : "transparent",
                   })}
                 >
-                  <Icon name="SlidersHorizontal" size={14} color={hasNonDefaultFilter || filterMenuOpen ? colors.accent : colors.foregroundMuted} />
+                  <Icon name="SlidersHorizontal" size={14} color={hasNonDefaultFilter || filterMenuOpen ? colors.foreground : colors.foregroundMuted} />
                 </Pressable>
                 <Pressable
                   onPress={() => void refreshSessions()}
@@ -2181,13 +2092,13 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
                     borderRadius: 6,
                     alignItems: "center",
                     justifyContent: "center",
-                    backgroundColor: pressed ? palette.surface : "transparent",
+                    backgroundColor: pressed ? palette.hover : "transparent",
                   })}
                 >
                   <Icon name="RefreshCw" size={13.5} color={colors.foregroundMuted} />
                 </Pressable>
                 <Pressable
-                  onPress={() => setCreateComposerOpen((v) => !v)}
+                  onPress={() => openNewIssueQuickAdd("todo")}
                   accessibilityLabel="新建 Issue"
                   style={({ pressed }) => ({
                     width: isMobile && isNarrowPhone ? 30 : undefined,
@@ -2195,17 +2106,17 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
                     paddingHorizontal: isMobile && isNarrowPhone ? 0 : 10,
                     borderRadius: 6,
                     borderWidth: hairline(),
-                    borderColor: createComposerOpen ? palette.accentBorder : palette.borderStrong,
-                    backgroundColor: createComposerOpen ? palette.accentSoft : pressed ? palette.surface : "transparent",
+                    borderColor: palette.borderStrong,
+                    backgroundColor: pressed ? palette.hover : palette.surface,
                     flexDirection: "row",
                     alignItems: "center",
                     justifyContent: "center",
                     gap: 5,
                   })}
                 >
-                  <Icon name="Plus" size={12.5} color={createComposerOpen ? colors.accent : colors.foreground} />
+                  <Icon name="Plus" size={13} color={colors.foreground} />
                   {!(isMobile && isNarrowPhone) ? (
-                    <Text style={{ fontSize: 12, fontWeight: "500", color: createComposerOpen ? colors.accent : colors.foreground }}>
+                    <Text style={{ fontSize: 12.5, fontWeight: "500", color: colors.foreground }}>
                       {isMobile ? "新建" : "New issue"}
                     </Text>
                   ) : null}
@@ -2225,7 +2136,7 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
             flexGrow: 0,
             borderBottomWidth: hairline(),
             borderBottomColor: palette.border,
-            backgroundColor: palette.canvas,
+            backgroundColor: palette.surface,
           }}
           contentContainerStyle={{ paddingHorizontal: 12, paddingVertical: 6, gap: 6, alignItems: "center" }}
         >
@@ -2257,6 +2168,205 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
             />
           ) : null}
         </ScrollView>
+      ) : null}
+
+      {/* Floating Filter Popover (HTML .popover) */}
+      {filterMenuOpen ? (
+        <View style={[popoverContainerStyle(palette), { top: isMobile ? 50 : 44, right: isMobile ? 12 : 18, minWidth: 236, maxHeight: 440 }]}>
+          <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={{ gap: 2 }}>
+            <Text style={{ fontSize: 11, fontWeight: "600", color: palette.textMuted, paddingHorizontal: 8, paddingTop: 4, paddingBottom: 2 }}>
+              范围
+            </Text>
+            {(
+              [
+                { sc: "active" as IssueScope, text: "Active（进行中）" },
+                { sc: "all" as IssueScope, text: "All issues（全部）" },
+                { sc: "archived" as IssueScope, text: "Archived（已归档）" },
+              ]
+            ).map(({ sc, text }) => {
+              const active = scope === sc;
+              return (
+                <Pressable
+                  key={sc}
+                  onPress={() => {
+                    setScope(sc);
+                    setFilterMenuOpen(false);
+                  }}
+                  style={({ pressed }) => ({
+                    height: isMobile ? 32 : 28,
+                    paddingHorizontal: 8,
+                    borderRadius: 5,
+                    flexDirection: "row",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    backgroundColor: active ? palette.active : pressed ? palette.hover : "transparent",
+                  })}
+                >
+                  <Text style={{ fontSize: 12.5, color: colors.foreground, fontWeight: active ? "600" : "400" }}>{text}</Text>
+                  {active ? <Text style={{ fontSize: 12, color: colors.foreground }}>✓</Text> : null}
+                </Pressable>
+              );
+            })}
+
+            <View style={{ height: hairline(), backgroundColor: palette.border, marginVertical: 4 }} />
+            <Text style={{ fontSize: 11, fontWeight: "600", color: palette.textMuted, paddingHorizontal: 8, paddingTop: 2, paddingBottom: 2 }}>
+              待处理
+            </Text>
+            <Pressable
+              onPress={() => {
+                setFilters((f) => ({ ...f, onlyAttention: !f.onlyAttention }));
+                setFilterMenuOpen(false);
+              }}
+              style={({ pressed }) => ({
+                height: isMobile ? 32 : 28,
+                paddingHorizontal: 8,
+                borderRadius: 5,
+                flexDirection: "row",
+                alignItems: "center",
+                justifyContent: "space-between",
+                backgroundColor: filters.onlyAttention ? palette.active : pressed ? palette.hover : "transparent",
+              })}
+            >
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                <View style={{ width: 6, height: 6, borderRadius: 99, backgroundColor: colors.statusDanger }} />
+                <Text style={{ fontSize: 12.5, color: colors.foreground, fontWeight: filters.onlyAttention ? "600" : "400" }}>
+                  仅看待我处理
+                </Text>
+              </View>
+              {filters.onlyAttention ? <Text style={{ fontSize: 12, color: colors.foreground }}>✓</Text> : null}
+            </Pressable>
+
+            {trackerHosts.length > 1 ? (
+              <>
+                <View style={{ height: hairline(), backgroundColor: palette.border, marginVertical: 4 }} />
+                <Text style={{ fontSize: 11, fontWeight: "600", color: palette.textMuted, paddingHorizontal: 8, paddingTop: 2, paddingBottom: 2 }}>
+                  主机
+                </Text>
+                <Pressable
+                  onPress={() => {
+                    setFilters((f) => ({ ...f, hostId: null }));
+                    setFilterMenuOpen(false);
+                  }}
+                  style={({ pressed }) => ({
+                    height: isMobile ? 32 : 28,
+                    paddingHorizontal: 8,
+                    borderRadius: 5,
+                    flexDirection: "row",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    backgroundColor: filters.hostId === null ? palette.active : pressed ? palette.hover : "transparent",
+                  })}
+                >
+                  <Text style={{ fontSize: 12.5, color: colors.foreground, fontWeight: filters.hostId === null ? "600" : "400" }}>全部主机</Text>
+                  {filters.hostId === null ? <Text style={{ fontSize: 12, color: colors.foreground }}>✓</Text> : null}
+                </Pressable>
+                {trackerHosts.map((h) => {
+                  const active = filters.hostId === h.hostId;
+                  return (
+                    <Pressable
+                      key={h.hostId}
+                      onPress={() => {
+                        setFilters((f) => ({ ...f, hostId: active ? null : h.hostId }));
+                        setFilterMenuOpen(false);
+                      }}
+                      style={({ pressed }) => ({
+                        height: isMobile ? 32 : 28,
+                        paddingHorizontal: 8,
+                        borderRadius: 5,
+                        flexDirection: "row",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        backgroundColor: active ? palette.active : pressed ? palette.hover : "transparent",
+                      })}
+                    >
+                      <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                        <LiveDot color={h.client ? colors.statusSuccess : palette.textMuted} size={5} />
+                        <Text style={{ fontSize: 12.5, color: colors.foreground, fontWeight: active ? "600" : "400" }}>{h.label}</Text>
+                      </View>
+                      {active ? <Text style={{ fontSize: 12, color: colors.foreground }}>✓</Text> : null}
+                    </Pressable>
+                  );
+                })}
+              </>
+            ) : null}
+
+            {availableLabels.length > 0 ? (
+              <>
+                <View style={{ height: hairline(), backgroundColor: palette.border, marginVertical: 4 }} />
+                <Text style={{ fontSize: 11, fontWeight: "600", color: palette.textMuted, paddingHorizontal: 8, paddingTop: 2, paddingBottom: 2 }}>
+                  标签
+                </Text>
+                <Pressable
+                  onPress={() => {
+                    setFilters((f) => ({ ...f, label: null }));
+                    setFilterMenuOpen(false);
+                  }}
+                  style={({ pressed }) => ({
+                    height: isMobile ? 32 : 28,
+                    paddingHorizontal: 8,
+                    borderRadius: 5,
+                    flexDirection: "row",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    backgroundColor: filters.label === null ? palette.active : pressed ? palette.hover : "transparent",
+                  })}
+                >
+                  <Text style={{ fontSize: 12.5, color: colors.foreground, fontWeight: filters.label === null ? "600" : "400" }}>全部标签</Text>
+                  {filters.label === null ? <Text style={{ fontSize: 12, color: colors.foreground }}>✓</Text> : null}
+                </Pressable>
+                {availableLabels.map((lbl) => {
+                  const active = filters.label === lbl;
+                  return (
+                    <Pressable
+                      key={lbl}
+                      onPress={() => {
+                        setFilters((f) => ({ ...f, label: active ? null : lbl }));
+                        setFilterMenuOpen(false);
+                      }}
+                      style={({ pressed }) => ({
+                        height: isMobile ? 32 : 28,
+                        paddingHorizontal: 8,
+                        borderRadius: 5,
+                        flexDirection: "row",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        backgroundColor: active ? palette.active : pressed ? palette.hover : "transparent",
+                      })}
+                    >
+                      <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                        <View style={{ width: 6, height: 6, borderRadius: 99, backgroundColor: labelDotColor(lbl, colors) }} />
+                        <Text style={{ fontSize: 12.5, color: colors.foreground, fontWeight: active ? "600" : "400" }}>#{lbl}</Text>
+                      </View>
+                      {active ? <Text style={{ fontSize: 12, color: colors.foreground }}>✓</Text> : null}
+                    </Pressable>
+                  );
+                })}
+              </>
+            ) : null}
+
+            {hasNonDefaultFilter ? (
+              <>
+                <View style={{ height: hairline(), backgroundColor: palette.border, marginVertical: 4 }} />
+                <Pressable
+                  onPress={() => {
+                    setScope("active");
+                    setFilters({ onlyAttention: false, hostId: null, label: null });
+                    setFilterMenuOpen(false);
+                  }}
+                  style={({ pressed }) => ({
+                    height: isMobile ? 32 : 28,
+                    paddingHorizontal: 8,
+                    borderRadius: 5,
+                    justifyContent: "center",
+                    backgroundColor: pressed ? palette.hover : "transparent",
+                  })}
+                >
+                  <Text style={{ fontSize: 12, color: colors.accent, fontWeight: "500" }}>重置全部筛选</Text>
+                </Pressable>
+              </>
+            ) : null}
+          </ScrollView>
+        </View>
       ) : null}
 
       {confirmBatchDelete && activeSelectedIds.length > 0 && !isMobile ? (
@@ -2294,174 +2404,6 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
         </View>
       ) : null}
 
-      {filterMenuOpen ? (
-        <View
-          style={{
-            marginHorizontal: isMobile ? 12 : 18,
-            marginTop: 8,
-            padding: 12,
-            borderRadius: 10,
-            backgroundColor: palette.surface,
-            borderWidth: hairline(),
-            borderColor: palette.borderStrong,
-            gap: 10,
-          }}
-        >
-          <View style={{ gap: 6 }}>
-            <Text style={{ fontSize: 11, fontWeight: "600", color: colors.foregroundMuted }}>显示范围</Text>
-            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
-              {(["active", "all", "archived"] as IssueScope[]).map((sc) => {
-                const active = scope === sc;
-                return (
-                  <Pressable
-                    key={sc}
-                    onPress={() => setScope(sc)}
-                    style={{
-                      height: isMobile ? 30 : 26,
-                      paddingHorizontal: 10,
-                      borderRadius: 6,
-                      justifyContent: "center",
-                      backgroundColor: active ? palette.accentSoft : palette.canvas,
-                      borderWidth: hairline(),
-                      borderColor: active ? palette.accentBorder : palette.border,
-                    }}
-                  >
-                    <Text style={{ fontSize: 12, color: active ? colors.accent : colors.foreground, fontWeight: active ? "600" : "400" }}>
-                      {SCOPE_LABELS[sc]}
-                    </Text>
-                  </Pressable>
-                );
-              })}
-            </View>
-          </View>
-
-          <View style={{ gap: 6 }}>
-            <Text style={{ fontSize: 11, fontWeight: "600", color: colors.foregroundMuted }}>待处理筛选</Text>
-            <View style={{ flexDirection: "row", gap: 6 }}>
-              <Pressable
-                onPress={() => setFilters((f) => ({ ...f, onlyAttention: !f.onlyAttention }))}
-                style={{
-                  height: isMobile ? 30 : 26,
-                  paddingHorizontal: 10,
-                  borderRadius: 6,
-                  flexDirection: "row",
-                  alignItems: "center",
-                  gap: 6,
-                  backgroundColor: filters.onlyAttention ? palette.dangerSoft : palette.canvas,
-                  borderWidth: hairline(),
-                  borderColor: filters.onlyAttention ? palette.dangerBorder : palette.border,
-                }}
-              >
-                <View style={{ width: 6, height: 6, borderRadius: 99, backgroundColor: colors.statusDanger }} />
-                <Text
-                  style={{
-                    fontSize: 12,
-                    color: filters.onlyAttention ? colors.statusDanger : colors.foreground,
-                    fontWeight: filters.onlyAttention ? "600" : "400",
-                  }}
-                >
-                  仅看待我处理
-                </Text>
-              </Pressable>
-            </View>
-          </View>
-
-          {trackerHosts.length > 1 ? (
-            <View style={{ gap: 6 }}>
-              <Text style={{ fontSize: 11, fontWeight: "600", color: colors.foregroundMuted }}>主机</Text>
-              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
-                <Pressable
-                  onPress={() => setFilters((f) => ({ ...f, hostId: null }))}
-                  style={{
-                    height: isMobile ? 30 : 26,
-                    paddingHorizontal: 10,
-                    borderRadius: 6,
-                    justifyContent: "center",
-                    backgroundColor: filters.hostId === null ? palette.accentSoft : palette.canvas,
-                    borderWidth: hairline(),
-                    borderColor: filters.hostId === null ? palette.accentBorder : palette.border,
-                  }}
-                >
-                  <Text style={{ fontSize: 12, color: filters.hostId === null ? colors.accent : colors.foreground }}>全部主机</Text>
-                </Pressable>
-                {trackerHosts.map((h) => {
-                  const active = filters.hostId === h.hostId;
-                  return (
-                    <Pressable
-                      key={h.hostId}
-                      onPress={() => setFilters((f) => ({ ...f, hostId: active ? null : h.hostId }))}
-                      style={{
-                        height: isMobile ? 30 : 26,
-                        paddingHorizontal: 10,
-                        borderRadius: 6,
-                        flexDirection: "row",
-                        alignItems: "center",
-                        gap: 5,
-                        backgroundColor: active ? palette.accentSoft : palette.canvas,
-                        borderWidth: hairline(),
-                        borderColor: active ? palette.accentBorder : palette.border,
-                      }}
-                    >
-                      <LiveDot color={h.client ? colors.statusSuccess : colors.foregroundMuted} size={5} />
-                      <Text style={{ fontSize: 12, color: active ? colors.accent : colors.foreground }}>{h.label}</Text>
-                    </Pressable>
-                  );
-                })}
-              </View>
-            </View>
-          ) : null}
-
-          {availableLabels.length > 0 ? (
-            <View style={{ gap: 6 }}>
-              <Text style={{ fontSize: 11, fontWeight: "600", color: colors.foregroundMuted }}>标签</Text>
-              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
-                {availableLabels.map((lbl) => {
-                  const active = filters.label === lbl;
-                  return (
-                    <Pressable
-                      key={lbl}
-                      onPress={() => setFilters((f) => ({ ...f, label: active ? null : lbl }))}
-                      style={{
-                        height: isMobile ? 29 : 25,
-                        paddingHorizontal: 9,
-                        borderRadius: 99,
-                        flexDirection: "row",
-                        alignItems: "center",
-                        gap: 5,
-                        backgroundColor: active ? palette.accentSoft : palette.canvas,
-                        borderWidth: hairline(),
-                        borderColor: active ? palette.accentBorder : palette.border,
-                      }}
-                    >
-                      <View style={{ width: 6, height: 6, borderRadius: 99, backgroundColor: labelDotColor(lbl, colors) }} />
-                      <Text style={{ fontSize: 11.5, color: active ? colors.accent : colors.foreground }}>{lbl}</Text>
-                    </Pressable>
-                  );
-                })}
-              </View>
-            </View>
-          ) : null}
-
-          <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", paddingTop: 2 }}>
-            {hasNonDefaultFilter ? (
-              <Pressable
-                onPress={() => {
-                  setScope("active");
-                  setFilters({ onlyAttention: false, hostId: null, label: null });
-                }}
-              >
-                <Text style={{ fontSize: 12, color: colors.accent }}>重置全部筛选</Text>
-              </Pressable>
-            ) : (
-              <View />
-            )}
-            <ActionBtn label="完成" size="xs" colors={colors} palette={palette} onPress={() => setFilterMenuOpen(false)} />
-          </View>
-        </View>
-      ) : null}
-
-      {renderCreateComposer()}
-
       {error ? (
         <View style={{ marginHorizontal: isMobile ? 12 : 18, marginTop: 8, padding: 10, borderRadius: 8, backgroundColor: palette.dangerSoft, borderWidth: hairline(), borderColor: palette.dangerBorder }}>
           <Text style={{ fontSize: 12, color: colors.statusDanger }}>{error}</Text>
@@ -2488,16 +2430,14 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
       <ScrollView style={{ flex: 1 }}>
         {issueGroups.length === 0 ? (
           <View style={{ paddingHorizontal: 24, paddingVertical: 56, alignItems: "center", gap: 10 }}>
-            <Icon name="ListTodo" size={28} color={colors.foregroundMuted} />
-            <Text style={{ fontSize: 14.5, fontWeight: "600", color: colors.foreground }}>暂无匹配的 Issue</Text>
-            <Text style={{ fontSize: 12.5, color: colors.foregroundMuted, textAlign: "center" }}>
-              {hasNonDefaultFilter ? "调整筛选条件或重置筛选后重试。" : "点击右上角 + New issue 创建第一个目标 Issue。"}
+            <Text style={{ fontSize: 13, color: palette.textMuted, textAlign: "center" }}>
+              {hasNonDefaultFilter ? "当前筛选条件下没有目标。重置筛选或点击右上角 + New issue 新建。" : "暂无目标。点击右上角 + New issue 新建。"}
             </Text>
             <View style={{ flexDirection: "row", gap: 8 }}>
               {hasNonDefaultFilter ? (
                 <ActionBtn
                   label="重置筛选"
-                  variant="primary"
+                  variant="outline"
                   colors={colors}
                   palette={palette}
                   onPress={() => {
@@ -2506,7 +2446,7 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
                   }}
                 />
               ) : null}
-              <ActionBtn label="+ New issue" colors={colors} palette={palette} onPress={() => setCreateComposerOpen(true)} />
+              <ActionBtn label="+ New issue" variant="outline" colors={colors} palette={palette} onPress={() => openNewIssueQuickAdd("todo")} />
             </View>
           </View>
         ) : (
@@ -2516,33 +2456,32 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
             const statusGroup = isArchivedGroup ? null : (group.id as GoalStatus);
 
             return (
-              <View key={group.id} style={{ marginTop: 6 }}>
+              <View key={group.id}>
                 <View
                   style={{
-                    height: isMobile ? 38 : 34,
+                    height: isMobile ? 38 : 36,
                     paddingLeft: isMobile ? 14 : 18,
                     paddingRight: isMobile ? 14 : 18,
                     flexDirection: "row",
                     alignItems: "center",
                     justifyContent: "space-between",
-                    backgroundColor: palette.surface,
-                    borderTopWidth: hairline(),
+                    backgroundColor: palette.groupBg,
                     borderBottomWidth: hairline(),
-                    borderColor: palette.border,
+                    borderBottomColor: palette.border,
                   }}
                 >
                   <Pressable
                     onPress={() => setCollapsedGroups((prev) => ({ ...prev, [group.id]: !isCollapsed }))}
                     style={{ flexDirection: "row", alignItems: "center", gap: 8, flex: 1 }}
                   >
-                    <Icon name={isCollapsed ? "ChevronRight" : "ChevronDown"} size={12.5} color={colors.foregroundMuted} />
+                    <Icon name={isCollapsed ? "ChevronRight" : "ChevronDown"} size={12.5} color={palette.textMuted} />
                     {statusGroup ? (
-                      <StatusRing status={statusGroup} size={13} colors={colors} />
+                      <StatusRing status={statusGroup} size={14} colors={colors} />
                     ) : (
-                      <Icon name="Archive" size={13} color={colors.foregroundMuted} />
+                      <Icon name="Archive" size={13} color={palette.textMuted} />
                     )}
                     <Text style={{ fontSize: 12.5, fontWeight: "600", color: colors.foreground }}>{group.label}</Text>
-                    <Text style={{ fontSize: 11.5, fontFamily: MONO_FONT, color: colors.foregroundMuted, opacity: 0.72 }}>
+                    <Text style={{ fontSize: 12, fontFamily: MONO_FONT, color: palette.textMuted }}>
                       {group.allInGroup.length}
                     </Text>
                   </Pressable>
@@ -2555,15 +2494,15 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
                       }}
                       accessibilityLabel={`在 ${group.label} 中快速新建`}
                       style={({ pressed }) => ({
-                        width: isMobile ? 30 : 24,
-                        height: isMobile ? 30 : 24,
-                        borderRadius: 5,
+                        width: isMobile ? 30 : 28,
+                        height: isMobile ? 30 : 28,
+                        borderRadius: 6,
                         alignItems: "center",
                         justifyContent: "center",
-                        backgroundColor: quickAddGroup === statusGroup || pressed ? palette.elevated : "transparent",
+                        backgroundColor: quickAddGroup === statusGroup ? palette.active : pressed ? palette.hover : "transparent",
                       })}
                     >
-                      <Icon name="Plus" size={13} color={quickAddGroup === statusGroup ? colors.accent : colors.foregroundMuted} />
+                      <Icon name="Plus" size={14} color={quickAddGroup === statusGroup ? colors.foreground : colors.foregroundMuted} />
                     </Pressable>
                   ) : null}
                 </View>
@@ -2576,92 +2515,96 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
                         paddingVertical: 10,
                         borderBottomWidth: hairline(),
                         borderBottomColor: palette.border,
-                        backgroundColor: palette.accentSoft,
+                        backgroundColor: palette.subtle,
                         gap: 8,
                       }}
                     >
                       <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-                        <StatusRing status={statusGroup} size={13} colors={colors} />
+                        <StatusRing status={statusGroup} size={14} colors={colors} />
                         <TextInput
                           autoFocus
                           value={quickTitle}
                           onChangeText={setQuickTitle}
                           onSubmitEditing={() => void handleSubmitQuickAdd(statusGroup)}
-                          placeholder={`在 ${group.label} 中新建 Issue（支持 #标签）`}
-                          placeholderTextColor={colors.foregroundMuted}
-                          style={{
-                            flex: 1,
-                            minHeight: 36,
-                            fontSize: 13.5,
-                            color: colors.foreground,
-                            paddingVertical: 6,
-                            paddingHorizontal: 10,
-                            borderRadius: 6,
-                            backgroundColor: palette.canvas,
-                            borderWidth: hairline(),
-                            borderColor: palette.borderStrong,
-                          }}
+                          placeholder="输入目标标题（可用 #标签，如：修复缓存 #bug），回车创建…"
+                          placeholderTextColor={palette.textMuted}
+                          style={[
+                            {
+                              flex: 1,
+                              minHeight: 34,
+                              fontSize: 13.5,
+                              color: colors.foreground,
+                              paddingVertical: 4,
+                              backgroundColor: "transparent",
+                            },
+                            borderlessInputStyle(),
+                          ]}
                         />
                       </View>
-                      <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 6 }}>
-                        <ActionBtn
-                          label="取消"
-                          variant="ghost"
-                          size="xs"
-                          colors={colors}
-                          palette={palette}
-                          onPress={() => {
-                            setQuickAddGroup(null);
-                            setQuickTitle("");
-                          }}
-                        />
-                        <ActionBtn
-                          label="添加"
-                          variant="primary"
-                          size="xs"
-                          disabled={busy || !parseQuickGoalInput(quickTitle).title}
-                          colors={colors}
-                          palette={palette}
-                          onPress={() => void handleSubmitQuickAdd(statusGroup)}
-                        />
+                      <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+                        <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                          {renderQuickAddHostChip()}
+                        </View>
+                        <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                          <ActionBtn
+                            label="取消"
+                            variant="ghost"
+                            size="xs"
+                            colors={colors}
+                            palette={palette}
+                            onPress={() => {
+                              setQuickAddGroup(null);
+                              setQuickTitle("");
+                            }}
+                          />
+                          <ActionBtn
+                            label="创建"
+                            variant="primary"
+                            size="xs"
+                            disabled={busy || !parseQuickGoalInput(quickTitle).title}
+                            colors={colors}
+                            palette={palette}
+                            onPress={() => void handleSubmitQuickAdd(statusGroup)}
+                          />
+                        </View>
                       </View>
                     </View>
                   ) : (
                     <View
                       style={{
+                        height: 40,
                         paddingLeft: 42,
                         paddingRight: 18,
-                        paddingVertical: 7,
                         borderBottomWidth: hairline(),
                         borderBottomColor: palette.border,
-                        backgroundColor: palette.accentSoft,
+                        backgroundColor: palette.subtle,
                         flexDirection: "row",
                         alignItems: "center",
                         gap: 8,
                       }}
                     >
-                      <StatusRing status={statusGroup} size={13} colors={colors} />
+                      <StatusRing status={statusGroup} size={14} colors={colors} />
                       <TextInput
                         autoFocus
                         value={quickTitle}
                         onChangeText={setQuickTitle}
                         onSubmitEditing={() => void handleSubmitQuickAdd(statusGroup)}
-                        placeholder={`在 ${group.label} 中新建 Issue（Enter 提交，支持 #标签）`}
-                        placeholderTextColor={colors.foregroundMuted}
-                        style={{
-                          flex: 1,
-                          fontSize: 13,
-                          color: colors.foreground,
-                          paddingVertical: 4,
-                          paddingHorizontal: 8,
-                          borderRadius: 5,
-                          backgroundColor: palette.canvas,
-                          borderWidth: hairline(),
-                          borderColor: palette.borderStrong,
-                        }}
+                        placeholder="输入目标标题（可用 #标签，如：修复缓存 #bug），回车创建…"
+                        placeholderTextColor={palette.textMuted}
+                        style={[
+                          {
+                            flex: 1,
+                            fontSize: 13,
+                            color: colors.foreground,
+                            paddingVertical: 4,
+                            backgroundColor: "transparent",
+                          },
+                          borderlessInputStyle(),
+                        ]}
                       />
+                      {renderQuickAddHostChip()}
                       <ActionBtn
-                        label="添加"
+                        label="创建"
                         variant="primary"
                         size="xs"
                         disabled={busy || !parseQuickGoalInput(quickTitle).title}

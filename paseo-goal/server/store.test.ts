@@ -24,6 +24,7 @@ describe("GoalStore", () => {
             title: "目标追踪雷达",
             description: "支持多层嵌套、跨 Host 会话与 Handoff 适配",
             status: "in_progress",
+            priority: 2,
             labels: ["紧急", "infra"],
             progress: 40,
             keyResults: [],
@@ -79,6 +80,7 @@ describe("GoalStore", () => {
       assert.equal(goals[0].id, "g1");
       assert.equal(goals[0].identifier, "G-1");
       assert.deepEqual(goals[0].labels, ["紧急", "infra"]);
+      assert.equal(goals[0].priority, 2);
       assert.equal(goals[0].dueAt, "2026-12-15");
       assert.equal(goals[0].sessions[0].serverId, "srv-mac");
       assert.equal(goals[0].activeMs, 60_000);

@@ -9,10 +9,12 @@ import * as health from "../shared/health.ts";
 import * as deadline from "../shared/deadline.ts";
 import * as computation from "../shared/computation.ts";
 import * as labels from "../shared/labels.ts";
+import * as priority from "../shared/priority.ts";
 import * as linearViewModel from "./linear-view-model.ts";
+import * as subIssueBinding from "./sub-issue-binding.ts";
 
 // Exercise the real component's handlers and effect dependencies without a native UI runtime.
-function mountDetail(description: string, options?: { compact?: boolean; autoOpenEdit?: boolean; liveSessions?: Record<string, LiveSession>; boundSessions?: Goal["sessions"]; onRefreshSessions?: () => void }) {
+function mountDetail(description: string, options?: { compact?: boolean; autoOpenEdit?: boolean; liveSessions?: Record<string, LiveSession>; boundSessions?: Goal["sessions"]; onRefreshSessions?: () => void; allGoals?: Goal[]; patchResult?: () => Promise<unknown> }) {
   const require = createRequire(import.meta.url);
   const slots: any[] = [];
   let cursor = 0;
@@ -47,16 +49,18 @@ function mountDetail(description: string, options?: { compact?: boolean; autoOpe
     const source = ts.transpileModule(readFileSync(new URL(name, import.meta.url), "utf8"), {
       compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX },
     }).outputText;
-    runInNewContext(source, { exports: module.exports, module, require: (id: string) => {
+    runInNewContext(source, { exports: module.exports, module, Error, require: (id: string) => {
       if (id === "react") return react;
       if (id === "react-native") return native;
-      if (id === "@getpaseo/plugin/client/ui") return { ...native, TextInput: "TextInput", Markdown: "Markdown", ScrollView: "ScrollView", useToast: () => ({}) };
+      if (id === "@getpaseo/plugin/client/ui") return { ...native, Icon: "Icon", TextInput: "TextInput", Markdown: "Markdown", ScrollView: "ScrollView", useToast: () => ({}) };
       if (id === "../shared/health") return health;
       if (id === "../shared/deadline") return deadline;
       if (id === "../shared/computation") return computation;
       if (id === "../shared/labels") return labels;
+      if (id === "../shared/priority") return priority;
       if (id === "./theme") return load("./theme.ts");
       if (id === "./linear-view-model") return linearViewModel;
+      if (id === "./sub-issue-binding") return subIssueBinding;
       if (id === "./web") {
         return {
           ShimmerText: "ShimmerText",
@@ -73,6 +77,7 @@ function mountDetail(description: string, options?: { compact?: boolean; autoOpe
   const { GoalDetail } = load("./goal-detail.tsx");
   let goal = goalSchema.parse({ id: "goal", title: "Goal", description, sessions: options?.boundSessions, createdAt: "2026-12-07T00:00:00Z", updatedAt: "2026-12-07T00:00:00Z" });
   const patches: any[] = [];
+  const createdChildren: Array<{ parentId: string; title: string }> = [];
   let nodes: any[] = [];
   function render() {
     for (let pass = 0; pass < 20; pass++) {
@@ -80,7 +85,8 @@ function mountDetail(description: string, options?: { compact?: boolean; autoOpe
       pending = [];
       changed = false;
       const nowMs = Date.parse("2026-12-07T00:00:00Z");
-      const tree = GoalDetail({ goal, allGoals: [goal], radar: health.evaluateGoalRadar([goal], options?.liveSessions ?? {}, nowMs), liveSessions: options?.liveSessions ?? {}, hosts: [], compact: options?.compact ?? false, nowMs, colors: {}, palette: {}, onPatchGoal: async (patch: unknown) => { patches.push(patch); }, onRefreshSessions: options?.onRefreshSessions });
+      const allGoals = [goal, ...(options?.allGoals ?? [])];
+      const tree = GoalDetail({ goal, allGoals, radar: health.evaluateGoalRadar(allGoals, options?.liveSessions ?? {}, nowMs), liveSessions: options?.liveSessions ?? {}, hosts: [], compact: options?.compact ?? false, nowMs, colors: { foregroundMuted: "#777777", statusDanger: "#ee0000" }, palette: {}, onPatchGoal: async (patch: unknown) => { patches.push(patch); return options?.patchResult?.(); }, onAddSubGoal: async (parentId: string, title: string) => { createdChildren.push({ parentId, title }); }, onRefreshSessions: options?.onRefreshSessions });
       nodes = [];
       function visit(node: any, insidePressable = false) {
         if (Array.isArray(node)) node.forEach((child) => visit(child, insidePressable));
@@ -107,7 +113,7 @@ function mountDetail(description: string, options?: { compact?: boolean; autoOpe
   };
   if (options?.autoOpenEdit !== false) openEdit();
   return {
-    render, find, patches, openEdit,
+    render, find, patches, createdChildren, openEdit,
     nodes: () => nodes,
     input: () => find("accessibilityLabel", "目标说明（Markdown）"),
     updateDescription(value: string) { goal = { ...goal, description: value }; render(); },
@@ -234,5 +240,89 @@ describe("goal description Markdown editing", () => {
     const idxHost = joined.indexOf("@MacBook-Pro");
     const idxMsg = joined.indexOf("请优先展示标题、分支名、主机和最新一次用户消息");
     assert.ok(idxTitle >= 0 && idxBranch > idxTitle && idxHost > idxBranch && idxMsg > idxHost, `Unexpected order: ${joined}`);
+  });
+});
+
+describe("binding existing sub-issues in details", () => {
+  const candidate = goalSchema.parse({ id: "candidate", identifier: "G-42", title: "Fix Inbox", createdAt: "2026-12-07T00:00:00Z", updatedAt: "2026-12-07T00:00:00Z" });
+
+  it("preserves creating a new child alongside existing-issue binding", () => {
+    const view = mountDetail("正文", { autoOpenEdit: false });
+    view.find("label", "Add sub-issues").onPress();
+    view.render();
+    view.find("placeholder", "输入子问题标题，回车添加…").onChangeText("New child");
+    view.render();
+    view.find("placeholder", "输入子问题标题，回车添加…").onSubmitEditing();
+    assert.deepEqual(view.createdChildren, [{ parentId: "goal", title: "New child" }]);
+  });
+
+  it("searches and binds an existing issue from an empty sub-issues section", async () => {
+    const view = mountDetail("正文", { autoOpenEdit: false, allGoals: [candidate] });
+    view.find("label", "绑定已有问题").onPress();
+    view.render();
+    view.find("accessibilityLabel", "搜索可绑定的子问题").onChangeText("G-42");
+    view.render();
+    view.find("accessibilityLabel", "绑定子问题 G-42 Fix Inbox").onPress();
+    view.render();
+    assert.equal(view.find("accessibilityLabel", "绑定子问题 G-42 Fix Inbox").disabled, true);
+    await new Promise((resolve) => setImmediate(resolve));
+    view.render();
+    assert.equal(view.patches.length, 1);
+    assert.equal(view.patches[0].id, "candidate");
+    assert.equal(view.patches[0].parentId, "goal");
+    assert.equal(view.nodes().some((node) => node.props.accessibilityLabel === "搜索可绑定的子问题"), false);
+  });
+
+  it("keeps the picker open and reports a rejected save", async () => {
+    const view = mountDetail("正文", { autoOpenEdit: false, allGoals: [candidate], patchResult: async () => false });
+    view.find("label", "绑定已有问题").onPress();
+    view.render();
+    view.find("accessibilityLabel", "绑定子问题 G-42 Fix Inbox").onPress();
+    await new Promise((resolve) => setImmediate(resolve));
+    view.render();
+    assert.equal(view.find("accessibilityRole", "alert").children, "绑定失败，请重试");
+    assert.equal(view.find("accessibilityLabel", "绑定子问题 G-42 Fix Inbox").disabled, false);
+  });
+
+  it("reports thrown save errors without an unhandled rejection", async () => {
+    const view = mountDetail("正文", { autoOpenEdit: false, allGoals: [candidate], patchResult: async () => { throw new Error("Host unavailable"); } });
+    view.find("label", "绑定已有问题").onPress();
+    view.render();
+    view.find("accessibilityLabel", "绑定子问题 G-42 Fix Inbox").onPress();
+    await new Promise((resolve) => setImmediate(resolve));
+    view.render();
+    assert.match(view.find("accessibilityRole", "alert").children, /Host unavailable/);
+  });
+});
+
+describe("issue priority in details", () => {
+  it("renders each priority SVG with the theme's muted color through the SDK icon prop", () => {
+    const view = mountDetail("正文", { autoOpenEdit: false });
+    view.find("accessibilityLabel", "设置优先级").onPress();
+    view.render();
+    for (const { icon } of priority.ISSUE_PRIORITIES) {
+      const rendered = view.nodes().filter((node) => node.type === "Icon" && node.props.icon === icon);
+      assert.ok(rendered.length > 0);
+      assert.ok(rendered.every((node) => node.props.color === "#777777" && node.props.name === undefined));
+    }
+  });
+
+  it("sets a priority through the properties picker", async () => {
+    const view = mountDetail("正文", { autoOpenEdit: false });
+    view.find("accessibilityLabel", "设置优先级").onPress();
+    view.render();
+    await view.find("accessibilityLabel", "优先级：高").onPress();
+    view.render();
+    assert.equal(view.patches[0].id, "goal");
+    assert.equal(view.patches[0].priority, 2);
+    assert.equal(view.nodes().some((node) => node.props.accessibilityLabel === "优先级：高"), false);
+  });
+
+  it("opens the same picker from the compact quick properties pill", () => {
+    const view = mountDetail("正文", { autoOpenEdit: false, compact: true });
+    view.find("accessibilityLabel", "快捷设置优先级").onPress();
+    view.render();
+    view.find("accessibilityLabel", "优先级：紧急");
+    view.find("accessibilityLabel", "优先级：未设置");
   });
 });

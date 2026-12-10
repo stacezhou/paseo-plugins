@@ -8,6 +8,7 @@ import type { Goal, GoalCommentEntry, GoalTimelineListOutput } from "../shared/c
 import { goalSchema } from "../shared/contracts.ts";
 import * as deadline from "../shared/deadline.ts";
 import * as computation from "../shared/computation.ts";
+import * as priority from "../shared/priority.ts";
 import * as linearViewModel from "./linear-view-model.ts";
 import type { LiveInboxItem } from "./linear-view-model.ts";
 
@@ -58,6 +59,7 @@ async function mountTimeline(options?: {
         if (id === "@getpaseo/plugin/client/ui") return { ...native, Icon: "Icon", Markdown: "Markdown", TextInput: "TextInput" };
         if (id === "../shared/deadline") return deadline;
         if (id === "../shared/computation") return computation;
+        if (id === "../shared/priority") return priority;
         if (id === "./linear-view-model") return linearViewModel;
         if (id === "./theme") return load("./theme.ts");
         if (id === "./web") return { borderlessInputStyle: () => ({}) };

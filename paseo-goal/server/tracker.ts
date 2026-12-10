@@ -40,6 +40,7 @@ import type {
 import { goalPatchSchema, keyResultSchema, keyResultsInputSchema } from "../shared/contracts.ts";
 import { deadlineEndMs, isValidDeadline } from "../shared/deadline.ts";
 import { diffLabels, normalizeLabels } from "../shared/labels.ts";
+import { ISSUE_PRIORITIES } from "../shared/priority.ts";
 import {
   boundSessionKey,
   evaluateGoalRadar,
@@ -1014,6 +1015,7 @@ export class GoalTrackerEngine {
     const snap = await this.enqueueWrite(async () => {
       // Validate deadlines, labels, and KRs before touching the live in-memory goal.
       const dueAt = goalPatchSchema.shape.dueAt.parse(input.dueAt);
+      const priority = goalPatchSchema.shape.priority.parse(input.priority);
       const labels = input.labels === undefined ? undefined : normalizeLabels(input.labels);
       const nowIso = this.now().toISOString();
       const todayYmd = toDateOnlyString(this.now());
@@ -1030,6 +1032,7 @@ export class GoalTrackerEngine {
               title: input.title,
               description: input.description,
               status: input.status,
+              priority,
               labels,
               progress: input.progress,
               keyResults: input.keyResults,
@@ -1070,6 +1073,7 @@ export class GoalTrackerEngine {
         title: input.title.trim(),
         description: input.description ?? "",
         status,
+        priority: priority ?? 0,
         labels: labels ?? [],
         progress,
         keyResults: normalizeKeyResults(input.keyResults ?? [], [], nowIso),
@@ -1130,6 +1134,7 @@ export class GoalTrackerEngine {
     let enteredReview = false;
     const activities: GoalActivityEntry[] = [];
     const dueAt = goalPatchSchema.shape.dueAt.parse(patch.dueAt);
+    const priority = goalPatchSchema.shape.priority.parse(patch.priority);
     const nextLabels = patch.labels === undefined ? undefined : normalizeLabels(patch.labels);
     const prevKeyResults = target.keyResults;
     const keyResults = patch.keyResults === undefined
@@ -1143,6 +1148,10 @@ export class GoalTrackerEngine {
 
     if (patch.title !== undefined && patch.title.trim()) target.title = patch.title.trim();
     if (patch.description !== undefined) target.description = patch.description;
+    if (priority !== undefined && priority !== target.priority) {
+      activities.push(this.makeActivity(target.id, { type: "priority_changed", from: target.priority, to: priority }, actor, nowIso));
+      target.priority = priority;
+    }
     if (nextLabels !== undefined) {
       const { added, removed } = diffLabels(target.labels, nextLabels);
       target.labels = nextLabels;
@@ -3497,12 +3506,13 @@ export class GoalTrackerEngine {
                 ? ` [${g.sessions.length} bound]`
                 : "";
         const idPrefix = g.identifier ? `${g.identifier} ` : "";
+        const priorityTag = ` priority:${g.priority}(${ISSUE_PRIORITIES[g.priority].label})`;
         const labelTag = g.labels.length > 0 ? ` labels:[${g.labels.map((l) => `#${l}`).join(",")}]` : "";
         const commentTag = g.commentCount > 0 ? ` comments:${g.commentCount}` : "";
         const dueTag = g.dueAt ? ` due:${g.dueAt}(${h.dueLabel})` : "";
         const depTag = g.dependencies.length > 0 ? ` deps:[${g.dependencies.join(",")}]` : "";
         lines.push(
-          `${indent}- [${g.status} | ${h.verdictText} | ${h.progress}%] ${idPrefix}${g.title} (id: ${g.id})${labelTag}${commentTag}${sessTag}${dueTag}${depTag} active:${formatDuration(h.subtreeActiveMs)}`,
+          `${indent}- [${g.status} | ${h.verdictText} | ${h.progress}%] ${idPrefix}${g.title} (id: ${g.id})${priorityTag}${labelTag}${commentTag}${sessTag}${dueTag}${depTag} active:${formatDuration(h.subtreeActiveMs)}`,
         );
         for (const result of formatKeyResults(g)) lines.push(`${indent}  ${result}`);
         for (const task of g.tasks) {

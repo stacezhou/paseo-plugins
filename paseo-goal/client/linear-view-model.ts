@@ -15,13 +15,16 @@ import {
   isSessionErrorDismissed,
   type GoalHealth,
 } from "../shared/health.ts";
+import { ISSUE_PRIORITIES } from "../shared/priority.ts";
+import { compareIssues, matchesIssueDisplay, matchesIssueProperties, type IssueViewOptions, type PropertyFilters } from "./issue-view-options.ts";
+import type { DefaultIssueView } from "../shared/settings.ts";
 
 export const LINEAR_STATUS_ORDER: readonly GoalStatus[] = ["in_review", "in_progress", "todo", "done"];
 
 export type AttentionKind = CommentAttentionKind | "session_error";
 export type IssueScope = "active" | "all" | "archived";
 
-export interface IssueFilters {
+export interface IssueFilters extends PropertyFilters {
   onlyAttention: boolean;
   hostId: string | null;
   label: string | null;
@@ -72,7 +75,8 @@ export interface ResolvedSessionItem {
 }
 
 export interface IssueGroup {
-  id: GoalStatus | "archived";
+  id: string;
+  status?: GoalStatus;
   label: string;
   items: Goal[];
   allInGroup: Goal[];
@@ -435,6 +439,9 @@ export function computeIssueGroups(
   openGoalIds: ReadonlySet<string>,
   quickAddGroup: GoalStatus | null,
   getHostId: (goal: Goal) => string = defaultHostIdOfGoal,
+  options?: IssueViewOptions,
+  liveSessions: Readonly<Record<string, LiveSession>> = {},
+  nowMs = Date.now(),
 ): IssueGroup[] {
   const labelKey = filters.label?.trim().toLowerCase() ?? null;
   const visible = goals.filter((g) => {
@@ -448,22 +455,39 @@ export function computeIssueGroups(
     if (filters.onlyAttention && !openGoalIds.has(g.id)) return false;
     if (filters.hostId && getHostId(g) !== filters.hostId) return false;
     if (labelKey && !(g.labels ?? []).some((l) => l.toLowerCase() === labelKey)) return false;
+    if (!matchesIssueProperties(g, filters, liveSessions, nowMs)) return false;
+    if (options && !matchesIssueDisplay(g, options, nowMs)) return false;
     return true;
   });
+  if (options) visible.sort((a, b) => compareIssues(a, b, options));
+
+  const makeGroup = (id: string, label: string, items: Goal[], status?: GoalStatus): IssueGroup => {
+    const ids = new Set(items.map((g) => g.id));
+    return { id, label, status, items: items.filter((g) => !g.parentId || !ids.has(g.parentId)), allInGroup: items };
+  };
 
   if (scope === "archived") {
     return visible.length === 0
       ? []
-      : [{ id: "archived", label: "已归档", items: visible, allInGroup: visible }];
+      : [makeGroup("archived", "已归档", visible)];
+  }
+
+  if (options?.grouping === "none") {
+    return visible.length || quickAddGroup ? [makeGroup("ungrouped", "Issues", visible, quickAddGroup ?? "todo")] : [];
+  }
+  if (options?.grouping === "priority") {
+    const groups = [...ISSUE_PRIORITIES].sort((a, b) => (a.value || 5) - (b.value || 5))
+      .map((priority) => makeGroup(`priority-${priority.value}`, priority.label, visible.filter((g) => g.priority === priority.value)))
+      .filter((group) => group.items.length);
+    if (quickAddGroup) groups.unshift(makeGroup("quick-add", "新建 Issue", [], quickAddGroup));
+    return groups;
   }
 
   return LINEAR_STATUS_ORDER
     .filter((st) => scope === "all" || st !== "done")
     .map((st) => {
       const inStatus = visible.filter((g) => g.status === st);
-      const idSet = new Set(inStatus.map((g) => g.id));
-      const roots = inStatus.filter((g) => !g.parentId || !idSet.has(g.parentId));
-      return { id: st, label: STATUS_GROUP_LABEL[st], items: roots, allInGroup: inStatus };
+      return makeGroup(st, STATUS_GROUP_LABEL[st], inStatus, st);
     })
     .filter((grp) => grp.items.length > 0 || quickAddGroup === grp.id);
 }
@@ -475,16 +499,46 @@ export function getDisplayedIssueIds(
   const ids: string[] = [];
   for (const grp of groups) {
     if (collapsedGroups[grp.id]) continue;
-    for (const root of grp.items) {
-      ids.push(root.id);
-      if (grp.id !== "archived") {
-        for (const child of grp.allInGroup) {
-          if (child.parentId === root.id) ids.push(child.id);
-        }
-      }
-    }
+    ids.push(...flattenIssueGroup(grp).map(({ goal }) => goal.id));
   }
   return ids;
+}
+
+/** Render and range-select the same full hierarchy, including grandchildren. */
+export function flattenIssueGroup(group: IssueGroup): { goal: Goal; depth: number }[] {
+  const result: { goal: Goal; depth: number }[] = [];
+  const seen = new Set<string>();
+  const visit = (goal: Goal, depth: number) => {
+    if (seen.has(goal.id)) return;
+    seen.add(goal.id);
+    result.push({ goal, depth });
+    for (const child of group.allInGroup) if (child.parentId === goal.id) visit(child, depth + 1);
+  };
+  for (const goal of group.items) visit(goal, 0);
+  return result;
+}
+
+export function filterInboxItems(
+  items: readonly InboxItem[], filters: IssueFilters, options: IssueViewOptions,
+  liveSessions: Readonly<Record<string, LiveSession>>, nowMs = Date.now(),
+  getHostId: (goal: Goal) => string = defaultHostIdOfGoal,
+): InboxItem[] {
+  const label = filters.label?.trim().toLowerCase();
+  const filtered = items.filter(({ goal }) =>
+    (!filters.hostId || getHostId(goal) === filters.hostId) &&
+    (!label || goal.labels.some((value) => value.toLowerCase() === label)) &&
+    matchesIssueProperties(goal, filters, liveSessions, nowMs) && matchesIssueDisplay(goal, options, nowMs));
+  if (options.ordering === "attention") return options.reversed ? filtered.reverse() : filtered;
+  return filtered.sort((a, b) => compareIssues(a.goal, b.goal, options));
+}
+
+export function groupInboxItems(items: readonly InboxItem[], grouping: IssueViewOptions["grouping"]): { id: string; label: string; items: InboxItem[] }[] {
+  if (grouping === "none") return [{ id: "all", label: "", items: [...items] }];
+  const groups = grouping === "status"
+    ? LINEAR_STATUS_ORDER.map((status) => ({ id: status, label: STATUS_GROUP_LABEL[status], items: items.filter((item) => item.goal.status === status) }))
+    : [...ISSUE_PRIORITIES].sort((a, b) => (a.value || 5) - (b.value || 5))
+        .map((priority) => ({ id: `priority-${priority.value}`, label: priority.label, items: items.filter((item) => item.goal.priority === priority.value) }));
+  return groups.filter((group) => group.items.length);
 }
 
 export function filterBindableSessions(
@@ -521,8 +575,10 @@ export function filterBindableSessions(
 export function resolveInitialView(
   inboxCount: number,
   hasInitialGoalParam = false,
+  preference: DefaultIssueView = "inbox_if_nonempty",
 ): "inbox" | "issues" {
   if (hasInitialGoalParam) return "issues";
+  if (preference === "inbox" || preference === "issues") return preference;
   return inboxCount > 0 ? "inbox" : "issues";
 }
 

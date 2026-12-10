@@ -13,6 +13,7 @@ import type {
 } from "../shared/contracts";
 import { formatDeadlineAt } from "../shared/deadline";
 import { COMPUTATION_STATUS_LABEL } from "../shared/computation";
+import { ISSUE_PRIORITIES } from "../shared/priority";
 import { stripMarkdownPreview, type AttentionKind, type LiveInboxItem } from "./linear-view-model";
 import { ActionBtn, MONO_FONT, ProviderBadge } from "./primitives";
 import { formatShortRelativeTime, hairline, STATUS_META, type Colors, type GoalPalette } from "./theme";
@@ -53,6 +54,8 @@ export function formatActivitySummary(event: GoalActivityEvent): string {
       return event.origin === "handoff" ? "由父会话 Handoff 自动创建了该目标" : "创建了该目标";
     case "status_changed":
       return `将状态从「${STATUS_META[event.from].label}」改为「${STATUS_META[event.to].label}」`;
+    case "priority_changed":
+      return `将优先级从「${ISSUE_PRIORITIES[event.from].label}」改为「${ISSUE_PRIORITIES[event.to].label}」`;
     case "labels_changed": {
       const parts: string[] = [];
       if (event.added.length > 0) parts.push(`添加标签 ${event.added.map((l) => `#${l}`).join(" ")}`);

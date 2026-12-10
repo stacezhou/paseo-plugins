@@ -13,6 +13,7 @@ import type {
 } from "../shared/contracts";
 import { normalizeLabels } from "../shared/labels";
 import { NATIVE_HEARTBEAT_OUTCOME_LABEL } from "../shared/native-heartbeat.ts";
+import { ISSUE_PRIORITIES } from "../shared/priority";
 import {
   formatClock,
   getAncestors,
@@ -42,6 +43,7 @@ import {
   type GoalPalette,
 } from "./theme";
 import { borderlessInputStyle } from "./web";
+import { findBindableSubIssues } from "./sub-issue-binding";
 
 export interface GoalDetailProps {
   goal: Goal;
@@ -179,13 +181,17 @@ export function GoalDetail({
   const [localPropsOpen, setLocalPropsOpen] = useState(false);
 
   // Inline pickers & menus
-  type PanelKind = "none" | "more" | "status" | "due" | "labels" | "dispatch" | "session" | "parent" | "dep" | "recovery" | "delete";
+  type PanelKind = "none" | "more" | "status" | "priority" | "due" | "labels" | "dispatch" | "session" | "parent" | "dep" | "recovery" | "delete";
   const [activePanel, setActivePanel] = useState<PanelKind>("none");
   const [customDue, setCustomDue] = useState(formatDeadlineInput(goal.dueAt));
   const [sessionSearch, setSessionSearch] = useState("");
   const [labelDraft, setLabelDraft] = useState("");
   const [addingSub, setAddingSub] = useState(false);
   const [subTitle, setSubTitle] = useState("");
+  const [bindingSub, setBindingSub] = useState(false);
+  const [subSearch, setSubSearch] = useState("");
+  const [subBindingBusy, setSubBindingBusy] = useState(false);
+  const [subBindingError, setSubBindingError] = useState<string | null>(null);
   const [moreExpanded, setMoreExpanded] = useState(false);
 
   useEffect(() => {
@@ -200,6 +206,9 @@ export function GoalDetail({
     setLabelDraft("");
     setAddingSub(false);
     setSubTitle("");
+    setBindingSub(false);
+    setSubSearch("");
+    setSubBindingError(null);
     setLocalPropsOpen(false);
     setMoreExpanded(goal.keyResults.length > 0 || goal.dependencies.length > 0);
   }, [goal.id]);
@@ -313,6 +322,30 @@ export function GoalDetail({
     [allGoals, goal.id, goal.dependencies],
   );
 
+  const bindableSubIssues = useMemo(
+    () => findBindableSubIssues(allGoals, goal, subSearch),
+    [allGoals, goal, subSearch],
+  );
+
+  const bindSubIssue = async (candidate: Goal) => {
+    if (busy || subBindingBusy) return;
+    setSubBindingBusy(true);
+    setSubBindingError(null);
+    try {
+      const result = await onPatchGoal({ id: candidate.id, parentId: goal.id });
+      if (result === false) {
+        setSubBindingError("绑定失败，请重试");
+        return;
+      }
+      setBindingSub(false);
+      setSubSearch("");
+    } catch (err) {
+      setSubBindingError(err instanceof Error ? err.message : "绑定失败，请重试");
+    } finally {
+      setSubBindingBusy(false);
+    }
+  };
+
   const availableSessions = useMemo(
     () => filterBindableSessions(liveSessions, getEffectiveBoundSessions(goal, liveSessions), sessionSearch),
     [liveSessions, goal, sessionSearch],
@@ -354,6 +387,7 @@ export function GoalDetail({
   const togglePropsVisibility = onToggleProps ?? (compact ? () => setLocalPropsOpen((v) => !v) : undefined);
   const hasInlinePropPanelOpen =
     activePanel === "status" ||
+    activePanel === "priority" ||
     activePanel === "due" ||
     activePanel === "labels" ||
     activePanel === "dispatch" ||
@@ -370,6 +404,8 @@ export function GoalDetail({
     }
     togglePropsVisibility?.();
   };
+
+  const priority = ISSUE_PRIORITIES.find((item) => item.value === goal.priority) ?? ISSUE_PRIORITIES[0];
 
   const renderSidebar = () => (
     <View style={{ gap: 20 }}>
@@ -426,6 +462,43 @@ export function GoalDetail({
                 </Pressable>
               );
             })}
+          </View>
+        ) : null}
+
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel="设置优先级"
+          disabled={busy || Boolean(goal.archivedAt)}
+          onPress={() => togglePanel("priority")}
+          style={({ pressed }) => ({ minHeight: compact ? 36 : 30, paddingHorizontal: compact ? 10 : 8, marginHorizontal: compact ? 0 : -8, borderRadius: 6, flexDirection: "row", alignItems: "center", gap: 9, backgroundColor: activePanel === "priority" ? palette.elevated : pressed ? palette.hover : "transparent" })}
+        >
+          <Icon icon={priority.icon} size={14} color={colors.foregroundMuted} />
+          <Text style={{ fontSize: 13, color: colors.foreground }}>优先级 · {priority.label}</Text>
+        </Pressable>
+        {activePanel === "priority" ? (
+          <View style={{ padding: 6, borderRadius: 8, backgroundColor: palette.surface, borderWidth: hairline(), borderColor: palette.borderStrong, gap: 3 }}>
+            {ISSUE_PRIORITIES.map((item) => (
+              <Pressable
+                key={item.value}
+                accessibilityRole="button"
+                accessibilityLabel={`优先级：${item.label}`}
+                accessibilityState={{ selected: goal.priority === item.value }}
+                disabled={busy || Boolean(goal.archivedAt)}
+                onPress={async () => {
+                  try {
+                    const result = await onPatchGoal({ id: goal.id, priority: item.value });
+                    if (result !== false) setActivePanel("none");
+                  } catch (err) {
+                    toast.error(err instanceof Error ? err.message : "设置优先级失败");
+                  }
+                }}
+                style={{ minHeight: compact ? 36 : 30, paddingHorizontal: 8, borderRadius: 5, flexDirection: "row", alignItems: "center", gap: 8, backgroundColor: goal.priority === item.value ? palette.active : "transparent" }}
+              >
+                <Icon icon={item.icon} size={14} color={colors.foregroundMuted} />
+                <Text style={{ flex: 1, fontSize: 12.5, color: colors.foreground }}>{item.label}</Text>
+                {goal.priority === item.value ? <Icon name="Check" size={12} color={colors.accent} /> : null}
+              </Pressable>
+            ))}
           </View>
         ) : null}
 
@@ -1248,6 +1321,17 @@ export function GoalDetail({
             </Pressable>
 
             <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="快捷设置优先级"
+              disabled={busy || Boolean(goal.archivedAt)}
+              onPress={() => togglePanel("priority")}
+              style={{ height: 30, paddingHorizontal: 9, borderRadius: 7, backgroundColor: activePanel === "priority" ? palette.accentSoft : palette.canvas, borderWidth: hairline(), borderColor: activePanel === "priority" ? palette.accentBorder : palette.borderStrong, flexDirection: "row", alignItems: "center", gap: 6 }}
+            >
+              <Icon icon={priority.icon} size={13} color={colors.foregroundMuted} />
+              <Text style={{ fontSize: 12, color: colors.foreground }}>{priority.value ? priority.label : "优先级"}</Text>
+            </Pressable>
+
+            <Pressable
               disabled={busy || Boolean(goal.archivedAt)}
               onPress={() => togglePanel("due")}
               style={{
@@ -1439,7 +1523,7 @@ export function GoalDetail({
       )}
 
       {/* Sub-issues */}
-      {children.length > 0 || addingSub ? (
+      {children.length > 0 || addingSub || bindingSub ? (
         <View style={{ gap: 4 }}>
           <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
             <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
@@ -1450,22 +1534,10 @@ export function GoalDetail({
               </View>
             </View>
             {!goal.archivedAt ? (
-              <Pressable
-                onPress={() => setAddingSub(true)}
-                accessibilityLabel="添加子问题"
-                style={({ pressed }) => ({
-                  width: 28,
-                  height: 28,
-                  borderRadius: 999,
-                  borderWidth: hairline(),
-                  borderColor: palette.border,
-                  alignItems: "center",
-                  justifyContent: "center",
-                  backgroundColor: pressed ? palette.hover : "transparent",
-                })}
-              >
-                <Icon name="Plus" size={13} color={colors.foregroundMuted} />
-              </Pressable>
+              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 4, justifyContent: "flex-end" }}>
+                <ActionBtn label="新建" icon="Plus" size="xs" variant="ghost" disabled={busy || subBindingBusy} colors={colors} palette={palette} onPress={() => { setAddingSub(true); setBindingSub(false); }} />
+                <ActionBtn label="绑定已有问题" icon="Link" size="xs" variant="ghost" disabled={busy || subBindingBusy} colors={colors} palette={palette} onPress={() => { setBindingSub(true); setAddingSub(false); setSubBindingError(null); }} />
+              </View>
             ) : null}
           </View>
 
@@ -1513,6 +1585,52 @@ export function GoalDetail({
             );
           })}
 
+          {bindingSub ? (
+            <View style={{ gap: 6, padding: 8, borderRadius: 8, backgroundColor: palette.subtle, borderWidth: hairline(), borderColor: palette.border }}>
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                <TextInput
+                  value={subSearch}
+                  onChangeText={setSubSearch}
+                  accessibilityLabel="搜索可绑定的子问题"
+                  placeholder="按编号或标题搜索 Issue…"
+                  placeholderTextColor={colors.foregroundMuted}
+                  editable={!subBindingBusy}
+                  autoFocus
+                  style={[{ flex: 1, minWidth: 0, height: 34, fontSize: 13, color: colors.foreground, paddingHorizontal: 8 }, borderlessInputStyle()]}
+                />
+                <ActionBtn label="取消绑定" size="xs" variant="ghost" disabled={subBindingBusy} colors={colors} palette={palette} onPress={() => { setBindingSub(false); setSubSearch(""); setSubBindingError(null); }} />
+              </View>
+              <ScrollView style={{ maxHeight: 240 }}>
+                {bindableSubIssues.length === 0 ? (
+                  <Text style={{ fontSize: 12, padding: 8, color: colors.foregroundMuted }}>没有可绑定的 Issue</Text>
+                ) : bindableSubIssues.map((candidate) => {
+                  const previousParent = candidate.parentId ? allGoals.find((item) => item.id === candidate.parentId) : null;
+                  return (
+                    <Pressable
+                      key={candidate.id}
+                      accessibilityRole="button"
+                      accessibilityLabel={`绑定子问题 ${candidate.identifier || ""} ${candidate.title}`.trim()}
+                      disabled={busy || subBindingBusy}
+                      onPress={() => void bindSubIssue(candidate)}
+                      style={({ pressed }) => ({ padding: 8, borderRadius: 6, gap: 4, opacity: busy || subBindingBusy ? 0.5 : 1, backgroundColor: pressed ? palette.hover : "transparent" })}
+                    >
+                      <View style={{ flexDirection: "row", alignItems: "center", gap: 7 }}>
+                        <StatusRing status={candidate.status} size={13} colors={colors} />
+                        <Text numberOfLines={1} style={{ flex: 1, fontSize: 12.5, color: colors.foreground }}>{candidate.identifier ? `${candidate.identifier} ` : ""}{candidate.title}</Text>
+                        <Icon name="Plus" size={12} color={colors.accent} />
+                      </View>
+                      {candidate.parentId ? (
+                        <Text numberOfLines={2} style={{ fontSize: 11, color: colors.foregroundMuted }}>将从「{previousParent?.title || "原父问题"}」移入当前问题</Text>
+                      ) : null}
+                    </Pressable>
+                  );
+                })}
+              </ScrollView>
+              {subBindingBusy ? <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>正在绑定…</Text> : null}
+              {subBindingError ? <Text accessibilityRole="alert" style={{ fontSize: 12, color: colors.statusDanger }}>{subBindingError}</Text> : null}
+            </View>
+          ) : null}
+
           {addingSub ? (
             <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6, paddingTop: 4 }}>
               <TextInput
@@ -1543,8 +1661,9 @@ export function GoalDetail({
           ) : null}
         </View>
       ) : !goal.archivedAt ? (
-        <View style={{ alignItems: "flex-start" }}>
+        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
           <ActionBtn label="Add sub-issues" icon="Plus" size="xs" variant="ghost" colors={colors} palette={palette} onPress={() => setAddingSub(true)} />
+          <ActionBtn label="绑定已有问题" icon="Link" size="xs" variant="ghost" disabled={busy || subBindingBusy} colors={colors} palette={palette} onPress={() => { setBindingSub(true); setSubBindingError(null); }} />
         </View>
       ) : null}
 

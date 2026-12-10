@@ -64,7 +64,7 @@ describe("GoalTrackerEngine + Health Radar + Cross-Host Handoff + Recovery", () 
     }
   });
 
-  it("assigns monotonic short identifiers (G-1, G-2, ...) and persists labels without built-in priority", async () => {
+  it("assigns monotonic short identifiers (G-1, G-2, ...) and persists custom labels", async () => {
     const store = new MemoryGoalStore();
     const tracker = new GoalTrackerEngine({ store });
     await tracker.initialize();

@@ -17,6 +17,7 @@ import { fleetScreen } from "./client/fleet-screen";
 import { connectFleetTracker } from "./client/fleet-connection";
 import { ComposerIssueField, NewWorkspaceIssueField } from "./client/issue-combobox";
 import { IssueComposerPill } from "./client/composer-pill";
+import { GoalSettingsScreen } from "./client/settings-screen";
 
 function CountTag({ count, color, bg }: { count: number; color: string; bg: string }) {
   if (count <= 0) return null;
@@ -67,6 +68,12 @@ function GoalsSidebarItem({ currentScreen, openScreen, theme }: PluginSidebarIte
 
 export default function contribute(client: PluginClientContext) {
   const disconnectTracker = connectFleetTracker(client, fleetStore, setTrackerSnapshot);
+  const removeSettings = client.addSettingsScreen({
+    id: "issue-display",
+    title: "Issue 视图",
+    icon: "SlidersHorizontal",
+    Component: GoalSettingsScreen,
+  });
 
   const BoundAgentPanel = (props: PluginAgentPanelProps) => (
     <AgentGoalPanel
@@ -114,6 +121,7 @@ export default function contribute(client: PluginClientContext) {
     removeBadge();
     removeAgentPanel();
     removeFleetScreen();
+    removeSettings();
     clearTrackerSnapshot();
   };
 }

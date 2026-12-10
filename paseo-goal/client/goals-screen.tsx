@@ -1,20 +1,25 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Platform, Pressable, Text, useWindowDimensions, View, type ViewStyle } from "react-native";
-import type { PluginScreenProps } from "@getpaseo/plugin/client";
+import { useSettings, type PluginScreenProps } from "@getpaseo/plugin/client";
 import { copyText, Icon, Loading, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import type { Goal, GoalStatus, LiveSession } from "../shared/contracts";
 import { evaluateGoalRadar, formatDueShort, getChildren, type GoalHealth } from "../shared/health";
+import { goalSettings } from "../shared/settings";
+import { ISSUE_PRIORITIES } from "../shared/priority";
+import { IssueViewControls, hasIssueFilters } from "./issue-view-controls";
+import { DEFAULT_ISSUE_VIEW, DEFAULT_INBOX_VIEW, type IssueViewOptions } from "./issue-view-options";
 import { parseQuickGoalInput } from "../shared/labels";
 import { goalKey, goalOwner } from "./fleet-store";
 import { useFleetGoalTracker } from "./fleet-tracker";
 import { GoalDetail } from "./goal-detail";
-import { resolveGoalDrop, type GoalDropResult } from "./goal-drag";
-import { GoalDragTarget } from "./goal-drag-target";
 import { useLiveClock } from "./goal-store";
 import {
   buildInboxItems,
   computeIssueGroups,
   computeRangeSelection,
+  filterInboxItems,
+  flattenIssueGroup,
+  groupInboxItems,
   getDisplayedIssueIds,
   getGoalOpenAttentions,
   pickPrimarySessions,
@@ -25,18 +30,12 @@ import {
   type IssueFilters,
   type IssueScope,
 } from "./linear-view-model";
-import { ActionBtn, LiveDot, ModeSwitch, MONO_FONT, ProviderBadge, RowCheckbox, StatusRing, WorkingCapsule } from "./primitives";
+import { ActionBtn, ModeSwitch, MONO_FONT, ProviderBadge, RowCheckbox, StatusRing, WorkingCapsule } from "./primitives";
 import { openGoalSession } from "./session-navigation";
 import { buildPalette, formatShortRelativeTime, hairline, labelDotColor, STATUS_META, type Colors, type GoalPalette } from "./theme";
 import { borderlessInputStyle, extractEventModifiers, useWebEscapeKey } from "./web";
 
 type InboxKindFilter = "all" | "human" | "runtime";
-
-const SCOPE_LABELS: Record<IssueScope, string> = {
-  active: "Active",
-  all: "All issues",
-  archived: "Archived",
-};
 
 function attentionPrefixText(item: InboxItem): string {
   const isPartial = item.source === "live" && Boolean(item.partial);
@@ -101,6 +100,8 @@ function FilterChip({
 }) {
   return (
     <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={`移除筛选：${label}`}
       onPress={onClear}
       style={({ pressed }) => ({
         flexDirection: "row",
@@ -145,6 +146,8 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
   const colors = theme.colors;
   const palette = useMemo(() => buildPalette(colors), [colors]);
   const toast = useToast();
+  const settings = useSettings(goalSettings);
+  const defaultView = settings.status === "ready" ? settings.values.defaultIssueView : "inbox_if_nonempty";
   const compact = layout?.compact ?? false;
   const { width: screenWidth } = useWindowDimensions();
   const {
@@ -202,16 +205,17 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
   const [inboxShowProps, setInboxShowProps] = useState(() => !isMobile);
   const [issueDetailShowProps, setIssueDetailShowProps] = useState(() => !isMobile);
   const [inboxKindFilter, setInboxKindFilter] = useState<InboxKindFilter>("all");
-  const [inboxFilterMenuOpen, setInboxFilterMenuOpen] = useState(false);
+  const [inboxFilters, setInboxFilters] = useState<IssueFilters>({ onlyAttention: false, hostId: null, label: null });
+  const [inboxOptions, setInboxOptions] = useState<IssueViewOptions>(DEFAULT_INBOX_VIEW);
   const [inboxOverflowOpen, setInboxOverflowOpen] = useState(false);
   const [inboxDetailMenuOpen, setInboxDetailMenuOpen] = useState(false);
   const [confirmDeleteInbox, setConfirmDeleteInbox] = useState(false);
 
   // Issues list state
-  const [scope, setScope] = useState<IssueScope>("active");
+  const [scope, setScope] = useState<IssueScope>("all");
   const [filters, setFilters] = useState<IssueFilters>({ onlyAttention: false, hostId: null, label: null });
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
-  const [filterMenuOpen, setFilterMenuOpen] = useState(false);
+  const [issueOptions, setIssueOptions] = useState<IssueViewOptions>(DEFAULT_ISSUE_VIEW);
 
   // Multi-selection state
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
@@ -236,11 +240,6 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
   const [quickTitle, setQuickTitle] = useState("");
   const [quickHostId, setQuickHostId] = useState<string | null>(null);
 
-  // Drag-and-drop state
-  const [draggedId, setDraggedId] = useState<string | null>(null);
-  const [dropTarget, setDropTarget] = useState<{ goalId: string | null; dependency: boolean } | null>(null);
-  const [dragFeedback, setDragFeedback] = useState<string | null>(null);
-
   // Sync deep-link params
   useEffect(() => {
     if (!paramGoalKey) return;
@@ -256,6 +255,7 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
       Boolean(
         selectedId ||
           selectedView === "inbox" ||
+          filters.due || inboxFilters.due || issueOptions.completed === "week" || inboxOptions.completed === "week" ||
           allGoals.some(
             (g) => !g.archivedAt && (g.status === "in_progress" || g.status === "in_review" || g.tasks.length > 0),
           ) ||
@@ -263,28 +263,29 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
             (s) => s.status === "running" || s.status === "initializing" || s.attentionReason === "permission" || Boolean(s.pendingPermissionId),
           ),
       ),
-    [selectedId, selectedView, allGoals, liveSessions],
+    [selectedId, selectedView, allGoals, liveSessions, filters.due, inboxFilters.due, issueOptions.completed, inboxOptions.completed],
   );
   const nowMs = useLiveClock(hasLiveClockNeed);
 
   const radar = useMemo(() => evaluateGoalRadar(allGoals, liveSessions, nowMs), [allGoals, liveSessions, nowMs]);
 
   const allInboxItems = useMemo(() => buildInboxItems(allGoals, liveSessions, radar), [allGoals, liveSessions, radar]);
-  const view: "inbox" | "issues" = selectedView ?? resolveInitialView(allInboxItems.length, Boolean(paramGoalKey));
+  const view: "inbox" | "issues" = selectedView ?? resolveInitialView(allInboxItems.length, Boolean(paramGoalKey), defaultView);
 
   useEffect(() => {
-    if (selectedView !== null || !snapshot) return;
-    setView(resolveInitialView(allInboxItems.length, Boolean(paramGoalKey)));
-  }, [selectedView, snapshot, allInboxItems.length, paramGoalKey]);
+    if (selectedView !== null || !snapshot || loading || settings.status === "loading") return;
+    if (trackerHosts.some((trackerHost) => trackerHost.client && !trackerHost.snapshot && !trackerHost.error)) return;
+    setView(resolveInitialView(allInboxItems.length, Boolean(paramGoalKey), defaultView));
+  }, [selectedView, snapshot, loading, trackerHosts, settings.status, allInboxItems.length, paramGoalKey, defaultView]);
   const openGoalIds = useMemo(() => new Set(allInboxItems.map((item) => item.goal.id)), [allInboxItems]);
 
   const visibleInboxItems = useMemo(() => {
-    if (inboxKindFilter === "all") return allInboxItems;
-    if (inboxKindFilter === "human") {
-      return allInboxItems.filter((item) => item.kind === "question" || item.kind === "review");
-    }
-    return allInboxItems.filter((item) => item.kind === "permission" || item.kind === "session_error" || item.kind === "session_stopped");
-  }, [allInboxItems, inboxKindFilter]);
+    const kindItems = allInboxItems.filter((item) => inboxKindFilter === "all" || (inboxKindFilter === "human"
+      ? item.kind === "question" || item.kind === "review"
+      : item.kind === "permission" || item.kind === "session_error" || item.kind === "session_stopped"));
+    return filterInboxItems(kindItems, inboxFilters, inboxOptions, liveSessions, nowMs, (g) => goalOwner(g.id).hostId);
+  }, [allInboxItems, inboxKindFilter, inboxFilters, inboxOptions, liveSessions, nowMs]);
+  const inboxGroups = useMemo(() => groupInboxItems(visibleInboxItems, inboxOptions.grouping), [visibleInboxItems, inboxOptions.grouping]);
 
   const activeInboxItem = useMemo(
     () => visibleInboxItems.find((item) => item.goal.id === inboxSelectedId) ?? visibleInboxItems[0] ?? null,
@@ -306,24 +307,13 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
 
   const selectedGoal = useMemo(() => (selectedId ? goalsById.get(selectedId) ?? null : null), [selectedId, goalsById]);
 
-  const availableLabels = useMemo(() => {
-    const counts = new Map<string, number>();
-    for (const g of allGoals) {
-      for (const lbl of g.labels) {
-        counts.set(lbl, (counts.get(lbl) ?? 0) + 1);
-      }
-    }
-    return [...counts.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map(([label]) => label);
-  }, [allGoals]);
-
   const issueGroups = useMemo(
-    () => computeIssueGroups(allGoals, scope, filters, openGoalIds, quickAddGroup, (g) => goalOwner(g.id).hostId),
-    [allGoals, scope, filters, openGoalIds, quickAddGroup],
+    () => computeIssueGroups(allGoals, scope, filters, openGoalIds, quickAddGroup, (g) => goalOwner(g.id).hostId, issueOptions, liveSessions, nowMs),
+    [allGoals, scope, filters, openGoalIds, quickAddGroup, issueOptions, liveSessions, nowMs],
   );
 
   const displayedIds = useMemo(() => getDisplayedIssueIds(issueGroups, collapsedGroups), [issueGroups, collapsedGroups]);
   const activeSelectedIds = useMemo(() => {
-    const set = new Set(displayedIds);
     return displayedIds.filter((id) => selectedIds.has(id));
   }, [displayedIds, selectedIds]);
   const isSelecting = activeSelectedIds.length > 0 || (isMobile && manualSelectMode);
@@ -352,8 +342,6 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
   }, [trackerHosts]);
 
   const closeAllPopovers = useCallback(() => {
-    setFilterMenuOpen(false);
-    setInboxFilterMenuOpen(false);
     setInboxOverflowOpen(false);
     setInboxDetailMenuOpen(false);
   }, []);
@@ -366,8 +354,8 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
       setConfirmDeleteInbox(false);
       setConfirmBatchDelete(false);
       setManualSelectMode(false);
-      if (scope === "archived") setScope("active");
-      setCollapsedGroups((prev) => ({ ...prev, [groupStatus]: false }));
+      if (scope === "archived") setScope("all");
+      setCollapsedGroups((prev) => ({ ...prev, [groupStatus]: false, ungrouped: false, "quick-add": false }));
       setQuickAddGroup(groupStatus);
       setQuickTitle("");
       setQuickHostId(filters.hostId ?? null);
@@ -376,8 +364,6 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
   );
 
   const handleClosePopovers = useCallback(() => {
-    if (filterMenuOpen) return setFilterMenuOpen(false);
-    if (inboxFilterMenuOpen) return setInboxFilterMenuOpen(false);
     if (inboxOverflowOpen) return setInboxOverflowOpen(false);
     if (inboxDetailMenuOpen) return setInboxDetailMenuOpen(false);
     if (confirmDeleteInbox) return setConfirmDeleteInbox(false);
@@ -393,8 +379,6 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
       setManualSelectMode(false);
     }
   }, [
-    filterMenuOpen,
-    inboxFilterMenuOpen,
     inboxOverflowOpen,
     inboxDetailMenuOpen,
     confirmDeleteInbox,
@@ -406,9 +390,7 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
 
   useWebEscapeKey(
     Boolean(
-      filterMenuOpen ||
-        inboxFilterMenuOpen ||
-        inboxOverflowOpen ||
+      inboxOverflowOpen ||
         inboxDetailMenuOpen ||
         confirmDeleteInbox ||
         confirmBatchDelete ||
@@ -422,8 +404,6 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
   // Actions
   const handleSwitchView = useCallback((nextView: "inbox" | "issues") => {
     setView(nextView);
-    setFilterMenuOpen(false);
-    setInboxFilterMenuOpen(false);
     setInboxOverflowOpen(false);
     setInboxDetailMenuOpen(false);
     setConfirmDeleteInbox(false);
@@ -566,7 +546,7 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
         );
         setQuickTitle("");
         setQuickAddGroup(null);
-        if (scope === "archived") setScope("active");
+        if (scope === "archived") setScope("all");
         const created = [...nextSnap.goals]
           .filter((g) => g.title === parsed.title)
           .sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0];
@@ -613,59 +593,6 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
     },
     [saveGoal],
   );
-
-  // Drag handlers for Issues rows
-  const dragClearRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const flashDragFeedback = useCallback((msg: string) => {
-    if (dragClearRef.current) clearTimeout(dragClearRef.current);
-    setDragFeedback(msg);
-    dragClearRef.current = setTimeout(() => setDragFeedback(null), 2600);
-  }, []);
-
-  const dragHandlers = useMemo(
-    () => ({
-      onStart: (goalId: string, _dependency: boolean) => {
-        setDraggedId(goalId);
-        setDropTarget(null);
-      },
-      onHover: (targetGoalId: string | null, dependency: boolean) => {
-        if (!draggedId) return false;
-        const res = resolveGoalDrop(allGoals, draggedId, targetGoalId, dependency);
-        setDropTarget({ goalId: targetGoalId, dependency });
-        return res.kind === "change";
-      },
-      onLeave: (targetGoalId: string | null) => {
-        setDropTarget((prev) => (prev?.goalId === targetGoalId ? null : prev));
-      },
-      onEnd: () => {
-        setDraggedId(null);
-        setDropTarget(null);
-      },
-      onDrop: (targetGoalId: string | null, dependency: boolean) => {
-        const src = draggedId;
-        setDraggedId(null);
-        setDropTarget(null);
-        if (!src) return;
-        const res: GoalDropResult = resolveGoalDrop(allGoals, src, targetGoalId, dependency);
-        if (res.kind === "change") {
-          void patchGoal(res.patch).then(
-            () => flashDragFeedback(res.message),
-            (err) => flashDragFeedback(err instanceof Error ? err.message : "移动失败"),
-          );
-        } else if (res.message) {
-          flashDragFeedback(res.message);
-        }
-      },
-    }),
-    [allGoals, draggedId, patchGoal, flashDragFeedback],
-  );
-
-  const dropHighlight = (goalId: string | null): string | undefined => {
-    if (!draggedId || !dropTarget || dropTarget.goalId !== goalId || draggedId === goalId) return undefined;
-    const res = resolveGoalDrop(allGoals, draggedId, goalId, dropTarget.dependency);
-    if (res.kind !== "change") return undefined;
-    return dropTarget.dependency ? colors.statusWarning : colors.accent;
-  };
 
   // Consistent GoalDetail wrapper across Inbox & Issues
   const renderGoalDetail = (
@@ -754,7 +681,7 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
     />
   );
 
-  if (loading && !snapshot) {
+  if ((loading && !snapshot) || (!paramGoalKey && selectedView === null && settings.status === "loading")) {
     return (
       <View style={{ flex: 1, backgroundColor: palette.surface, alignItems: "center", justifyContent: "center", padding: 24, gap: 10 }}>
         <Loading />
@@ -885,6 +812,7 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
                 gap: 6,
               }}
             >
+              <Icon icon={ISSUE_PRIORITIES[g.priority].icon} size={12} color={colors.foregroundMuted} />
               {g.identifier ? (
                 <Text style={{ fontSize: 11.5, fontFamily: MONO_FONT, color: palette.textMuted }}>{g.identifier}</Text>
               ) : null}
@@ -978,15 +906,8 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
     }
 
     return (
-      <GoalDragTarget
-        key={g.id}
-        goalId={g.id}
-        enabled={!busy && !g.archivedAt && !isSelecting}
-        highlight={dropHighlight(g.id)}
-        dragging={draggedId === g.id}
-        {...dragHandlers}
-      >
         <Pressable
+          key={g.id}
           onHoverIn={() => setHoveredRowId(g.id)}
           onHoverOut={() => setHoveredRowId((prev) => (prev === g.id ? null : prev))}
           onPress={(e) => handleRowPress(g.id, e)}
@@ -1035,6 +956,7 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
               />
             ) : null}
 
+            <Icon icon={ISSUE_PRIORITIES[g.priority].icon} size={14} color={colors.foregroundMuted} />
             <Text style={{ minWidth: 34, fontSize: 12, fontFamily: MONO_FONT, color: palette.textMuted }}>
               {g.identifier || "—"}
             </Text>
@@ -1151,7 +1073,6 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
             </Text>
           </View>
         </Pressable>
-      </GoalDragTarget>
     );
   };
 
@@ -1186,6 +1107,21 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
     );
   };
 
+  const renderActiveFilters = (current: IssueFilters, onChange: (next: IssueFilters) => void) => {
+    const chips = [
+      ...(current.onlyAttention ? [{ key: "onlyAttention", label: "待我处理", cleared: false }] : []),
+      ...(current.hostId ? [{ key: "hostId", label: `@${hostLabelMap.get(current.hostId) ?? current.hostId}`, cleared: null }] : []),
+      ...(current.label ? [{ key: "label", label: `#${current.label}`, cleared: null }] : []),
+      ...(current.statuses?.length ? [{ key: "statuses", label: current.statuses.map((status) => STATUS_META[status].label).join(" / "), cleared: [] }] : []),
+      ...(current.priorities?.length ? [{ key: "priorities", label: `优先级：${current.priorities.map((priority) => ISSUE_PRIORITIES.find((item) => item.value === priority)?.label).join(" / ")}`, cleared: [] }] : []),
+      ...(current.provider ? [{ key: "provider", label: current.provider, cleared: null }] : []),
+      ...(current.relation ? [{ key: "relation", label: { root: "顶层 Issue", child: "子 issue", dependencies: "有前置依赖" }[current.relation], cleared: null }] : []),
+      ...(current.due ? [{ key: "due", label: { overdue: "已逾期", week: "未来一周", none: "无截止时间" }[current.due], cleared: null }] : []),
+    ];
+    return chips.map(({ key, label, cleared }) => <FilterChip key={key} label={label}
+      onClear={() => onChange({ ...current, [key]: cleared })} colors={colors} palette={palette} />);
+  };
+
   // ---------------------------------------------------------------------------
   // 1) Inbox Two-Pane View
   // ---------------------------------------------------------------------------
@@ -1206,7 +1142,7 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
     }
 
     const inboxActiveGoal = activeInboxItem?.goal ?? null;
-    const anyInboxPopoverOpen = inboxFilterMenuOpen || inboxOverflowOpen || inboxDetailMenuOpen;
+    const anyInboxPopoverOpen = inboxOverflowOpen || inboxDetailMenuOpen;
 
     return (
       <View style={{ flex: 1, backgroundColor: palette.surface, flexDirection: "row", position: "relative" }}>
@@ -1226,10 +1162,10 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
             borderRightColor: palette.border,
             backgroundColor: palette.surface,
             position: "relative",
-            zIndex: inboxFilterMenuOpen || inboxOverflowOpen ? 100 : 10,
+            zIndex: inboxOverflowOpen ? 100 : 10,
           }}
         >
-          {inboxFilterMenuOpen || inboxOverflowOpen ? (
+          {inboxOverflowOpen ? (
             <Pressable
               onPress={closeAllPopovers}
               accessibilityLabel="关闭弹窗"
@@ -1253,33 +1189,12 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
           >
             <ModeSwitch view={view} unreadCount={allInboxItems.length} compact={isNarrowPhone} onChange={handleSwitchView} colors={colors} palette={palette} />
             <View style={{ flexDirection: "row", alignItems: "center", gap: isMobile ? 6 : 3 }}>
-              <Pressable
-                onPress={() => {
-                  setInboxFilterMenuOpen((v) => !v);
-                  setInboxOverflowOpen(false);
-                  setInboxDetailMenuOpen(false);
-                }}
-                accessibilityLabel="筛选 Inbox"
-                style={({ pressed }) => ({
-                  width: isMobile ? 32 : 28,
-                  height: isMobile ? 32 : 28,
-                  borderRadius: 6,
-                  alignItems: "center",
-                  justifyContent: "center",
-                  backgroundColor:
-                    inboxKindFilter !== "all" || inboxFilterMenuOpen
-                      ? palette.active
-                      : pressed
-                        ? palette.hover
-                        : "transparent",
-                })}
-              >
-                <Icon name="SlidersHorizontal" size={14} color={inboxKindFilter !== "all" || inboxFilterMenuOpen ? colors.foreground : colors.foregroundMuted} />
-              </Pressable>
+              <IssueViewControls inbox goals={allGoals} liveSessions={liveSessions} hosts={trackerHosts}
+                filters={inboxFilters} onFiltersChange={setInboxFilters} options={inboxOptions} onOptionsChange={setInboxOptions}
+                kind={inboxKindFilter} onKindChange={setInboxKindFilter} colors={colors} palette={palette} />
               <Pressable
                 onPress={() => {
                   setInboxOverflowOpen((v) => !v);
-                  setInboxFilterMenuOpen(false);
                   setInboxDetailMenuOpen(false);
                 }}
                 accessibilityLabel="更多 Inbox 操作"
@@ -1320,53 +1235,6 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
               ) : null}
             </View>
           </View>
-
-          {inboxFilterMenuOpen ? (
-            <View style={[popoverContainerStyle(palette), { top: isMobile ? 50 : 44, right: 10 }]}>
-              <Text style={{ fontSize: 11, fontWeight: "600", color: palette.textMuted, paddingHorizontal: 8, paddingTop: 4, paddingBottom: 2 }}>
-                Inbox 过滤
-              </Text>
-              {(
-                [
-                  { id: "all", label: `全部待处理 (${allInboxItems.length})` },
-                  {
-                    id: "human",
-                    label: `@我 评论与待验收 (${allInboxItems.filter((x) => x.kind === "question" || x.kind === "review").length})`,
-                  },
-                  {
-                    id: "runtime",
-                    label: `运行时审批与异常 (${allInboxItems.filter((x) => x.kind === "permission" || x.kind === "session_error" || x.kind === "session_stopped").length})`,
-                  },
-                ] as { id: InboxKindFilter; label: string }[]
-              ).map((opt) => {
-                const active = inboxKindFilter === opt.id;
-                return (
-                  <Pressable
-                    key={opt.id}
-                    onPress={() => {
-                      setInboxKindFilter(opt.id);
-                      setInboxFilterMenuOpen(false);
-                    }}
-                    style={({ pressed }) => ({
-                      height: isMobile ? 32 : 28,
-                      paddingHorizontal: 8,
-                      borderRadius: 5,
-                      flexDirection: "row",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      gap: 8,
-                      backgroundColor: active ? palette.active : pressed ? palette.hover : "transparent",
-                    })}
-                  >
-                    <Text style={{ fontSize: 12.5, color: colors.foreground, fontWeight: active ? "600" : "400" }}>
-                      {opt.label}
-                    </Text>
-                    {active ? <Icon name="Check" size={12} color={colors.foreground} /> : null}
-                  </Pressable>
-                );
-              })}
-            </View>
-          ) : null}
 
           {inboxOverflowOpen ? (
             <View style={[popoverContainerStyle(palette), { top: isMobile ? 50 : 44, right: 10, minWidth: 186 }]}>
@@ -1412,18 +1280,34 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
             </View>
           ) : null}
 
+          {hasIssueFilters(inboxFilters) || inboxKindFilter !== "all" ? (
+            <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ flexGrow: 0, borderBottomWidth: hairline(), borderBottomColor: palette.border }}
+              contentContainerStyle={{ paddingHorizontal: 12, paddingVertical: 6, gap: 6, alignItems: "center" }}>
+              {renderActiveFilters(inboxFilters, setInboxFilters)}
+              {inboxKindFilter !== "all" ? <FilterChip label={inboxKindFilter === "human" ? "评论与待验收" : "审批与运行异常"} onClear={() => setInboxKindFilter("all")} colors={colors} palette={palette} /> : null}
+            </ScrollView>
+          ) : null}
+
           <ScrollView style={{ flex: 1 }} contentContainerStyle={{ paddingVertical: 6 }}>
             {visibleInboxItems.length === 0 ? (
               <View style={{ paddingHorizontal: 22, paddingVertical: 48, alignItems: "center", gap: 10 }}>
                 <Icon name="Inbox" size={26} color={palette.textMuted} />
-                <Text style={{ fontSize: 14, fontWeight: "600", color: colors.foreground }}>Inbox 已清空</Text>
+                <Text style={{ fontSize: 14, fontWeight: "600", color: colors.foreground }}>{allInboxItems.length ? "没有符合筛选条件的提醒" : "Inbox 已清空"}</Text>
                 <Text style={{ fontSize: 12.5, color: palette.textMuted, textAlign: "center", lineHeight: 18 }}>
-                  当前没有需要你回复、审批或验收的事项。
+                  {allInboxItems.length ? "调整筛选或显示选项，查看其他待处理事项。" : "当前没有需要你回复、审批或验收的事项。"}
                 </Text>
+                {allInboxItems.length ? <ActionBtn label="重置筛选与显示" colors={colors} palette={palette} onPress={() => {
+                  setInboxFilters({ onlyAttention: false, hostId: null, label: null }); setInboxKindFilter("all"); setInboxOptions(DEFAULT_INBOX_VIEW);
+                }} /> : null}
                 <ActionBtn label="浏览 Issues 列表" variant="outline" colors={colors} palette={palette} onPress={() => handleSwitchView("issues")} />
               </View>
             ) : (
-              visibleInboxItems.map((item) => {
+              inboxGroups.map((group) => <View key={group.id}>
+                {group.label ? <View style={{ paddingHorizontal: 18, paddingVertical: 9, backgroundColor: palette.groupBg, flexDirection: "row", gap: 8 }}>
+                  <Text style={{ color: colors.foregroundMuted, fontSize: 12, fontWeight: "600" }}>{group.label}</Text>
+                  <Text style={{ color: palette.textMuted, fontSize: 12 }}>{group.items.length}</Text>
+                </View> : null}
+                {group.items.map((item) => {
                 const isSelected = activeInboxItem?.goal.id === item.goal.id;
                 const badgeTone = attentionBadgeColor(item.kind, colors);
                 const itemProvider =
@@ -1520,13 +1404,14 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
                               {item.goal.identifier}
                             </Text>
                           ) : null}
+                          <Icon icon={ISSUE_PRIORITIES[item.goal.priority].icon} size={12} color={colors.foregroundMuted} />
                           <StatusRing status={item.goal.status} size={12} colors={colors} />
                         </View>
                       </View>
                     </View>
                   </Pressable>
                 );
-              })
+              })}</View>)
             )}
           </ScrollView>
         </View>
@@ -1575,8 +1460,7 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
                   <Pressable
                     onPress={() => {
                       setInboxDetailMenuOpen((v) => !v);
-                      setInboxFilterMenuOpen(false);
-                      setInboxOverflowOpen(false);
+                          setInboxOverflowOpen(false);
                     }}
                     accessibilityLabel="Issue 快捷菜单"
                     style={({ pressed }) => ({
@@ -1849,17 +1733,11 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
   // 3) Issues List View
   // ---------------------------------------------------------------------------
   const hasNonDefaultFilter =
-    scope !== "active" || filters.onlyAttention || filters.hostId !== null || filters.label !== null;
+    scope === "archived" || hasIssueFilters(filters);
 
   return (
     <View style={{ flex: 1, backgroundColor: palette.surface, position: "relative" }}>
-      {filterMenuOpen ? (
-        <Pressable
-          onPress={closeAllPopovers}
-          accessibilityLabel="关闭筛选菜单"
-          style={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0, zIndex: 90 }}
-        />
-      ) : null}
+
 
       <View
         style={{
@@ -1922,37 +1800,7 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
                 colors={colors}
                 palette={palette}
               />
-              {!isMobile ? (
-                <>
-                  {scope !== "active" ? (
-                    <FilterChip label={SCOPE_LABELS[scope]} onClear={() => setScope("active")} colors={colors} palette={palette} />
-                  ) : null}
-                  {filters.onlyAttention ? (
-                    <FilterChip
-                      label="仅看待我处理"
-                      onClear={() => setFilters((f) => ({ ...f, onlyAttention: false }))}
-                      colors={colors}
-                      palette={palette}
-                    />
-                  ) : null}
-                  {filters.hostId ? (
-                    <FilterChip
-                      label={`@${hostLabelMap.get(filters.hostId) ?? filters.hostId}`}
-                      onClear={() => setFilters((f) => ({ ...f, hostId: null }))}
-                      colors={colors}
-                      palette={palette}
-                    />
-                  ) : null}
-                  {filters.label ? (
-                    <FilterChip
-                      label={`#${filters.label}`}
-                      onClear={() => setFilters((f) => ({ ...f, label: null }))}
-                      colors={colors}
-                      palette={palette}
-                    />
-                  ) : null}
-                </>
-              ) : null}
+
             </View>
 
             {isSelecting ? (
@@ -2061,21 +1909,9 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
                     <Icon name="ListChecks" size={14} color={colors.foregroundMuted} />
                   </Pressable>
                 ) : null}
-                <Pressable
-                  onPress={() => setFilterMenuOpen((v) => !v)}
-                  accessibilityLabel="筛选与范围"
-                  style={({ pressed }) => ({
-                    width: isMobile ? 30 : 28,
-                    height: isMobile ? 30 : 28,
-                    borderRadius: 6,
-                    alignItems: "center",
-                    justifyContent: "center",
-                    backgroundColor:
-                      hasNonDefaultFilter || filterMenuOpen ? palette.active : pressed ? palette.hover : "transparent",
-                  })}
-                >
-                  <Icon name="SlidersHorizontal" size={14} color={hasNonDefaultFilter || filterMenuOpen ? colors.foreground : colors.foregroundMuted} />
-                </Pressable>
+                <IssueViewControls goals={allGoals} liveSessions={liveSessions} hosts={trackerHosts}
+                  filters={filters} onFiltersChange={setFilters} options={issueOptions} onOptionsChange={setIssueOptions}
+                  scope={scope === "archived" ? "archived" : "all"} onScopeChange={setScope} colors={colors} palette={palette} />
                 <Pressable
                   onPress={() => void refreshSessions()}
                   accessibilityLabel="刷新会话"
@@ -2120,246 +1956,13 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
         )}
       </View>
 
-      {/* Mobile Horizontally Scrollable Active Filter Strip */}
-      {isMobile && hasNonDefaultFilter && !isSelecting ? (
-        <ScrollView
-          horizontal
-          showsHorizontalScrollIndicator={false}
-          style={{
-            flexGrow: 0,
-            borderBottomWidth: hairline(),
-            borderBottomColor: palette.border,
-            backgroundColor: palette.surface,
-          }}
-          contentContainerStyle={{ paddingHorizontal: 12, paddingVertical: 6, gap: 6, alignItems: "center" }}
-        >
-          {scope !== "active" ? (
-            <FilterChip label={SCOPE_LABELS[scope]} onClear={() => setScope("active")} colors={colors} palette={palette} />
-          ) : null}
-          {filters.onlyAttention ? (
-            <FilterChip
-              label="仅看待我处理"
-              onClear={() => setFilters((f) => ({ ...f, onlyAttention: false }))}
-              colors={colors}
-              palette={palette}
-            />
-          ) : null}
-          {filters.hostId ? (
-            <FilterChip
-              label={`@${hostLabelMap.get(filters.hostId) ?? filters.hostId}`}
-              onClear={() => setFilters((f) => ({ ...f, hostId: null }))}
-              colors={colors}
-              palette={palette}
-            />
-          ) : null}
-          {filters.label ? (
-            <FilterChip
-              label={`#${filters.label}`}
-              onClear={() => setFilters((f) => ({ ...f, label: null }))}
-              colors={colors}
-              palette={palette}
-            />
-          ) : null}
+      {hasNonDefaultFilter && !isSelecting ? (
+        <ScrollView horizontal showsHorizontalScrollIndicator={false}
+          style={{ flexGrow: 0, borderBottomWidth: hairline(), borderBottomColor: palette.border }}
+          contentContainerStyle={{ paddingHorizontal: 12, paddingVertical: 6, gap: 6, alignItems: "center" }}>
+          {scope === "archived" ? <FilterChip label="已归档" onClear={() => setScope("all")} colors={colors} palette={palette} /> : null}
+          {renderActiveFilters(filters, setFilters)}
         </ScrollView>
-      ) : null}
-
-      {/* Floating Filter Popover (HTML .popover) */}
-      {filterMenuOpen ? (
-        <View style={[popoverContainerStyle(palette), { top: isMobile ? 50 : 44, right: isMobile ? 12 : 18, minWidth: 236, maxHeight: 440 }]}>
-          <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={{ gap: 2 }}>
-            <Text style={{ fontSize: 11, fontWeight: "600", color: palette.textMuted, paddingHorizontal: 8, paddingTop: 4, paddingBottom: 2 }}>
-              范围
-            </Text>
-            {(
-              [
-                { sc: "active" as IssueScope, text: "Active（进行中）" },
-                { sc: "all" as IssueScope, text: "All issues（全部）" },
-                { sc: "archived" as IssueScope, text: "Archived（已归档）" },
-              ]
-            ).map(({ sc, text }) => {
-              const active = scope === sc;
-              return (
-                <Pressable
-                  key={sc}
-                  onPress={() => {
-                    setScope(sc);
-                    setFilterMenuOpen(false);
-                  }}
-                  style={({ pressed }) => ({
-                    height: isMobile ? 32 : 28,
-                    paddingHorizontal: 8,
-                    borderRadius: 5,
-                    flexDirection: "row",
-                    alignItems: "center",
-                    justifyContent: "space-between",
-                    backgroundColor: active ? palette.active : pressed ? palette.hover : "transparent",
-                  })}
-                >
-                  <Text style={{ fontSize: 12.5, color: colors.foreground, fontWeight: active ? "600" : "400" }}>{text}</Text>
-                  {active ? <Text style={{ fontSize: 12, color: colors.foreground }}>✓</Text> : null}
-                </Pressable>
-              );
-            })}
-
-            <View style={{ height: hairline(), backgroundColor: palette.border, marginVertical: 4 }} />
-            <Text style={{ fontSize: 11, fontWeight: "600", color: palette.textMuted, paddingHorizontal: 8, paddingTop: 2, paddingBottom: 2 }}>
-              待处理
-            </Text>
-            <Pressable
-              onPress={() => {
-                setFilters((f) => ({ ...f, onlyAttention: !f.onlyAttention }));
-                setFilterMenuOpen(false);
-              }}
-              style={({ pressed }) => ({
-                height: isMobile ? 32 : 28,
-                paddingHorizontal: 8,
-                borderRadius: 5,
-                flexDirection: "row",
-                alignItems: "center",
-                justifyContent: "space-between",
-                backgroundColor: filters.onlyAttention ? palette.active : pressed ? palette.hover : "transparent",
-              })}
-            >
-              <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-                <View style={{ width: 6, height: 6, borderRadius: 99, backgroundColor: colors.statusDanger }} />
-                <Text style={{ fontSize: 12.5, color: colors.foreground, fontWeight: filters.onlyAttention ? "600" : "400" }}>
-                  仅看待我处理
-                </Text>
-              </View>
-              {filters.onlyAttention ? <Text style={{ fontSize: 12, color: colors.foreground }}>✓</Text> : null}
-            </Pressable>
-
-            {trackerHosts.length > 1 ? (
-              <>
-                <View style={{ height: hairline(), backgroundColor: palette.border, marginVertical: 4 }} />
-                <Text style={{ fontSize: 11, fontWeight: "600", color: palette.textMuted, paddingHorizontal: 8, paddingTop: 2, paddingBottom: 2 }}>
-                  主机
-                </Text>
-                <Pressable
-                  onPress={() => {
-                    setFilters((f) => ({ ...f, hostId: null }));
-                    setFilterMenuOpen(false);
-                  }}
-                  style={({ pressed }) => ({
-                    height: isMobile ? 32 : 28,
-                    paddingHorizontal: 8,
-                    borderRadius: 5,
-                    flexDirection: "row",
-                    alignItems: "center",
-                    justifyContent: "space-between",
-                    backgroundColor: filters.hostId === null ? palette.active : pressed ? palette.hover : "transparent",
-                  })}
-                >
-                  <Text style={{ fontSize: 12.5, color: colors.foreground, fontWeight: filters.hostId === null ? "600" : "400" }}>全部主机</Text>
-                  {filters.hostId === null ? <Text style={{ fontSize: 12, color: colors.foreground }}>✓</Text> : null}
-                </Pressable>
-                {trackerHosts.map((h) => {
-                  const active = filters.hostId === h.hostId;
-                  return (
-                    <Pressable
-                      key={h.hostId}
-                      onPress={() => {
-                        setFilters((f) => ({ ...f, hostId: active ? null : h.hostId }));
-                        setFilterMenuOpen(false);
-                      }}
-                      style={({ pressed }) => ({
-                        height: isMobile ? 32 : 28,
-                        paddingHorizontal: 8,
-                        borderRadius: 5,
-                        flexDirection: "row",
-                        alignItems: "center",
-                        justifyContent: "space-between",
-                        backgroundColor: active ? palette.active : pressed ? palette.hover : "transparent",
-                      })}
-                    >
-                      <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-                        <LiveDot color={h.client ? colors.statusSuccess : palette.textMuted} size={5} />
-                        <Text style={{ fontSize: 12.5, color: colors.foreground, fontWeight: active ? "600" : "400" }}>{h.label}</Text>
-                      </View>
-                      {active ? <Text style={{ fontSize: 12, color: colors.foreground }}>✓</Text> : null}
-                    </Pressable>
-                  );
-                })}
-              </>
-            ) : null}
-
-            {availableLabels.length > 0 ? (
-              <>
-                <View style={{ height: hairline(), backgroundColor: palette.border, marginVertical: 4 }} />
-                <Text style={{ fontSize: 11, fontWeight: "600", color: palette.textMuted, paddingHorizontal: 8, paddingTop: 2, paddingBottom: 2 }}>
-                  标签
-                </Text>
-                <Pressable
-                  onPress={() => {
-                    setFilters((f) => ({ ...f, label: null }));
-                    setFilterMenuOpen(false);
-                  }}
-                  style={({ pressed }) => ({
-                    height: isMobile ? 32 : 28,
-                    paddingHorizontal: 8,
-                    borderRadius: 5,
-                    flexDirection: "row",
-                    alignItems: "center",
-                    justifyContent: "space-between",
-                    backgroundColor: filters.label === null ? palette.active : pressed ? palette.hover : "transparent",
-                  })}
-                >
-                  <Text style={{ fontSize: 12.5, color: colors.foreground, fontWeight: filters.label === null ? "600" : "400" }}>全部标签</Text>
-                  {filters.label === null ? <Text style={{ fontSize: 12, color: colors.foreground }}>✓</Text> : null}
-                </Pressable>
-                {availableLabels.map((lbl) => {
-                  const active = filters.label === lbl;
-                  return (
-                    <Pressable
-                      key={lbl}
-                      onPress={() => {
-                        setFilters((f) => ({ ...f, label: active ? null : lbl }));
-                        setFilterMenuOpen(false);
-                      }}
-                      style={({ pressed }) => ({
-                        height: isMobile ? 32 : 28,
-                        paddingHorizontal: 8,
-                        borderRadius: 5,
-                        flexDirection: "row",
-                        alignItems: "center",
-                        justifyContent: "space-between",
-                        backgroundColor: active ? palette.active : pressed ? palette.hover : "transparent",
-                      })}
-                    >
-                      <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-                        <View style={{ width: 6, height: 6, borderRadius: 99, backgroundColor: labelDotColor(lbl, colors) }} />
-                        <Text style={{ fontSize: 12.5, color: colors.foreground, fontWeight: active ? "600" : "400" }}>#{lbl}</Text>
-                      </View>
-                      {active ? <Text style={{ fontSize: 12, color: colors.foreground }}>✓</Text> : null}
-                    </Pressable>
-                  );
-                })}
-              </>
-            ) : null}
-
-            {hasNonDefaultFilter ? (
-              <>
-                <View style={{ height: hairline(), backgroundColor: palette.border, marginVertical: 4 }} />
-                <Pressable
-                  onPress={() => {
-                    setScope("active");
-                    setFilters({ onlyAttention: false, hostId: null, label: null });
-                    setFilterMenuOpen(false);
-                  }}
-                  style={({ pressed }) => ({
-                    height: isMobile ? 32 : 28,
-                    paddingHorizontal: 8,
-                    borderRadius: 5,
-                    justifyContent: "center",
-                    backgroundColor: pressed ? palette.hover : "transparent",
-                  })}
-                >
-                  <Text style={{ fontSize: 12, color: colors.accent, fontWeight: "500" }}>重置全部筛选</Text>
-                </Pressable>
-              </>
-            ) : null}
-          </ScrollView>
-        </View>
       ) : null}
 
       {confirmBatchDelete && activeSelectedIds.length > 0 && !isMobile ? (
@@ -2403,23 +2006,6 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
         </View>
       ) : null}
 
-      {dragFeedback ? (
-        <View
-          style={{
-            marginHorizontal: isMobile ? 12 : 18,
-            marginTop: 8,
-            paddingHorizontal: 12,
-            paddingVertical: 6,
-            borderRadius: 7,
-            backgroundColor: palette.surface,
-            borderWidth: hairline(),
-            borderColor: palette.borderStrong,
-          }}
-        >
-          <Text style={{ fontSize: 12, color: colors.foreground }}>{dragFeedback}</Text>
-        </View>
-      ) : null}
-
       <ScrollView style={{ flex: 1 }}>
         {issueGroups.length === 0 ? (
           <View style={{ paddingHorizontal: 24, paddingVertical: 56, alignItems: "center", gap: 10 }}>
@@ -2434,7 +2020,7 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
                   colors={colors}
                   palette={palette}
                   onPress={() => {
-                    setScope("active");
+                    setScope("all");
                     setFilters({ onlyAttention: false, hostId: null, label: null });
                   }}
                 />
@@ -2445,8 +2031,7 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
         ) : (
           issueGroups.map((group) => {
             const isCollapsed = Boolean(collapsedGroups[group.id]);
-            const isArchivedGroup = group.id === "archived";
-            const statusGroup = isArchivedGroup ? null : (group.id as GoalStatus);
+            const statusGroup = group.status ?? null;
 
             return (
               <View key={group.id}>
@@ -2621,48 +2206,14 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
                 ) : null}
 
                 {!isCollapsed
-                  ? group.items.map((root) => (
-                      <View key={root.id}>
-                        {renderIssueRow(root, false)}
-                        {statusGroup
-                          ? group.allInGroup
-                              .filter((child) => child.parentId === root.id)
-                              .map((child) => renderIssueRow(child, true))
-                          : null}
-                      </View>
-                    ))
+                  ? flattenIssueGroup(group).map(({ goal, depth }) => renderIssueRow(goal, depth > 0))
                   : null}
               </View>
             );
           })
         )}
 
-        {draggedId ? (
-          <GoalDragTarget
-            goalId={null}
-            enabled={!busy}
-            highlight={dropHighlight(null)}
-            dragging={false}
-            {...dragHandlers}
-          >
-            <View
-              style={{
-                margin: 18,
-                padding: 12,
-                borderRadius: 8,
-                borderWidth: 1,
-                borderStyle: "dashed",
-                borderColor: palette.accentBorder,
-                backgroundColor: palette.accentSoft,
-                alignItems: "center",
-              }}
-            >
-              <Text style={{ fontSize: 12, color: colors.accent }}>
-                拖到此处解除父 Issue（转为顶层 Issue），或拖到其他行（按住 Ctrl 设依赖）
-              </Text>
-            </View>
-          </GoalDragTarget>
-        ) : null}
+
       </ScrollView>
 
       {isMobile && isSelecting ? (

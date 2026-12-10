@@ -767,7 +767,6 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
     const isRowSelected = selectedIds.has(g.id);
     const isRowHovered = hoveredRowId === g.id;
     const showCheckbox = isSelecting || isRowSelected || isRowHovered;
-    const hasUnread = openGoalIds.has(g.id);
     const sessions = pickPrimarySessions(g, liveSessions);
     const hasCapsulePermission = sessions.some((s) => s.status === "permission");
     const hasCapsuleError = sessions.some((s) => s.status === "error");
@@ -848,19 +847,15 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
           ) : null}
 
           <View style={{ flex: 1, minWidth: 0, gap: 6 }}>
-            {/* Line 1: [red dot + StatusRing] + 2-line title + date */}
+            {/* Line 1: 2-line title + date */}
             <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 8 }}>
-              <View style={{ flexDirection: "row", alignItems: "center", gap: 5, marginTop: 2.5 }}>
-                {hasUnread ? <View style={{ width: 6, height: 6, borderRadius: 99, backgroundColor: colors.statusDanger }} /> : null}
-                <StatusRing status={g.status} size={15} colors={colors} />
-              </View>
               <Text
                 numberOfLines={2}
                 style={{
                   flex: 1,
                   fontSize: 14,
                   lineHeight: 20,
-                  fontWeight: hasUnread ? "600" : "500",
+                  fontWeight: "500",
                   color: g.status === "done" ? palette.textMuted : colors.foreground,
                   textDecorationLine: g.status === "done" ? "line-through" : "none",
                 }}
@@ -883,7 +878,6 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
             {/* Line 2: G-x + WorkingCapsule + attention hint + sub-issues + comments + labels */}
             <View
               style={{
-                paddingLeft: hasUnread ? 31 : 23,
                 flexDirection: "row",
                 flexWrap: "wrap",
                 alignItems: "center",
@@ -997,7 +991,7 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
           onPress={(e) => handleRowPress(g.id, e)}
           style={({ pressed }) => ({
             height: 42,
-            paddingLeft: 12,
+            paddingLeft: 16,
             paddingRight: 18,
             borderBottomWidth: hairline(),
             borderBottomColor: palette.border,
@@ -1024,10 +1018,6 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
               onPress={(mods) => handleToggleRowSelection(g.id, mods)}
             />
 
-            <View style={{ width: 8, height: 14, alignItems: "center", justifyContent: "center" }}>
-              {hasUnread ? <View style={{ width: 6, height: 6, borderRadius: 99, backgroundColor: colors.statusDanger }} /> : null}
-            </View>
-
             {indented ? (
               <View
                 style={{
@@ -1048,15 +1038,11 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
               {g.identifier || "—"}
             </Text>
 
-            <View style={{ width: 16, height: 16, alignItems: "center", justifyContent: "center" }}>
-              <StatusRing status={g.status} size={15} colors={colors} />
-            </View>
-
             <Text
               numberOfLines={1}
               style={{
                 fontSize: 13,
-                fontWeight: hasUnread ? "600" : "500",
+                fontWeight: "500",
                 color: g.status === "done" ? palette.textMuted : colors.foreground,
                 textDecorationLine: g.status === "done" ? "line-through" : "none",
                 flexShrink: 1,

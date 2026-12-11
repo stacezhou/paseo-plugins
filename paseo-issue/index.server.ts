@@ -72,6 +72,7 @@ export default function contribute(server: PluginServerContext) {
     if (paseo) {
       cachedPaseo = paseo;
       fleet.setLocalPaseo(paseo);
+      hubRuntime?.agent.notifyPaseoReady(paseo);
     }
   };
 

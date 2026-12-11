@@ -120,7 +120,7 @@ export async function createIssueHubServer(options: IssueHubServerOptions): Prom
   await tracker.initialize();
 
   const authedClients = new Set<WebSocket>();
-  const broadcastCoalesceMs = options.broadcastCoalesceMs ?? 250;
+  const broadcastCoalesceMs = options.broadcastCoalesceMs ?? 80;
   let lastBroadcastSnapshot: TrackerSnapshot | null = null;
   let broadcastRevision = 0;
   let pendingSnapshot: TrackerSnapshot | null = null;
@@ -361,6 +361,9 @@ export async function createIssueHubServer(options: IssueHubServerOptions): Prom
           return;
         }
         clearTimeout(authTimer);
+        if (authedServerId && authedServerId !== msg.serverId) {
+          registry.removeHost(authedServerId);
+        }
         authedServerId = msg.serverId;
         registry.registerHost(msg.serverId, msg.hostLabel, ws);
         sendWs(ws, { type: "host.auth_ok", hubId, serverId: msg.serverId });

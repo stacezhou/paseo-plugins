@@ -101,6 +101,10 @@ export class HubHostRegistry {
     });
   }
 
+  removeHost(serverId: string): void {
+    this.hosts.delete(serverId);
+  }
+
   markHostOffline(serverId: string, ws?: WebSocket): void {
     const rec = this.hosts.get(serverId);
     if (!rec) return;

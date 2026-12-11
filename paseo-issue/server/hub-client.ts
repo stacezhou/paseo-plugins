@@ -238,9 +238,11 @@ export class HubDaemonAgent {
   private readonly allowRemoteControl: boolean;
   private ws: WebSocket | null = null;
   private authed = false;
+  private authedServerId = "";
   private stopped = false;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private syncTimer: ReturnType<typeof setTimeout> | null = null;
+  private debouncedSyncTimer: ReturnType<typeof setTimeout> | null = null;
   private pingTimer: ReturnType<typeof setInterval> | null = null;
   private rotateTimer: ReturnType<typeof setTimeout> | null = null;
   private attempt = 0;
@@ -248,6 +250,7 @@ export class HubDaemonAgent {
   private hostLabel = "本机";
   private lastSyncPayload = "";
   private hasActiveSessions = false;
+  private paseoNotified = false;
 
   constructor(options: {
     config: HubConnectionConfig;
@@ -261,7 +264,7 @@ export class HubDaemonAgent {
     this.config = options.config;
     this.fleet = options.fleet;
     this.getPaseo = options.getPaseo;
-    this.activeSyncIntervalMs = options.syncIntervalMs ?? 15_000;
+    this.activeSyncIntervalMs = options.syncIntervalMs ?? 10_000;
     this.idleSyncIntervalMs = options.idleSyncIntervalMs ?? 60_000;
     this.maxConnectionLifetimeMs = options.maxConnectionLifetimeMs ?? DEFAULT_WS_MAX_LIFETIME_MS;
     this.allowRemoteControl = Boolean(options.allowRemoteControl);
@@ -296,6 +299,7 @@ export class HubDaemonAgent {
   stop(): void {
     this.stopped = true;
     this.authed = false;
+    this.authedServerId = "";
     this.lastSyncPayload = "";
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
@@ -304,6 +308,10 @@ export class HubDaemonAgent {
     if (this.syncTimer) {
       clearTimeout(this.syncTimer);
       this.syncTimer = null;
+    }
+    if (this.debouncedSyncTimer) {
+      clearTimeout(this.debouncedSyncTimer);
+      this.debouncedSyncTimer = null;
     }
     if (this.pingTimer) {
       clearInterval(this.pingTimer);
@@ -317,6 +325,42 @@ export class HubDaemonAgent {
     this.ws = null;
   }
 
+  private requestDebouncedSync(delayMs = 400): void {
+    if (this.stopped) return;
+    if (this.debouncedSyncTimer) clearTimeout(this.debouncedSyncTimer);
+    this.debouncedSyncTimer = setTimeout(() => {
+      this.debouncedSyncTimer = null;
+      void this.pushLocalSync().catch(() => undefined);
+    }, delayMs);
+  }
+
+  private sendAuthIfOpen(): void {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    const authMsg: HostToHubMessage = {
+      type: "host.auth",
+      password: this.config.password,
+      serverId: this.serverId,
+      hostLabel: this.hostLabel,
+    };
+    this.ws.send(JSON.stringify(authMsg));
+  }
+
+  notifyPaseoReady(paseo: PaseoApi): void {
+    if (this.stopped) return;
+    const firstTime = !this.paseoNotified;
+    this.paseoNotified = true;
+    if (!firstTime && this.authedServerId && this.authedServerId !== "local") return;
+    void (async () => {
+      const id = await this.ensureIdentity(paseo);
+      if (this.stopped) return;
+      if (this.ws && this.ws.readyState === WebSocket.OPEN && id.serverId !== this.authedServerId) {
+        this.sendAuthIfOpen();
+      } else if (this.authed) {
+        await this.pushLocalSync(paseo, true).catch(() => undefined);
+      }
+    })();
+  }
+
   sendEvent(event: HubHostEvent): void {
     if (!this.authed || !this.ws || this.ws.readyState !== WebSocket.OPEN) return;
     if (event.kind === "turn_before") {
@@ -325,6 +369,9 @@ export class HubDaemonAgent {
     }
     const msg: HostToHubMessage = { type: "host.event", event };
     this.ws.send(JSON.stringify(msg));
+    if (event.kind !== "user_message_updated") {
+      this.requestDebouncedSync(400);
+    }
   }
 
   async ensureIdentity(paseoInput?: PaseoApi | null): Promise<{ serverId: string; hostLabel: string }> {
@@ -425,6 +472,7 @@ export class HubDaemonAgent {
 
       if (msg.type === "host.auth_ok") {
         this.authed = true;
+        this.authedServerId = msg.serverId;
         this.attempt = 0;
         this.lastSyncPayload = "";
         if (this.pingTimer) clearInterval(this.pingTimer);
@@ -460,6 +508,7 @@ export class HubDaemonAgent {
 
     socket.addEventListener("close", () => {
       this.authed = false;
+      this.authedServerId = "";
       if (this.pingTimer) {
         clearInterval(this.pingTimer);
         this.pingTimer = null;

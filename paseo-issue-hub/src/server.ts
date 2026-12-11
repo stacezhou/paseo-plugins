@@ -1,5 +1,8 @@
 import { createHash, timingSafeEqual } from "node:crypto";
+import { readFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { WebSocketServer, type WebSocket } from "ws";
 import type { FleetBridge } from "../../paseo-issue/server/fleet.ts";
 import type { GoalStore } from "../../paseo-issue/server/store.ts";
@@ -42,6 +45,14 @@ const MAX_BODY_BYTES = 4 * 1024 * 1024; // 4 MiB
 const DEFAULT_HOST_WS_MAX_PAYLOAD_BYTES = 2 * 1024 * 1024; // 2 MiB
 const CLIENT_WS_MAX_PAYLOAD_BYTES = 64 * 1024; // 64 KiB (client only sends auth/ping)
 
+const WEB_ROOT_DIR = fileURLToPath(new URL("../web", import.meta.url));
+const WEB_ASSETS: Readonly<Record<string, { file: string; contentType: string }>> = {
+  "/": { file: "index.html", contentType: "text/html; charset=utf-8" },
+  "/index.html": { file: "index.html", contentType: "text/html; charset=utf-8" },
+  "/web/styles.css": { file: "styles.css", contentType: "text/css; charset=utf-8" },
+  "/web/app.js": { file: "app.js", contentType: "application/javascript; charset=utf-8" },
+};
+
 function sha256(value: string): Buffer {
   return createHash("sha256").update(value, "utf8").digest();
 }
@@ -65,6 +76,15 @@ function setCorsHeaders(req: IncomingMessage, res: ServerResponse): void {
   res.setHeader("Access-Control-Allow-Headers", "Authorization, Content-Type");
   res.setHeader("Access-Control-Max-Age", "86400");
   res.setHeader("Vary", "Origin");
+}
+
+function extractForwardedPrefix(req: IncomingMessage): string {
+  const raw = req.headers["x-forwarded-prefix"];
+  const first = (Array.isArray(raw) ? raw[0] : raw)?.split(",")[0]?.trim() ?? "";
+  if (!first || first === "/") return "";
+  // Allow only safe URL path characters
+  if (!/^\/[a-zA-Z0-9/_-]+$/.test(first) || first.includes("..")) return "";
+  return first.replace(/\/+$/, "");
 }
 
 function sendJson(res: ServerResponse, status: number, payload: unknown): void {
@@ -265,6 +285,34 @@ export async function createIssueHubServer(options: IssueHubServerOptions): Prom
 
     if (req.method === "GET" && pathname === "/health") {
       sendJson(res, 200, { ok: true });
+      return;
+    }
+
+    // Standalone Web UI static assets (unauthenticated shell; API & WS remain password-protected)
+    if ((req.method === "GET" || req.method === "HEAD") && Object.hasOwn(WEB_ASSETS, pathname)) {
+      const asset = WEB_ASSETS[pathname];
+      try {
+        let content: Buffer | string = await readFile(join(WEB_ROOT_DIR, asset.file));
+        if (asset.file === "index.html") {
+          const prefix = extractForwardedPrefix(req);
+          const baseHref = prefix ? `${prefix}/` : "/";
+          const injection = `<base href="${baseHref}" />\n  <script>window.__PASEO_BASE_PATH__ = ${JSON.stringify(prefix)};</script>`;
+          content = Buffer.from(content.toString("utf8").replace("<!--PASEO_BASE-->", injection), "utf8");
+        }
+        res.statusCode = 200;
+        res.setHeader("Content-Type", asset.contentType);
+        res.setHeader("Cache-Control", "no-cache");
+        res.setHeader("X-Content-Type-Options", "nosniff");
+        res.setHeader("Referrer-Policy", "no-referrer");
+        if (req.method === "HEAD") {
+          res.setHeader("Content-Length", content.byteLength);
+          res.end();
+        } else {
+          res.end(content);
+        }
+      } catch {
+        sendJson(res, 404, { ok: false, error: "Web UI asset not found" });
+      }
       return;
     }
 

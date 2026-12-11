@@ -412,4 +412,55 @@ describe("paseo-issue-hub server", () => {
       await hub.close();
     }
   });
+
+  it("serves standalone Web UI assets and blocks unknown or traversal paths", async () => {
+    const store = new SqliteIssueStore(":memory:");
+    const hub = await createIssueHubServer({
+      store,
+      password: "secret-password",
+      pollIntervalMs: 60_000,
+    });
+    const { port } = await hub.listen(0, "127.0.0.1");
+    const baseUrl = `http://127.0.0.1:${port}`;
+
+    try {
+      const indexRes = await fetch(`${baseUrl}/`);
+      assert.equal(indexRes.status, 200);
+      assert.match(indexRes.headers.get("content-type") ?? "", /text\/html/);
+      assert.equal(indexRes.headers.get("x-content-type-options"), "nosniff");
+      const html = await indexRes.text();
+      assert.ok(html.includes('<base href="/" />'));
+      assert.ok(html.includes('<script type="module" src="web/app.js"></script>'));
+
+      const prefixedRes = await fetch(`${baseUrl}/`, {
+        headers: { "X-Forwarded-Prefix": "/issues" },
+      });
+      assert.equal(prefixedRes.status, 200);
+      const prefixedHtml = await prefixedRes.text();
+      assert.ok(prefixedHtml.includes('<base href="/issues/" />'));
+      assert.ok(prefixedHtml.includes('window.__PASEO_BASE_PATH__ = "/issues"'));
+
+      const headRes = await fetch(`${baseUrl}/`, { method: "HEAD" });
+      assert.equal(headRes.status, 200);
+      assert.equal(await headRes.text(), "");
+
+      const cssRes = await fetch(`${baseUrl}/web/styles.css`);
+      assert.equal(cssRes.status, 200);
+      assert.match(cssRes.headers.get("content-type") ?? "", /text\/css/);
+      assert.ok((await cssRes.text()).includes("--accent:"));
+
+      const jsRes = await fetch(`${baseUrl}/web/app.js`);
+      assert.equal(jsRes.status, 200);
+      assert.match(jsRes.headers.get("content-type") ?? "", /application\/javascript/);
+      assert.ok((await jsRes.text()).includes("client.delta"));
+
+      const traversalRes = await fetch(`${baseUrl}/web/../src/cli.ts`);
+      assert.equal(traversalRes.status, 404);
+
+      const unknownRes = await fetch(`${baseUrl}/web/nonexistent.js`);
+      assert.equal(unknownRes.status, 404);
+    } finally {
+      await hub.close();
+    }
+  });
 });

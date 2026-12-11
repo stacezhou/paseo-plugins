@@ -10,6 +10,7 @@ COPY paseo-issue/server ./paseo-issue/server
 COPY paseo-issue-hub/package.json paseo-issue-hub/package-lock.json ./paseo-issue-hub/
 COPY paseo-issue-hub/tsconfig.json ./paseo-issue-hub/
 COPY paseo-issue-hub/src ./paseo-issue-hub/src
+COPY paseo-issue-hub/web ./paseo-issue-hub/web
 
 RUN cd paseo-issue && npm ci --omit=dev --ignore-scripts || true
 RUN cd paseo-issue-hub && npm ci --omit=dev

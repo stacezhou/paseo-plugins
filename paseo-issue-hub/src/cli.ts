@@ -24,6 +24,7 @@ const hub = await createIssueHubServer({
 
 const bound = await hub.listen(port, host);
 console.log(`[paseo-issue-hub] listening on http://${bound.host}:${bound.port}`);
+console.log(`[paseo-issue-hub] standalone Web UI: http://${bound.host === "0.0.0.0" ? "localhost" : bound.host}:${bound.port}/`);
 console.log(`[paseo-issue-hub] sqlite database: ${dbPath}`);
 
 let shuttingDown = false;

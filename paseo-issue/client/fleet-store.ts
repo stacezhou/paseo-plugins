@@ -133,6 +133,10 @@ export class FleetStore {
     this.recomputeVisible();
   }
 
+  getExclusiveHost(): string | null {
+    return this.exclusiveHostId;
+  }
+
   read = (): readonly TrackerHost[] => this.hosts;
   subscribe = (listener: () => void): (() => void) => {
     this.listeners.add(listener);
@@ -173,8 +177,9 @@ export class FleetStore {
   }
 
   requireHost(hostId: string): TrackerHost & { client: NonNullable<TrackerHost["client"]> } {
-    const host = this.hosts.find((h) => h.hostId === hostId);
-    if (!host?.client) throw new Error(`目标主机 ${host?.label ?? hostId} 当前离线。`);
+    const targetId = this.exclusiveHostId ?? hostId;
+    const host = this.hosts.find((h) => h.hostId === targetId);
+    if (!host?.client) throw new Error(`目标主机 ${host?.label ?? targetId} 当前离线。`);
     return host as TrackerHost & { client: NonNullable<TrackerHost["client"]> };
   }
 
@@ -188,7 +193,7 @@ export class FleetStore {
 
 // Paseo evaluates one client bundle per installation. Share only the fleet directory;
 // each entry retains its own installation's RPC capability and lifetime.
-const FLEET = Symbol.for("paseo-goal.fleet.v1");
+const FLEET = Symbol.for("paseo-issue.fleet.v1");
 const globalFleet = globalThis as unknown as Record<symbol, FleetStore | undefined>;
 export const fleetStore = globalFleet[FLEET] ?? (globalFleet[FLEET] = new FleetStore());
 

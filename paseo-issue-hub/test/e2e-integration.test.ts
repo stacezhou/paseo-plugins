@@ -8,6 +8,7 @@ import {
   validateHubUrl,
 } from "../../paseo-issue/shared/hub-protocol.ts";
 import { FleetStore } from "../../paseo-issue/client/fleet-store.ts";
+import { createFleetGoalActions } from "../../paseo-issue/client/fleet-tracker.ts";
 import { connectDirectIssueHub, ISSUE_HUB_HOST_ID, pingIssueHub } from "../../paseo-issue/client/hub-connection.ts";
 import type { FleetBridge } from "../../paseo-issue/server/fleet.ts";
 import { HubDaemonAgent } from "../../paseo-issue/server/hub-client.ts";
@@ -55,9 +56,11 @@ describe("end-to-end Issue Hub + frontend direct client", () => {
       assert.equal(ping.ok, true);
       assert.equal(ping.service, "paseo-issue-hub");
 
-      // Create an issue through FleetStore's Hub RPC adapter
-      const hubHost = fleetStore.requireHost(ISSUE_HUB_HOST_ID);
-      const saved = await hubHost.client.rpc(saveGoal, { title: "Direct Hub UI Issue" });
+      // Create an issue through createFleetGoalActions using a Paseo host ID (e.g. srv_YLJ564_44OKU)
+      // while Hub exclusive mode is active — must route cleanly to issue-hub instead of throwing "离线".
+      const actions = createFleetGoalActions(fleetStore, "srv_YLJ564_44OKU", null);
+      assert.equal(actions.createHostId, ISSUE_HUB_HOST_ID);
+      const saved = await actions.saveGoal({ title: "Direct Hub UI Issue", description: "" });
       assert.equal(saved.goals.length, 1);
       assert.equal(saved.goals[0].identifier, "G-1");
 

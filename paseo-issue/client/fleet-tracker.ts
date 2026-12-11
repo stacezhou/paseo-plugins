@@ -11,13 +11,14 @@ import { fleetStore, goalOwner, localGoalInput, mergeFleet, scopeSnapshot, scope
 
 export function createFleetGoalActions(store: FleetStore, defaultHostId: string, hostFilter: string | null, track: (work: () => Promise<TrackerSnapshot>) => Promise<TrackerSnapshot> = (work) => work()) {
   const hosts = store.read();
-  const createHostId = hostFilter ?? defaultHostId;
+  const exclusiveHostId = store.getExclusiveHost();
+  const createHostId = exclusiveHostId ?? hostFilter ?? defaultHostId;
 
   const run = async (hostId: string, work: (client: ReturnType<FleetStore["requireHost"]>["client"]) => Promise<TrackerSnapshot>) => {
-    const { client } = store.requireHost(hostId);
+    const resolved = store.requireHost(hostId);
     return track(async () => {
-      const next = await work(client);
-      store.apply(hostId, client, next);
+      const next = await work(resolved.client);
+      store.apply(resolved.hostId, resolved.client, next);
       return next;
     });
   };
@@ -80,11 +81,11 @@ export function createFleetGoalActions(store: FleetStore, defaultHostId: string,
       options?: { limit?: number; kind?: "all" | "comment" | "activity" },
     ): Promise<GoalTimelineListOutput> => {
       const { hostId, id } = goalOwner(key);
-      const { client } = store.requireHost(hostId);
-      const res = await client.rpc(listGoalTimeline, { goalId: id, ...options });
+      const resolved = store.requireHost(hostId);
+      const res = await resolved.client.rpc(listGoalTimeline, { goalId: id, ...options });
       return {
         total: res.total,
-        entries: res.entries.map((entry) => scopeTimelineEntry(hostId, entry)),
+        entries: res.entries.map((entry) => scopeTimelineEntry(resolved.hostId, entry)),
       };
     },
     addComment: async (input: {
@@ -98,13 +99,13 @@ export function createFleetGoalActions(store: FleetStore, defaultHostId: string,
       notifyAgent?: boolean;
     }): Promise<{ snapshot: TrackerSnapshot; entry: GoalCommentEntry }> => {
       const { hostId, id } = goalOwner(input.goalId);
-      const { client } = store.requireHost(hostId);
+      const resolved = store.requireHost(hostId);
       let entry!: GoalCommentEntry;
       const snap = await track(async () => {
-        const res = await client.rpc(addGoalComment, { ...input, goalId: id });
-        store.apply(hostId, client, res.snapshot);
-        entry = scopeTimelineEntry(hostId, res.entry) as GoalCommentEntry;
-        return scopeSnapshot(hostId, res.snapshot);
+        const res = await resolved.client.rpc(addGoalComment, { ...input, goalId: id });
+        store.apply(resolved.hostId, resolved.client, res.snapshot);
+        entry = scopeTimelineEntry(resolved.hostId, res.entry) as GoalCommentEntry;
+        return scopeSnapshot(resolved.hostId, res.snapshot);
       });
       return { snapshot: snap, entry };
     },
@@ -121,7 +122,8 @@ export function createFleetGoalActions(store: FleetStore, defaultHostId: string,
 
 export function useFleetGoalTracker(defaultHostId: string, hostFilter: string | null) {
   const hosts = useSyncExternalStore(fleetStore.subscribe, fleetStore.read, fleetStore.read);
-  const snapshot = useMemo(() => mergeFleet(hosts, hostFilter), [hosts, hostFilter]);
+  const effectiveFilter = fleetStore.getExclusiveHost() ? null : hostFilter;
+  const snapshot = useMemo(() => mergeFleet(hosts, effectiveFilter), [hosts, effectiveFilter]);
   const [pending, setPending] = useState(0);
   const track = async (work: () => Promise<TrackerSnapshot>) => {
     setPending((n) => n + 1);
@@ -132,11 +134,11 @@ export function useFleetGoalTracker(defaultHostId: string, hostFilter: string | 
     }
   };
   return {
-    ...createFleetGoalActions(fleetStore, defaultHostId, hostFilter, track),
+    ...createFleetGoalActions(fleetStore, defaultHostId, effectiveFilter, track),
     hosts,
     snapshot,
     busy: pending > 0,
-    loading: !snapshot && !hosts.some((h) => h.error && (!hostFilter || h.hostId === hostFilter)),
-    error: snapshot?.error ?? hosts.filter((h) => h.error && (!hostFilter || h.hostId === hostFilter)).map((h) => `${h.label}: ${h.error}`).join("；"),
+    loading: !snapshot && !hosts.some((h) => h.error && (!effectiveFilter || h.hostId === effectiveFilter)),
+    error: snapshot?.error ?? hosts.filter((h) => h.error && (!effectiveFilter || h.hostId === effectiveFilter)).map((h) => `${h.label}: ${h.error}`).join("；"),
   };
 }

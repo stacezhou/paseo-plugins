@@ -32,6 +32,6 @@ export class FleetScreen {
   }
 }
 
-const SCREEN = Symbol.for("paseo-goal.fleet-screen.v1");
+const SCREEN = Symbol.for("paseo-issue.fleet-screen.v1");
 const shared = globalThis as unknown as Record<symbol, FleetScreen | undefined>;
 export const fleetScreen = shared[SCREEN] ?? (shared[SCREEN] = new FleetScreen());

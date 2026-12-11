@@ -157,15 +157,20 @@ export function IssueHubSettingsScreen({ theme }: PluginSurfaceProps) {
     });
   };
 
+  const hasSavedDeviceHub = Boolean(
+    deviceSettings.status === "ready" && (deviceSettings.values.hubUrl.trim() || deviceSettings.values.password),
+  );
+  const showDeviceHubSection = hostMode === "hub" || hasSavedDeviceHub;
+
   return (
     <View style={{ gap: 16 }}>
       <SettingsSection
-        title="当前主机运行模式（Daemon）"
-        info="三种模式：仅本地、独立 Hub、联邦 Hub（Paseo 联邦，不连公网）。环境变量可用 PASEO_ISSUE_HUB_MODE=local|hub|federated_hub。"
+        title="运行模式"
+        info="支持三种模式：仅本地、联邦 Hub（Paseo 联邦，不连公网）、独立 Hub（公网/自建服务）。环境变量可用 PASEO_ISSUE_HUB_MODE=local|federated_hub|hub。"
       >
         <SettingsCard>
           <SettingsSelect
-            label="运行模式"
+            label="当前主机运行模式"
             hint={MODE_DESCRIPTIONS[hostMode]}
             value={hostMode}
             options={[
@@ -186,6 +191,13 @@ export function IssueHubSettingsScreen({ theme }: PluginSurfaceProps) {
               }
             }}
           />
+
+          {hostMode === "federated_hub" ? (
+            <SettingsRow
+              label="子主机配置说明（如 A → B）"
+              hint="在中心节点 A 上选择「联邦 Hub」；在被连接的子主机 B 上选择「仅本地」即可（B 无需配置任何 Hub 地址）。目标统一保存在中心节点 A 的本机 issues.sqlite。"
+            />
+          ) : null}
 
           {hostMode === "hub" ? (
             <>
@@ -256,59 +268,8 @@ export function IssueHubSettingsScreen({ theme }: PluginSurfaceProps) {
               ) : null}
             </>
           ) : null}
-        </SettingsCard>
-      </SettingsSection>
 
-      <SettingsSection
-        title="独立 Hub 前端直连（当前设备 · 可选）"
-        info="仅在使用「独立 Hub」时需要填写：配置后手机/桌面端直接通过 HTTPS + WSS 读写独立 Hub；使用「仅本地」或「联邦 Hub」时请保持留空。"
-      >
-        <SettingsCard>
-          <View style={{ padding: 12, gap: 10 }}>
-            <View>
-              <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "600" }}>独立 Hub 地址（HTTPS）</Text>
-              <TextInput
-                style={inputStyle}
-                value={deviceUrl}
-                onChangeText={setDeviceUrl}
-                placeholder="https://issues.yourdomain.com"
-                placeholderTextColor={theme.colors.foregroundMuted}
-                autoCapitalize="none"
-                autoCorrect={false}
-              />
-            </View>
-            <View>
-              <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "600" }}>访问密码</Text>
-              <TextInput
-                style={inputStyle}
-                value={devicePassword}
-                onChangeText={setDevicePassword}
-                placeholder="PASEO_ISSUE_HUB_PASSWORD"
-                placeholderTextColor={theme.colors.foregroundMuted}
-                secureTextEntry
-                autoCapitalize="none"
-                autoCorrect={false}
-              />
-            </View>
-          </View>
-          <SettingsAction
-            label="保存设备直连配置"
-            actionLabel="保存"
-            disabled={deviceSettings.status !== "ready" || deviceSettings.saving}
-            onPress={() => void handleSaveDevice()}
-          />
-          <SettingsAction
-            label="测试独立 Hub 连接"
-            actionLabel={testState.kind === "testing" ? "测试中…" : "测试"}
-            disabled={!(deviceUrl.trim() || hostUrl.trim()) || !(devicePassword || hostPassword) || testState.kind === "testing"}
-            onPress={() =>
-              void handleTestConnection(
-                deviceUrl.trim() ? deviceUrl : hostUrl,
-                deviceUrl.trim() ? devicePassword : hostPassword,
-              )
-            }
-          />
-          {testState.kind !== "idle" ? (
+          {!showDeviceHubSection && testState.kind !== "idle" ? (
             <SettingsRow
               label={testState.kind === "error" ? "状态异常" : "状态"}
               hint={testState.kind === "error" ? undefined : testState.message}
@@ -317,6 +278,93 @@ export function IssueHubSettingsScreen({ theme }: PluginSurfaceProps) {
           ) : null}
         </SettingsCard>
       </SettingsSection>
+
+      {showDeviceHubSection ? (
+        <SettingsSection
+          title="独立 Hub 前端直连（当前设备 · 可选）"
+          info={
+            hostMode === "hub"
+              ? "配置后手机/桌面端直接通过 HTTPS + WSS 读写独立 Hub，不依赖任何主机开机；留空则通过已连接主机读取。"
+              : "检测到当前设备仍残留独立 Hub 直连配置。使用「仅本地」或「联邦 Hub」时建议清空，否则前端会优先展示独立 Hub 的数据。"
+          }
+        >
+          <SettingsCard>
+            {hostMode === "hub" ? (
+              <>
+                <View style={{ padding: 12, gap: 10 }}>
+                  <View>
+                    <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "600" }}>独立 Hub 地址（HTTPS）</Text>
+                    <TextInput
+                      style={inputStyle}
+                      value={deviceUrl}
+                      onChangeText={setDeviceUrl}
+                      placeholder="https://issues.yourdomain.com"
+                      placeholderTextColor={theme.colors.foregroundMuted}
+                      autoCapitalize="none"
+                      autoCorrect={false}
+                    />
+                  </View>
+                  <View>
+                    <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "600" }}>访问密码</Text>
+                    <TextInput
+                      style={inputStyle}
+                      value={devicePassword}
+                      onChangeText={setDevicePassword}
+                      placeholder="PASEO_ISSUE_HUB_PASSWORD"
+                      placeholderTextColor={theme.colors.foregroundMuted}
+                      secureTextEntry
+                      autoCapitalize="none"
+                      autoCorrect={false}
+                    />
+                  </View>
+                </View>
+                <SettingsAction
+                  label="保存设备直连配置"
+                  actionLabel="保存"
+                  disabled={deviceSettings.status !== "ready" || deviceSettings.saving}
+                  onPress={() => void handleSaveDevice()}
+                />
+                <SettingsAction
+                  label="测试独立 Hub 连接"
+                  actionLabel={testState.kind === "testing" ? "测试中…" : "测试"}
+                  disabled={!(deviceUrl.trim() || hostUrl.trim()) || !(devicePassword || hostPassword) || testState.kind === "testing"}
+                  onPress={() =>
+                    void handleTestConnection(
+                      deviceUrl.trim() ? deviceUrl : hostUrl,
+                      deviceUrl.trim() ? devicePassword : hostPassword,
+                    )
+                  }
+                />
+              </>
+            ) : (
+              <SettingsAction
+                label="清除当前设备的独立 Hub 直连配置"
+                hint={`当前残留地址：${deviceUrl || "（已配置密码）"}`}
+                actionLabel="清除"
+                disabled={deviceSettings.status !== "ready" || deviceSettings.saving}
+                onPress={() => {
+                  setDeviceUrl("");
+                  setDevicePassword("");
+                  if (deviceSettings.status === "ready") {
+                    const next = { hubUrl: "", password: "" };
+                    void deviceSettings.save(next, deviceSettings.revision).then(() => {
+                      syncDirectIssueHubConnection(next, fleetStore, setTrackerSnapshot);
+                      setTestState({ kind: "ok", message: "已清除设备直连配置，前端将直接读取本地/联邦主机数据。" });
+                    });
+                  }
+                }}
+              />
+            )}
+            {testState.kind !== "idle" ? (
+              <SettingsRow
+                label={testState.kind === "error" ? "状态异常" : "状态"}
+                hint={testState.kind === "error" ? undefined : testState.message}
+                error={testState.kind === "error" ? testState.message : undefined}
+              />
+            ) : null}
+          </SettingsCard>
+        </SettingsSection>
+      ) : null}
     </View>
   );
 }

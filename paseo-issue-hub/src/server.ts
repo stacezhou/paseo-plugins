@@ -378,7 +378,12 @@ export async function createIssueHubServer(options: IssueHubServerOptions): Prom
       }
 
       if (msg.type === "host.sync") {
-        const changed = registry.updateHostSync(authedServerId, msg.agents, msg.sessions);
+        const changed = registry.updateHostSync(
+          authedServerId,
+          msg.agents,
+          msg.sessions,
+          msg.relayedHosts ?? [],
+        );
         if (changed) {
           await tracker.syncFleet().catch(() => undefined);
         }

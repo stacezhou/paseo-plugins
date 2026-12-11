@@ -220,6 +220,7 @@ export const hostToHubMessageSchema = z.discriminatedUnion("type", [
     type: z.literal("host.sync"),
     agents: z.array(hubDiscoveredAgentSchema),
     sessions: z.array(liveSessionSchema),
+    relayedHosts: z.array(hostInfoSchema).optional(),
   }),
   z.object({
     type: z.literal("host.event"),

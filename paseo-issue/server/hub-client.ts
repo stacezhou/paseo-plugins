@@ -236,6 +236,7 @@ export class HubDaemonAgent {
   private readonly idleSyncIntervalMs: number;
   private readonly maxConnectionLifetimeMs: number;
   private readonly allowRemoteControl: boolean;
+  private readonly relayConnectedHosts: boolean;
   private ws: WebSocket | null = null;
   private authed = false;
   private authedServerId = "";
@@ -260,6 +261,7 @@ export class HubDaemonAgent {
     idleSyncIntervalMs?: number;
     maxConnectionLifetimeMs?: number;
     allowRemoteControl?: boolean;
+    relayConnectedHosts?: boolean;
   }) {
     this.config = options.config;
     this.fleet = options.fleet;
@@ -268,6 +270,7 @@ export class HubDaemonAgent {
     this.idleSyncIntervalMs = options.idleSyncIntervalMs ?? 60_000;
     this.maxConnectionLifetimeMs = options.maxConnectionLifetimeMs ?? DEFAULT_WS_MAX_LIFETIME_MS;
     this.allowRemoteControl = Boolean(options.allowRemoteControl);
+    this.relayConnectedHosts = Boolean(options.relayConnectedHosts);
   }
 
   getIdentity(): { serverId: string; hostLabel: string } {
@@ -397,12 +400,23 @@ export class HubDaemonAgent {
       this.serverId = selfId;
       this.hostLabel = res.selfHost.label;
     }
-    // Only report this daemon's OWN local agents/sessions, pruning unrelated metadata/labels and stale closed agents.
-    const ownAgents = res.discovered.filter((a) => a.serverId === selfId || a.serverId === "local");
-    const ownSessions = Object.values(res.liveSessions).filter(
-      (s) => s.serverId === selfId || s.serverId === "local",
+    // Report either this daemon's own agents/sessions, or (when relayConnectedHosts is enabled)
+    // also include Paseo-federated remote hosts reachable through this daemon (e.g. Host A -> Host B).
+    const selectedAgents = this.relayConnectedHosts
+      ? res.discovered
+      : res.discovered.filter((a) => a.serverId === selfId || a.serverId === "local");
+    const selectedSessions = this.relayConnectedHosts
+      ? Object.values(res.liveSessions)
+      : Object.values(res.liveSessions).filter((s) => s.serverId === selfId || s.serverId === "local");
+    const { agents: localAgents, sessions: localSessions } = filterAndPruneAgentsForHubSync(
+      selectedAgents,
+      selectedSessions,
     );
-    const { agents: localAgents, sessions: localSessions } = filterAndPruneAgentsForHubSync(ownAgents, ownSessions);
+    const relayedHosts = this.relayConnectedHosts
+      ? res.hosts
+          .filter((h) => !h.self && h.serverId !== selfId && h.serverId !== "local")
+          .map((h) => ({ ...h, self: false }))
+      : undefined;
     this.hasActiveSessions = localSessions.some(
       (s) => s.status === "running" || s.status === "initializing",
     );
@@ -411,6 +425,7 @@ export class HubDaemonAgent {
       type: "host.sync",
       agents: localAgents,
       sessions: localSessions,
+      ...(relayedHosts ? { relayedHosts } : {}),
     };
     const serialized = JSON.stringify(msg);
     if (!force && serialized === this.lastSyncPayload) {
@@ -554,10 +569,20 @@ export class HubDaemonAgent {
       }
 
       const selfId = this.fleet.getSelfHost().serverId;
+      const requestedTarget = typeof payload.targetServerId === "string" && payload.targetServerId.trim()
+        ? payload.targetServerId.trim()
+        : selfId;
+      const isRelayedTarget = requestedTarget !== selfId && requestedTarget !== "local";
+      if (isRelayedTarget && !this.relayConnectedHosts) {
+        reply(false, undefined, `主机 ${this.hostLabel} 未开启联邦中继，拒绝转发命令到 ${requestedTarget}。`);
+        return;
+      }
+      const targetServerId = isRelayedTarget ? requestedTarget : selfId;
+
       switch (command) {
         case "approvePermission": {
           const ok = await this.fleet.approvePermission(
-            selfId,
+            targetServerId,
             String(payload.agentId),
             typeof payload.requestId === "string" ? payload.requestId : undefined,
           );
@@ -565,13 +590,13 @@ export class HubDaemonAgent {
           break;
         }
         case "sendPrompt": {
-          await this.fleet.sendPrompt(selfId, String(payload.agentId), String(payload.text ?? ""));
+          await this.fleet.sendPrompt(targetServerId, String(payload.agentId), String(payload.text ?? ""));
           reply(true, null);
           break;
         }
         case "dispatchSession": {
           const res = await this.fleet.dispatchSession({
-            serverId: selfId,
+            serverId: targetServerId,
             workspaceId: typeof payload.workspaceId === "string" ? payload.workspaceId : undefined,
             provider: typeof payload.provider === "string" ? payload.provider : undefined,
             title: String(payload.title ?? ""),
@@ -583,7 +608,7 @@ export class HubDaemonAgent {
         }
         case "setAgentGoalMetadata": {
           await this.fleet.setAgentGoalMetadata(
-            selfId,
+            targetServerId,
             String(payload.agentId),
             typeof payload.goalId === "string" ? payload.goalId : null,
             typeof payload.goalLabel === "string" ? payload.goalLabel : null,
@@ -593,7 +618,7 @@ export class HubDaemonAgent {
         }
         case "setAgentObservedComputations": {
           await this.fleet.setAgentObservedComputations(
-            selfId,
+            targetServerId,
             String(payload.agentId),
             (Array.isArray(payload.observations) ? payload.observations : []) as SyncedComputationObservation[],
           );
@@ -601,13 +626,13 @@ export class HubDaemonAgent {
           break;
         }
         case "fetchLastUserMessage": {
-          const text = await this.fleet.fetchLastUserMessage(selfId, String(payload.agentId));
+          const text = await this.fleet.fetchLastUserMessage(targetServerId, String(payload.agentId));
           reply(true, text);
           break;
         }
         case "fetchLastTurnSummary": {
           const text = await this.fleet.fetchLastTurnSummary(
-            selfId,
+            targetServerId,
             String(payload.agentId),
             typeof payload.turnId === "string" ? payload.turnId : null,
           );
@@ -617,7 +642,7 @@ export class HubDaemonAgent {
         case "observeTurnBackgroundWork": {
           const outcome = payload.outcome === "failed" || payload.outcome === "canceled" ? payload.outcome : "completed";
           const res = await this.fleet.fetchBackgroundWorkForTurn(
-            selfId,
+            targetServerId,
             String(payload.agentId),
             typeof payload.turnId === "string" ? payload.turnId : null,
             outcome,

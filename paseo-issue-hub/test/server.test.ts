@@ -308,4 +308,77 @@ describe("paseo-issue-hub server", () => {
     assert.ok(delta);
     assert.deepEqual(applyTrackerDelta(s1, delta), s2);
   });
+
+  it("relays isolated Host B through Host A and routes commands with targetServerId", async () => {
+    const store = new SqliteIssueStore(":memory:");
+    const hub = await createIssueHubServer({
+      store,
+      password: "secret-password",
+      pollIntervalMs: 60_000,
+    });
+    const { port } = await hub.listen(0, "127.0.0.1");
+    const baseUrl = `http://127.0.0.1:${port}`;
+    const wsBase = `ws://127.0.0.1:${port}`;
+
+    let hostAWs: WebSocket | null = null;
+    try {
+      hostAWs = new WebSocket(`${wsBase}/ws/host`);
+      await new Promise<void>((resolve) => hostAWs!.once("open", () => resolve()));
+      const authed = waitForMessage(hostAWs, (m) => m.type === "host.auth_ok");
+      hostAWs.send(JSON.stringify({
+        type: "host.auth",
+        password: "secret-password",
+        serverId: "srv_a",
+        hostLabel: "Host A",
+      }));
+      await authed;
+
+      const forwardedPayloads: Array<Record<string, unknown>> = [];
+      hostAWs.on("message", (raw) => {
+        const msg = JSON.parse(raw.toString("utf8")) as {
+          type?: string;
+          requestId?: string;
+          command?: string;
+          payload?: Record<string, unknown>;
+        };
+        if (msg.type === "host.cmd_request" && msg.requestId) {
+          forwardedPayloads.push(msg.payload ?? {});
+          hostAWs!.send(JSON.stringify({ type: "host.cmd_result", requestId: msg.requestId, ok: true, result: true }));
+        }
+      });
+
+      // Host A reports Host B as a relayed host
+      hostAWs.send(JSON.stringify({
+        type: "host.sync",
+        agents: [],
+        sessions: [],
+        relayedHosts: [{ serverId: "srv_b", label: "Host B (Intranet)", self: false, status: "online" }],
+      }));
+      await new Promise((r) => setTimeout(r, 60));
+
+      const pingRes = await fetch(`${baseUrl}/api/ping`, {
+        headers: { Authorization: "Bearer secret-password" },
+      });
+      const ping = (await pingRes.json()) as { hosts: Array<{ serverId: string; label: string; status: string }> };
+      assert.ok(ping.hosts.some((h) => h.serverId === "srv_a" && h.status === "online"));
+      assert.ok(ping.hosts.some((h) => h.serverId === "srv_b" && h.label === "Host B (Intranet)" && h.status === "online"));
+
+      // Command targeting srv_b is routed via srv_a with targetServerId = "srv_b"
+      const approveRes = await fetch(`${baseUrl}/api/rpc/approveSessionPermission`, {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer secret-password",
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ serverId: "srv_b", agentId: "ag-b1", requestId: "req-b1" }),
+      });
+      assert.equal(approveRes.status, 200);
+      assert.equal(forwardedPayloads.length, 1);
+      assert.equal(forwardedPayloads[0].targetServerId, "srv_b");
+      assert.equal(forwardedPayloads[0].agentId, "ag-b1");
+    } finally {
+      hostAWs?.close();
+      await hub.close();
+    }
+  });
 });

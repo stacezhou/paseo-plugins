@@ -25,6 +25,7 @@ interface HostRecord {
   lastSyncDigest: string;
   agents: HubDiscoveredAgent[];
   sessions: LiveSession[];
+  relayedHosts: HostInfo[];
 }
 
 export interface HubHostRegistryOptions {
@@ -59,21 +60,39 @@ export class HubHostRegistry {
   }
 
   listHosts(): HostInfo[] {
-    const out: HostInfo[] = [];
+    const map = new Map<string, HostInfo>();
+    // Direct connections always take precedence over relayed host records.
     for (const rec of this.hosts.values()) {
-      out.push({
+      map.set(rec.serverId, {
         serverId: rec.serverId,
         label: rec.label,
         self: false,
         status: rec.status,
       });
     }
-    return out;
+    for (const rec of this.hosts.values()) {
+      for (const relayed of rec.relayedHosts) {
+        if (map.has(relayed.serverId)) continue;
+        map.set(relayed.serverId, {
+          serverId: relayed.serverId,
+          label: relayed.label,
+          self: false,
+          status: rec.status === "online" ? relayed.status : "offline",
+        });
+      }
+    }
+    return Array.from(map.values());
   }
 
   getHostLabel(serverId: string): string {
     if (serverId === this.hubId || serverId === "local") return this.hubLabel;
-    return this.hosts.get(serverId)?.label ?? serverId;
+    const direct = this.hosts.get(serverId);
+    if (direct) return direct.label;
+    for (const rec of this.hosts.values()) {
+      const relayed = rec.relayedHosts.find((h) => h.serverId === serverId);
+      if (relayed) return relayed.label;
+    }
+    return serverId;
   }
 
   async refreshHostDirectory(): Promise<HostInfo[]> {
@@ -98,6 +117,7 @@ export class HubHostRegistry {
       lastSyncDigest: "",
       agents: prev?.agents ?? [],
       sessions: prev?.sessions ?? [],
+      relayedHosts: prev?.relayedHosts ?? [],
     });
   }
 
@@ -118,19 +138,25 @@ export class HubHostRegistry {
     if (rec) rec.lastSeenAt = this.now().getTime();
   }
 
-  updateHostSync(serverId: string, agents: HubDiscoveredAgent[], sessions: LiveSession[]): boolean {
+  updateHostSync(
+    serverId: string,
+    agents: HubDiscoveredAgent[],
+    sessions: LiveSession[],
+    relayedHosts: HostInfo[] = [],
+  ): boolean {
     const rec = this.hosts.get(serverId);
     if (!rec) return false;
     rec.lastSeenAt = this.now().getTime();
     const wasOffline = rec.status !== "online";
     rec.status = "online";
-    const digest = JSON.stringify({ agents, sessions });
+    const digest = JSON.stringify({ agents, sessions, relayedHosts });
     if (!wasOffline && digest === rec.lastSyncDigest) {
       return false;
     }
     rec.lastSyncDigest = digest;
     rec.agents = agents;
     rec.sessions = sessions;
+    rec.relayedHosts = relayedHosts;
     return true;
   }
 
@@ -143,21 +169,36 @@ export class HubHostRegistry {
     else pending.reject(new Error(error || "Remote host command failed"));
   }
 
+  private resolveCommandRoute(serverId: string): { rec: HostRecord; relayed: boolean } | null {
+    const direct = this.hosts.get(serverId);
+    if (direct && direct.status === "online" && direct.ws && direct.ws.readyState === 1) {
+      return { rec: direct, relayed: false };
+    }
+    for (const rec of this.hosts.values()) {
+      if (rec.status !== "online" || !rec.ws || rec.ws.readyState !== 1) continue;
+      if (rec.relayedHosts.some((h) => h.serverId === serverId && h.status === "online")) {
+        return { rec, relayed: true };
+      }
+    }
+    return null;
+  }
+
   async sendCommand<T = unknown>(
     serverId: string,
     command: HostCommandName,
     payload: Record<string, unknown>,
   ): Promise<T> {
-    const rec = this.hosts.get(serverId);
-    if (!rec || rec.status !== "online" || !rec.ws || rec.ws.readyState !== 1) {
+    const route = this.resolveCommandRoute(serverId);
+    if (!route) {
       throw new Error(`目标主机 ${serverId} 当前离线，无法执行 ${command}。`);
     }
+    const { rec, relayed } = route;
     const requestId = `cmd-${randomUUID()}`;
     const message: HubToHostMessage = {
       type: "host.cmd_request",
       requestId,
       command,
-      payload,
+      payload: relayed ? { ...payload, targetServerId: serverId } : payload,
     };
 
     return await new Promise<T>((resolve, reject) => {
@@ -188,14 +229,22 @@ export class HubHostRegistry {
     discovered: DiscoveredAgent[];
     liveSessions: Record<string, LiveSession>;
   }> {
+    const directOnlineIds = new Set<string>();
+    for (const rec of this.hosts.values()) {
+      if (rec.status === "online") directOnlineIds.add(rec.serverId);
+    }
+
     const discovered: DiscoveredAgent[] = [];
     const liveSessions: Record<string, LiveSession> = {};
     for (const rec of this.hosts.values()) {
       if (rec.status !== "online") continue;
       for (const a of rec.agents) {
+        // Prefer direct host telemetry if that host is also directly connected to Hub.
+        if (a.serverId !== rec.serverId && directOnlineIds.has(a.serverId)) continue;
         discovered.push(a);
       }
       for (const s of rec.sessions) {
+        if (s.serverId !== rec.serverId && directOnlineIds.has(s.serverId)) continue;
         liveSessions[s.key] = s;
       }
     }

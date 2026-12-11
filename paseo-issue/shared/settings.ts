@@ -35,6 +35,7 @@ export type IssueHubSettings = z.output<typeof issueHubSettingsSchema>;
 
 export const issueHubHostSettingsSchema = issueHubSettingsSchema.extend({
   allowRemoteControl: z.boolean().default(false),
+  relayConnectedHosts: z.boolean().default(false),
 });
 
 export type IssueHubHostSettings = z.output<typeof issueHubHostSettingsSchema>;

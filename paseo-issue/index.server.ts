@@ -50,6 +50,7 @@ function readEnvHubConfig(): IssueHubHostSettings | null {
     hubUrl,
     password,
     allowRemoteControl: parseEnvBool(process.env.PASEO_ISSUE_HUB_ALLOW_REMOTE_CONTROL),
+    relayConnectedHosts: parseEnvBool(process.env.PASEO_ISSUE_HUB_RELAY_HOSTS),
   };
 }
 
@@ -96,8 +97,9 @@ export default function contribute(server: PluginServerContext) {
     }
 
     const allowRemoteControl = Boolean(effective.allowRemoteControl);
+    const relayConnectedHosts = Boolean(effective.relayConnectedHosts);
     const nextConfig: HubConnectionConfig = { hubUrl: safeUrl, password: effective.password };
-    const key = `${safeUrl}\0${effective.password}\0${allowRemoteControl ? "1" : "0"}`;
+    const key = `${safeUrl}\0${effective.password}\0${allowRemoteControl ? "1" : "0"}\0${relayConnectedHosts ? "1" : "0"}`;
     if (key === activeHubKey && hubRuntime) return;
 
     if (hubRuntime) {
@@ -112,6 +114,7 @@ export default function contribute(server: PluginServerContext) {
       getPaseo: () => cachedPaseo,
       syncIntervalMs: SYNC_INTERVAL_MS,
       allowRemoteControl,
+      relayConnectedHosts,
     });
     agent.start();
     hubRuntime = { config: nextConfig, rpc, agent };

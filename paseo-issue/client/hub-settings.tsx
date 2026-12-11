@@ -101,7 +101,12 @@ export function IssueHubSettingsScreen({ theme }: PluginSurfaceProps) {
     }
     const nextAllowRemoteControl = allowRemoteControl ?? hostSettings.values.allowRemoteControl;
     await hostSettings.save(
-      { hubUrl: trimmedUrl, password: passwordValue, allowRemoteControl: nextAllowRemoteControl },
+      {
+        hubUrl: trimmedUrl,
+        password: passwordValue,
+        allowRemoteControl: nextAllowRemoteControl,
+        relayConnectedHosts: hostSettings.values.relayConnectedHosts,
+      },
       hostSettings.revision,
     );
     setTestState({
@@ -215,18 +220,32 @@ export function IssueHubSettingsScreen({ theme }: PluginSurfaceProps) {
             }}
           />
           {hostSettings.status === "ready" ? (
-            <SettingsSwitch
-              label="允许 Hub 远程控制本机（高风险）"
-              hint="默认关闭以防公网 Hub 泄露导致远程控机：仅上报状态、同步绑定元数据并允许 MCP 读写。开启后允许 Hub 向本机派发会话、发送 Prompt 和批准权限。"
-              value={hostSettings.values.allowRemoteControl}
-              disabled={hostSettings.saving}
-              onValueChange={(next) => {
-                void hostSettings.save(
-                  { ...hostSettings.values, allowRemoteControl: next },
-                  hostSettings.revision,
-                );
-              }}
-            />
+            <>
+              <SettingsSwitch
+                label="代理上报已连接的子主机（联邦中继）"
+                hint="适用于 A → B 且 B 无法访问 Hub 的网络环境：开启后，当前主机会将 Paseo 联邦中已连接且未直连 Hub 的远程主机（如 B）的会话与后台任务一并同步到 Hub，并代转指令。"
+                value={hostSettings.values.relayConnectedHosts}
+                disabled={hostSettings.saving}
+                onValueChange={(next) => {
+                  void hostSettings.save(
+                    { ...hostSettings.values, relayConnectedHosts: next },
+                    hostSettings.revision,
+                  );
+                }}
+              />
+              <SettingsSwitch
+                label="允许 Hub 远程控制本机（高风险）"
+                hint="默认关闭以防公网 Hub 泄露导致远程控机：仅上报状态、同步绑定元数据并允许 MCP 读写。开启后允许 Hub 向本机（及代理的子主机）派发会话、发送 Prompt 和批准权限。"
+                value={hostSettings.values.allowRemoteControl}
+                disabled={hostSettings.saving}
+                onValueChange={(next) => {
+                  void hostSettings.save(
+                    { ...hostSettings.values, allowRemoteControl: next },
+                    hostSettings.revision,
+                  );
+                }}
+              />
+            </>
           ) : null}
         </SettingsCard>
       </SettingsSection>

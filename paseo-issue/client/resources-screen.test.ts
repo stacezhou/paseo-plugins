@@ -395,12 +395,17 @@ describe("ResourcesScreen Alerts/List tabs, Detail page & Agent registration", (
     assert.match(view.text, /空闲 1 \/ 2 卡/);
     assert.match(view.text, /codex · antigravity/);
 
-    // 3-layer occupancy: Goal, Session, Background Job
-    assert.match(view.text, /1\. 目标占用/);
+    // 3-layer occupancy switched via tabs: Goals -> Sessions -> Background Jobs
     assert.match(view.text, /G-1 · 核心训练目标/);
-    assert.match(view.text, /2\. 会话占用/);
+    assert.doesNotMatch(view.text, /Codex 训练会话/);
+
+    const sessionsTab = view.find("Pressable", (n) => n.props.accessibilityRole === "tab" && textOf(n).includes("会话"));
+    sessionsTab.props.onPress();
     assert.match(view.text, /Codex 训练会话/);
-    assert.match(view.text, /3\. 后台任务与产物占用/);
+    assert.doesNotMatch(view.text, /LoRA 微调后台作业/);
+
+    const jobsTab = view.find("Pressable", (n) => n.props.accessibilityRole === "tab" && textOf(n).includes("后台任务"));
+    jobsTab.props.onPress();
     assert.match(view.text, /LoRA 微调后台作业/);
     assert.match(view.text, /训练缓存目录/);
 

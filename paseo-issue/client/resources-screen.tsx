@@ -320,6 +320,7 @@ export function ResourcesScreen({
 
   const [activeTab, setActiveTab] = useState<"alerts" | "list">("list");
   const [selectedResourceId, setSelectedResourceId] = useState<string | null>(null);
+  const [occupancyTab, setOccupancyTab] = useState<"goals" | "sessions" | "jobs">("goals");
   const [historyRange, setHistoryRange] = useState<"24h" | "7d">("7d");
   const [showAgentGuide, setShowAgentGuide] = useState(false);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
@@ -656,7 +657,7 @@ export function ResourcesScreen({
           ) : null}
         </View>
 
-        {/* Three-Layer Occupancy Section */}
+        {/* Three-Layer Occupancy Section (Tabbed) */}
         <View
           style={{
             padding: 14,
@@ -667,113 +668,164 @@ export function ResourcesScreen({
             gap: 12,
           }}
         >
-          <Text style={{ fontSize: 13.5, fontWeight: "700", color: colors.foreground }}>
-            占用情况（目标 / 会话 / 后台任务）
-          </Text>
+          <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
+            <Text style={{ fontSize: 13.5, fontWeight: "700", color: colors.foreground }}>占用情况</Text>
+            <View
+              accessibilityRole="tablist"
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 2,
+                padding: 2,
+                borderRadius: 7,
+                backgroundColor: palette.subtle,
+                borderWidth: hairline(),
+                borderColor: palette.border,
+              }}
+            >
+              {(
+                [
+                  { id: "goals" as const, label: "目标", count: goalOccupancy.size },
+                  { id: "sessions" as const, label: "会话", count: sessionLeases.length + hostLiveSessions.length },
+                  { id: "jobs" as const, label: "后台任务", count: jobLeases.length + hostComputations.length },
+                ]
+              ).map((tab) => {
+                const active = occupancyTab === tab.id;
+                return (
+                  <Pressable
+                    key={tab.id}
+                    accessibilityRole="tab"
+                    accessibilityState={{ selected: active }}
+                    onPress={() => setOccupancyTab(tab.id)}
+                    style={{
+                      height: 24,
+                      paddingHorizontal: 9,
+                      borderRadius: 5,
+                      flexDirection: "row",
+                      alignItems: "center",
+                      gap: 4,
+                      backgroundColor: active ? palette.surface : "transparent",
+                      borderWidth: active ? hairline() : 0,
+                      borderColor: active ? palette.border : "transparent",
+                    }}
+                  >
+                    <Text
+                      style={{
+                        fontSize: 12,
+                        fontWeight: active ? "600" : "500",
+                        color: active ? colors.foreground : colors.foregroundMuted,
+                      }}
+                    >
+                      {tab.label}
+                    </Text>
+                    <Text style={{ fontSize: 10.5, fontFamily: MONO_FONT, color: colors.foregroundMuted }}>
+                      {tab.count}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+          </View>
 
           {/* Layer 1: Goals */}
-          <View style={{ gap: 6 }}>
-            <Text style={{ fontSize: 11.5, fontWeight: "700", color: colors.accent }}>
-              1. 目标占用 ({goalOccupancy.size})
-            </Text>
-            {goalOccupancy.size === 0 ? (
-              <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>当前无目标直接占用或排队此资源</Text>
-            ) : (
-              [...goalOccupancy.values()].map((row) => {
-                const g = goalsById.get(row.issueId);
-                return (
-                  <View
-                    key={row.issueId}
-                    style={{
-                      flexDirection: "row",
-                      justifyContent: "space-between",
-                      alignItems: "center",
-                      paddingHorizontal: 10,
-                      paddingVertical: 6,
-                      borderRadius: 7,
-                      backgroundColor: palette.subtle,
-                    }}
-                  >
-                    <Text style={{ fontSize: 12, fontWeight: "600", color: colors.foreground, flex: 1 }}>
-                      {g?.identifier ?? row.issueId} {g?.title ? `· ${g.title}` : ""}
-                    </Text>
-                    <Text style={{ fontSize: 11.5, fontFamily: MONO_FONT, color: colors.foregroundMuted }}>
-                      活跃 {row.activeAmount}{res.unit}
-                      {row.queuedCount > 0 ? ` · 排队 ${row.queuedCount}` : ""}
-                    </Text>
-                  </View>
-                );
-              })
-            )}
-          </View>
+          {occupancyTab === "goals" ? (
+            <View style={{ gap: 6 }}>
+              {goalOccupancy.size === 0 ? (
+                <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>当前无目标直接占用或排队此资源</Text>
+              ) : (
+                [...goalOccupancy.values()].map((row) => {
+                  const g = goalsById.get(row.issueId);
+                  return (
+                    <View
+                      key={row.issueId}
+                      style={{
+                        flexDirection: "row",
+                        justifyContent: "space-between",
+                        alignItems: "center",
+                        paddingHorizontal: 10,
+                        paddingVertical: 6,
+                        borderRadius: 7,
+                        backgroundColor: palette.subtle,
+                      }}
+                    >
+                      <Text style={{ fontSize: 12, fontWeight: "600", color: colors.foreground, flex: 1 }}>
+                        {g?.identifier ?? row.issueId} {g?.title ? `· ${g.title}` : ""}
+                      </Text>
+                      <Text style={{ fontSize: 11.5, fontFamily: MONO_FONT, color: colors.foregroundMuted }}>
+                        活跃 {row.activeAmount}{res.unit}
+                        {row.queuedCount > 0 ? ` · 排队 ${row.queuedCount}` : ""}
+                      </Text>
+                    </View>
+                  );
+                })
+              )}
+            </View>
+          ) : null}
 
           {/* Layer 2: Sessions */}
-          <View style={{ gap: 6 }}>
-            <Text style={{ fontSize: 11.5, fontWeight: "700", color: colors.statusSuccess }}>
-              2. 会话占用 ({sessionLeases.length + hostLiveSessions.length})
-            </Text>
-            {sessionLeases.length === 0 && hostLiveSessions.length === 0 ? (
-              <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>当前无活跃 Agent 会话占用</Text>
-            ) : (
-              <>
-                {sessionLeases.map((lease) => (
-                  <View
-                    key={lease.id}
-                    style={{
-                      flexDirection: "row",
-                      justifyContent: "space-between",
-                      alignItems: "center",
-                      paddingHorizontal: 10,
-                      paddingVertical: 6,
-                      borderRadius: 7,
-                      backgroundColor: palette.subtle,
-                      gap: 8,
-                    }}
-                  >
-                    <Text style={{ fontSize: 12, color: colors.foreground, flex: 1 }}>
-                      {lease.title} ({lease.ownerId.slice(0, 12)}) · {lease.amount}{res.unit} [{lease.status}]
-                    </Text>
-                    <ActionBtn
-                      label="释放"
-                      size="xs"
-                      variant="outline"
-                      disabled={busy}
-                      onPress={() => void handleLeaseTransition(lease.id, "release")}
-                      colors={colors}
-                      palette={palette}
-                    />
-                  </View>
-                ))}
-                {hostLiveSessions.map((sess) => (
-                  <View
-                    key={`${sess.serverId}:${sess.agentId}`}
-                    style={{
-                      flexDirection: "row",
-                      justifyContent: "space-between",
-                      alignItems: "center",
-                      paddingHorizontal: 10,
-                      paddingVertical: 6,
-                      borderRadius: 7,
-                      backgroundColor: palette.subtle,
-                    }}
-                  >
-                    <Text style={{ fontSize: 12, color: colors.foreground, flex: 1 }}>
-                      {sess.title || sess.agentId.slice(0, 10)}
-                    </Text>
-                    <Text style={{ fontSize: 11, fontFamily: MONO_FONT, color: colors.statusSuccess }}>
-                      {sess.provider || "agent"} · {sess.status}
-                    </Text>
-                  </View>
-                ))}
-              </>
-            )}
-          </View>
+          {occupancyTab === "sessions" ? (
+            <View style={{ gap: 6 }}>
+              {sessionLeases.length === 0 && hostLiveSessions.length === 0 ? (
+                <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>当前无活跃 Agent 会话占用</Text>
+              ) : (
+                <>
+                  {sessionLeases.map((lease) => (
+                    <View
+                      key={lease.id}
+                      style={{
+                        flexDirection: "row",
+                        justifyContent: "space-between",
+                        alignItems: "center",
+                        paddingHorizontal: 10,
+                        paddingVertical: 6,
+                        borderRadius: 7,
+                        backgroundColor: palette.subtle,
+                        gap: 8,
+                      }}
+                    >
+                      <Text style={{ fontSize: 12, color: colors.foreground, flex: 1 }}>
+                        {lease.title} ({lease.ownerId.slice(0, 12)}) · {lease.amount}{res.unit} [{lease.status}]
+                      </Text>
+                      <ActionBtn
+                        label="释放"
+                        size="xs"
+                        variant="outline"
+                        disabled={busy}
+                        onPress={() => void handleLeaseTransition(lease.id, "release")}
+                        colors={colors}
+                        palette={palette}
+                      />
+                    </View>
+                  ))}
+                  {hostLiveSessions.map((sess) => (
+                    <View
+                      key={`${sess.serverId}:${sess.agentId}`}
+                      style={{
+                        flexDirection: "row",
+                        justifyContent: "space-between",
+                        alignItems: "center",
+                        paddingHorizontal: 10,
+                        paddingVertical: 6,
+                        borderRadius: 7,
+                        backgroundColor: palette.subtle,
+                      }}
+                    >
+                      <Text style={{ fontSize: 12, color: colors.foreground, flex: 1 }}>
+                        {sess.title || sess.agentId.slice(0, 10)}
+                      </Text>
+                      <Text style={{ fontSize: 11, fontFamily: MONO_FONT, color: colors.statusSuccess }}>
+                        {sess.provider || "agent"} · {sess.status}
+                      </Text>
+                    </View>
+                  ))}
+                </>
+              )}
+            </View>
+          ) : null}
 
           {/* Layer 3: Background Jobs & Artifacts */}
-          <View style={{ gap: 6 }}>
-            <Text style={{ fontSize: 11.5, fontWeight: "700", color: colors.statusWarning }}>
-              3. 后台任务与产物占用 ({jobLeases.length + hostComputations.length})
-            </Text>
+          {occupancyTab === "jobs" ? (
+            <View style={{ gap: 6 }}>
             {jobLeases.length === 0 && hostComputations.length === 0 ? (
               <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>当前无后台任务或大文件产物占用</Text>
             ) : (
@@ -877,6 +929,7 @@ export function ResourcesScreen({
               </>
             )}
           </View>
+          ) : null}
 
           {/* Priority Queue Summary */}
           {queuedEntries.length > 0 ? (

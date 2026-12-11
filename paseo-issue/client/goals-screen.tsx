@@ -11,7 +11,6 @@ import { IssueViewControls, hasIssueFilters } from "./issue-view-controls";
 import { DEFAULT_ISSUE_VIEW, DEFAULT_INBOX_VIEW, type IssueViewOptions } from "./issue-view-options";
 import { parseQuickGoalInput } from "../shared/labels";
 import { goalKey, goalOwner } from "./fleet-store";
-import { fleetScreen } from "./fleet-screen";
 import { useFleetGoalTracker } from "./fleet-tracker";
 import { GoalDetail } from "./goal-detail";
 import { useLiveClock } from "./goal-store";
@@ -32,7 +31,7 @@ import {
   type IssueScope,
 } from "./linear-view-model";
 import { ActionBtn, ModeSwitch, MONO_FONT, ProviderBadge, RowCheckbox, StatusRing, WorkingCapsule } from "./primitives";
-import { ResourceProposalsBanner, ResourceStrip } from "./resources-screen";
+import { ResourceProposalsBanner } from "./resources-screen";
 import { openGoalSession } from "./session-navigation";
 import { buildPalette, formatShortRelativeTime, hairline, labelDotColor, STATUS_META, type Colors, type GoalPalette } from "./theme";
 import { borderlessInputStyle, extractEventModifiers, useWebEscapeKey } from "./web";
@@ -1207,7 +1206,6 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
             </View>
           </View>
 
-          <ResourceStrip onOpenResources={() => fleetScreen.open({ screenId: "resources" })} colors={colors} palette={palette} />
           <ResourceProposalsBanner colors={colors} palette={palette} />
 
           {inboxOverflowOpen ? (
@@ -1924,8 +1922,6 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
           </>
         )}
       </View>
-
-      <ResourceStrip onOpenResources={() => fleetScreen.open({ screenId: "resources" })} colors={colors} palette={palette} />
 
       {hasNonDefaultFilter && !isSelecting ? (
         <ScrollView horizontal showsHorizontalScrollIndicator={false}

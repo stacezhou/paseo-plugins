@@ -6,6 +6,7 @@ import {
   SettingsCard,
   SettingsRow,
   SettingsSection,
+  SettingsSwitch,
 } from "@getpaseo/plugin/client/ui";
 import { validateHubUrl } from "../shared/hub-protocol";
 import { issueHubDeviceSettings, issueHubHostSettings } from "../shared/settings";
@@ -87,7 +88,7 @@ export function IssueHubSettingsScreen({ theme }: PluginSurfaceProps) {
     }
   };
 
-  const handleSaveHost = async (urlValue: string, passwordValue: string) => {
+  const handleSaveHost = async (urlValue: string, passwordValue: string, allowRemoteControl?: boolean) => {
     if (hostSettings.status !== "ready") return;
     const trimmedUrl = urlValue.trim();
     if (trimmedUrl) {
@@ -98,7 +99,11 @@ export function IssueHubSettingsScreen({ theme }: PluginSurfaceProps) {
         return;
       }
     }
-    await hostSettings.save({ hubUrl: trimmedUrl, password: passwordValue }, hostSettings.revision);
+    const nextAllowRemoteControl = allowRemoteControl ?? hostSettings.values.allowRemoteControl;
+    await hostSettings.save(
+      { hubUrl: trimmedUrl, password: passwordValue, allowRemoteControl: nextAllowRemoteControl },
+      hostSettings.revision,
+    );
     setTestState({
       kind: "ok",
       message: trimmedUrl ? "已保存当前主机配置，daemon 将通过 WSS 自动连接 Issue Hub。" : "已清空当前主机配置，daemon 已切回本地模式。",
@@ -209,6 +214,20 @@ export function IssueHubSettingsScreen({ theme }: PluginSurfaceProps) {
               void handleSaveHost(deviceUrl, devicePassword);
             }}
           />
+          {hostSettings.status === "ready" ? (
+            <SettingsSwitch
+              label="允许 Hub 远程控制本机（高风险）"
+              hint="默认关闭以防公网 Hub 泄露导致远程控机：仅上报状态、同步绑定元数据并允许 MCP 读写。开启后允许 Hub 向本机派发会话、发送 Prompt 和批准权限。"
+              value={hostSettings.values.allowRemoteControl}
+              disabled={hostSettings.saving}
+              onValueChange={(next) => {
+                void hostSettings.save(
+                  { ...hostSettings.values, allowRemoteControl: next },
+                  hostSettings.revision,
+                );
+              }}
+            />
+          ) : null}
         </SettingsCard>
       </SettingsSection>
     </View>

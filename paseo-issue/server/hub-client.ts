@@ -5,6 +5,7 @@ import type {
 } from "../shared/contracts.ts";
 import {
   HUB_RPC_DEFINITIONS,
+  REMOTE_CONTROL_HOST_COMMANDS,
   hubPingOutputSchema,
   hubRpcEnvelopeSchema,
   hubToClientMessageSchema,
@@ -12,6 +13,7 @@ import {
   normalizeHubUrl,
   toHubWebSocketUrl,
   validateHubUrl,
+  type HostCommandName,
   type HostToHubMessage,
   type HubConnectionConfig,
   type HubPingOutput,
@@ -204,6 +206,7 @@ export class HubDaemonAgent {
   private readonly getPaseo: () => PaseoApi | null;
   private readonly activeSyncIntervalMs: number;
   private readonly idleSyncIntervalMs: number;
+  private readonly allowRemoteControl: boolean;
   private ws: WebSocket | null = null;
   private authed = false;
   private stopped = false;
@@ -222,12 +225,14 @@ export class HubDaemonAgent {
     getPaseo: () => PaseoApi | null;
     syncIntervalMs?: number;
     idleSyncIntervalMs?: number;
+    allowRemoteControl?: boolean;
   }) {
     this.config = options.config;
     this.fleet = options.fleet;
     this.getPaseo = options.getPaseo;
     this.activeSyncIntervalMs = options.syncIntervalMs ?? 15_000;
     this.idleSyncIntervalMs = options.idleSyncIntervalMs ?? 60_000;
+    this.allowRemoteControl = Boolean(options.allowRemoteControl);
   }
 
   getIdentity(): { serverId: string; hostLabel: string } {
@@ -440,6 +445,15 @@ export class HubDaemonAgent {
     };
 
     try {
+      if (REMOTE_CONTROL_HOST_COMMANDS.has(command as HostCommandName) && !this.allowRemoteControl) {
+        reply(
+          false,
+          undefined,
+          `主机 ${this.hostLabel} 未开启 Issue Hub 远程控制，已拒绝执行 ${command}。如需启用，请在该主机的 Issue Hub 设置中打开「允许 Hub 远程控制本机」或设置 PASEO_ISSUE_HUB_ALLOW_REMOTE_CONTROL=true。`,
+        );
+        return;
+      }
+
       const selfId = this.fleet.getSelfHost().serverId;
       switch (command) {
         case "approvePermission": {

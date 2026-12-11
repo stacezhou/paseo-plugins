@@ -33,6 +33,12 @@ export const issueHubSettingsSchema = z.object({
 
 export type IssueHubSettings = z.output<typeof issueHubSettingsSchema>;
 
+export const issueHubHostSettingsSchema = issueHubSettingsSchema.extend({
+  allowRemoteControl: z.boolean().default(false),
+});
+
+export type IssueHubHostSettings = z.output<typeof issueHubHostSettingsSchema>;
+
 export const issueHubDeviceSettings = defineSettings({
   id: "issue-hub",
   scope: "device",
@@ -44,5 +50,5 @@ export const issueHubHostSettings = defineSettings({
   id: "issue-hub-host",
   scope: "host",
   version: 1,
-  schema: issueHubSettingsSchema,
+  schema: issueHubHostSettingsSchema,
 });

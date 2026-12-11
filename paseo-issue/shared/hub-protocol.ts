@@ -184,6 +184,16 @@ export const hostCommandNameSchema = z.enum([
 
 export type HostCommandName = z.output<typeof hostCommandNameSchema>;
 
+/**
+ * High-privilege commands that mutate or drive local agents on a daemon.
+ * Rejected by default on the daemon unless `allowRemoteControl` is explicitly enabled.
+ */
+export const REMOTE_CONTROL_HOST_COMMANDS: ReadonlySet<HostCommandName> = new Set<HostCommandName>([
+  "approvePermission",
+  "sendPrompt",
+  "dispatchSession",
+]);
+
 export const hostToHubMessageSchema = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("host.auth"),

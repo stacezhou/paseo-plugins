@@ -4,6 +4,8 @@ import { saveGoal, type TrackerSnapshot } from "../../paseo-issue/shared/contrac
 import { toHubWebSocketUrl, validateHubUrl } from "../../paseo-issue/shared/hub-protocol.ts";
 import { FleetStore } from "../../paseo-issue/client/fleet-store.ts";
 import { connectDirectIssueHub, ISSUE_HUB_HOST_ID, pingIssueHub } from "../../paseo-issue/client/hub-connection.ts";
+import type { FleetBridge } from "../../paseo-issue/server/fleet.ts";
+import { HubDaemonAgent } from "../../paseo-issue/server/hub-client.ts";
 import { SqliteIssueStore } from "../src/sqlite-store.ts";
 import { createIssueHubServer } from "../src/server.ts";
 
@@ -66,6 +68,126 @@ describe("end-to-end Issue Hub + frontend direct client", () => {
       // Local host becomes visible again after disconnecting Hub mode
       assert.ok(fleetStore.read().some((h) => h.hostId === "srv_local"));
       localReg.dispose();
+      await hub.close();
+    }
+  });
+
+  it("blocks remote control commands by default on HubDaemonAgent and allows them when opted in", async () => {
+    const store = new SqliteIssueStore(":memory:");
+    const hub = await createIssueHubServer({
+      store,
+      password: "e2e-password",
+      pollIntervalMs: 60_000,
+    });
+    const { port } = await hub.listen(0, "127.0.0.1");
+    const hubUrl = `http://127.0.0.1:${port}`;
+
+    const calls: string[] = [];
+    const makeMockFleet = (serverId: string, label: string): FleetBridge =>
+      ({
+        getSelfHost: () => ({ serverId, label }),
+        refreshHostDirectory: async () => [],
+        syncAllHosts: async () => ({
+          selfHost: { serverId, label },
+          hosts: [],
+          discovered: [],
+          liveSessions: {},
+        }),
+        approvePermission: async () => {
+          calls.push(`${serverId}:approvePermission`);
+          return true;
+        },
+        sendPrompt: async () => {
+          calls.push(`${serverId}:sendPrompt`);
+        },
+        dispatchSession: async () => {
+          calls.push(`${serverId}:dispatchSession`);
+          return {
+            serverId,
+            hostLabel: label,
+            agentId: "agent-new",
+            workspaceId: null,
+            workspaceName: null,
+            title: "t",
+            provider: "codex",
+          };
+        },
+        setAgentGoalMetadata: async () => {
+          calls.push(`${serverId}:setAgentGoalMetadata`);
+        },
+      }) as unknown as FleetBridge;
+
+    const lockedAgent = new HubDaemonAgent({
+      config: { hubUrl, password: "e2e-password" },
+      fleet: makeMockFleet("srv_locked", "Locked Mac"),
+      getPaseo: () => null,
+      syncIntervalMs: 60_000,
+    });
+    const unlockedAgent = new HubDaemonAgent({
+      config: { hubUrl, password: "e2e-password" },
+      fleet: makeMockFleet("srv_unlocked", "Unlocked Mac"),
+      getPaseo: () => null,
+      syncIntervalMs: 60_000,
+      allowRemoteControl: true,
+    });
+
+    lockedAgent.start();
+    unlockedAgent.start();
+
+    try {
+      // Wait for both daemons to authenticate
+      const deadline = Date.now() + 3000;
+      while ((!lockedAgent.isConnected() || !unlockedAgent.isConnected()) && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      assert.equal(lockedAgent.isConnected(), true);
+      assert.equal(unlockedAgent.isConnected(), true);
+
+      // Default (allowRemoteControl=false): high-privilege commands are rejected
+      await assert.rejects(
+        () => hub.registry.approvePermission("srv_locked", "agent-1", "req-1"),
+        /未开启 Issue Hub 远程控制/,
+      );
+      await assert.rejects(
+        () => hub.registry.sendPrompt("srv_locked", "agent-1", "hello"),
+        /未开启 Issue Hub 远程控制/,
+      );
+      await assert.rejects(
+        () =>
+          hub.registry.dispatchSession({
+            serverId: "srv_locked",
+            title: "t",
+            prompt: "p",
+            goalId: "goal-1",
+          }),
+        /未开启 Issue Hub 远程控制/,
+      );
+      assert.deepEqual(
+        calls.filter((c) => c.startsWith("srv_locked:")),
+        [],
+      );
+
+      // Safe metadata sync command still works even when remote control is off
+      await hub.registry.setAgentGoalMetadata("srv_locked", "agent-1", "goal-1", "G-1");
+      assert.ok(calls.includes("srv_locked:setAgentGoalMetadata"));
+
+      // Opted-in (allowRemoteControl=true): control commands succeed
+      const approved = await hub.registry.approvePermission("srv_unlocked", "agent-1", "req-1");
+      assert.equal(approved, true);
+      await hub.registry.sendPrompt("srv_unlocked", "agent-1", "hello");
+      const dispatched = await hub.registry.dispatchSession({
+        serverId: "srv_unlocked",
+        title: "t",
+        prompt: "p",
+        goalId: "goal-1",
+      });
+      assert.equal(dispatched.agentId, "agent-new");
+      assert.ok(calls.includes("srv_unlocked:approvePermission"));
+      assert.ok(calls.includes("srv_unlocked:sendPrompt"));
+      assert.ok(calls.includes("srv_unlocked:dispatchSession"));
+    } finally {
+      lockedAgent.stop();
+      unlockedAgent.stop();
       await hub.close();
     }
   });

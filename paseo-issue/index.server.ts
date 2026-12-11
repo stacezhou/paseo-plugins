@@ -20,7 +20,7 @@ import {
   unbindSession,
 } from "./shared/contracts.ts";
 import { validateHubUrl, type HubConnectionConfig } from "./shared/hub-protocol.ts";
-import { issueHubHostSettings, notificationSettings } from "./shared/settings.ts";
+import { issueHubHostSettings, notificationSettings, type IssueHubHostSettings } from "./shared/settings.ts";
 import { FleetBridge, type PaseoApi } from "./server/fleet.ts";
 import { registerTrackerHooks, type HubRuntime } from "./server/hooks.ts";
 import {
@@ -36,11 +36,21 @@ import { createGoalNotifier } from "./server/notifications.ts";
 
 const SYNC_INTERVAL_MS = 12_000;
 
-function readEnvHubConfig(): HubConnectionConfig | null {
+function parseEnvBool(raw: string | undefined): boolean {
+  if (!raw) return false;
+  const normalized = raw.trim().toLowerCase();
+  return normalized === "1" || normalized === "true" || normalized === "yes" || normalized === "on";
+}
+
+function readEnvHubConfig(): IssueHubHostSettings | null {
   const hubUrl = process.env.PASEO_ISSUE_HUB_URL?.trim() ?? "";
   const password = process.env.PASEO_ISSUE_HUB_PASSWORD ?? "";
   if (!hubUrl || !password) return null;
-  return { hubUrl, password };
+  return {
+    hubUrl,
+    password,
+    allowRemoteControl: parseEnvBool(process.env.PASEO_ISSUE_HUB_ALLOW_REMOTE_CONTROL),
+  };
 }
 
 export default function contribute(server: PluginServerContext) {
@@ -65,7 +75,7 @@ export default function contribute(server: PluginServerContext) {
     }
   };
 
-  const applyHubConfig = (raw: HubConnectionConfig | null) => {
+  const applyHubConfig = (raw: IssueHubHostSettings | null) => {
     const effective = isHubConfigured(raw) ? raw : readEnvHubConfig();
     if (!isHubConfigured(effective)) {
       if (hubRuntime) {
@@ -84,8 +94,9 @@ export default function contribute(server: PluginServerContext) {
       return;
     }
 
+    const allowRemoteControl = Boolean(effective.allowRemoteControl);
     const nextConfig: HubConnectionConfig = { hubUrl: safeUrl, password: effective.password };
-    const key = `${safeUrl}\0${effective.password}`;
+    const key = `${safeUrl}\0${effective.password}\0${allowRemoteControl ? "1" : "0"}`;
     if (key === activeHubKey && hubRuntime) return;
 
     if (hubRuntime) {
@@ -99,6 +110,7 @@ export default function contribute(server: PluginServerContext) {
       fleet,
       getPaseo: () => cachedPaseo,
       syncIntervalMs: SYNC_INTERVAL_MS,
+      allowRemoteControl,
     });
     agent.start();
     hubRuntime = { config: nextConfig, rpc, agent };

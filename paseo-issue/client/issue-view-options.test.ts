@@ -8,7 +8,7 @@ import {
 } from "./issue-view-options.ts";
 import {
   buildInboxItems, computeIssueGroups, computeRangeSelection, filterInboxItems,
-  flattenIssueGroup, getDisplayedIssueIds, groupInboxItems, resolveInitialView,
+  getDisplayedIssueIds, groupInboxItems, resolveInitialView,
   type InboxItem, type IssueFilters,
 } from "./linear-view-model.ts";
 
@@ -179,17 +179,16 @@ describe("grouping, hierarchy and Inbox events", () => {
     assert.deepEqual(getDisplayedIssueIds(ungrouped, {}), ["running", "review", "done", "unset"]);
   });
 
-  it("renders a three-level hierarchy exactly once and uses the same order for range selection", () => {
+  it("lists nested sub-issues flat in sorted order and uses the same order for range selection", () => {
     const goals = [goal("grandchild", { parentId: "child", priority: 1 }),
       goal("child", { parentId: "root", priority: 2 }), goal("root", { priority: 3 }),
       goal("sibling", { parentId: "root", priority: 4 }), goal("other")];
     const groups = groupGoals(goals);
-    const flat = flattenIssueGroup(groups[0]);
-    assert.deepEqual(flat.map(({ goal: g, depth }) => [g.id, depth]), [["root", 0], ["child", 1], ["grandchild", 2], ["sibling", 1], ["other", 0]]);
+    assert.deepEqual(groups[0].items.map((g) => g.id), ["grandchild", "child", "root", "sibling", "other"]);
     const ids = getDisplayedIssueIds(groups, {});
     assert.equal(new Set(ids).size, goals.length);
-    assert.deepEqual(ids, flat.map(({ goal: g }) => g.id));
-    assert.deepEqual(computeRangeSelection(ids, [], "child", "sibling"), ["child", "grandchild", "sibling"]);
+    assert.deepEqual(ids, ["grandchild", "child", "root", "sibling", "other"]);
+    assert.deepEqual(computeRangeSelection(ids, [], "child", "sibling"), ["child", "root", "sibling"]);
     assert.deepEqual(getDisplayedIssueIds(groups, { todo: true }), []);
   });
 

@@ -282,3 +282,40 @@ describe("Inbox issue detail identifiers", () => {
     assert.doesNotMatch(texts, /G-42/);
   });
 });
+
+describe("flat sub-issue rendering", () => {
+  for (const compact of [false, true]) {
+    it(`renders same-group sub-issues flat with parent label on ${compact ? "mobile" : "desktop"}`, () => {
+      const parent = { ...goal("parent", "in_progress"), title: "精搜模型训练", priority: 3 };
+      const child = { ...goal("child", "in_progress"), title: "GPT 6.1 对齐测试集标注", parentId: parent.id, priority: 1 };
+      const grandchild = { ...goal("grandchild", "in_progress"), title: "标注抽检", parentId: child.id, priority: 2 };
+      const screen = mountScreen({
+        compact,
+        goals: [parent, child, grandchild],
+        settings: { status: "ready", values: { defaultIssueView: "issues" } },
+      });
+
+      const pickers = screen.nodes().filter((node) => node.type === "IssuePriorityPicker");
+      assert.deepEqual(
+        pickers.map((node) => node.props.goal.id),
+        [child.id, grandchild.id, parent.id],
+      );
+
+      const textStrings = screen.nodes()
+        .filter((node) => node.type === "Text")
+        .map((node) => Array.isArray(node.props.children) ? node.props.children.join("") : String(node.props.children ?? ""));
+      assert.ok(textStrings.includes("› 精搜模型训练"));
+      assert.ok(textStrings.includes("› GPT 6.1 对齐测试集标注"));
+
+      // No tree L-connector (desktop) or vertical indent bar (mobile)
+      assert.equal(
+        screen.nodes().some((node) => node.type === "View" && node.props.style?.borderBottomLeftRadius === 5),
+        false,
+      );
+      assert.equal(
+        screen.nodes().some((node) => node.type === "View" && node.props.pointerEvents === "none" && node.props.style?.width === 2),
+        false,
+      );
+    });
+  }
+});

@@ -19,7 +19,6 @@ import {
   computeIssueGroups,
   computeRangeSelection,
   filterInboxItems,
-  flattenIssueGroup,
   groupInboxItems,
   getDisplayedIssueIds,
   getGoalOpenAttentions,
@@ -692,7 +691,7 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
   }
 
   // Shared Issue Row Renderer (keeps visual order 1-to-1 with getDisplayedIssueIds)
-  const renderIssueRow = (g: Goal, indented: boolean) => {
+  const renderIssueRow = (g: Goal) => {
     const isRowSelected = selectedIds.has(g.id);
     const isRowHovered = hoveredRowId === g.id;
     const showCheckbox = isSelecting || isRowSelected || isRowHovered;
@@ -705,7 +704,7 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
     const due = formatDueShort(g.dueAt, g.status, nowMs);
     const dateText = due ? due.label : formatShortRelativeTime(g.updatedAt, nowMs);
     const dateColor = due?.overdue ? colors.statusDanger : due?.dueSoon ? colors.statusWarning : colors.foregroundMuted;
-    const parentGoal = !indented && g.parentId ? goalsById.get(g.parentId) ?? null : null;
+    const parentGoal = g.parentId ? goalsById.get(g.parentId) ?? null : null;
 
     const hintColor = hint
       ? hint.tone === "success"
@@ -735,7 +734,7 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
           style={({ pressed }) => ({
             position: "relative",
             minHeight: 62,
-            paddingLeft: indented ? 26 : 14,
+            paddingLeft: 14,
             paddingRight: 14,
             paddingVertical: 10,
             borderBottomWidth: hairline(),
@@ -747,21 +746,6 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
             opacity: g.archivedAt ? 0.55 : 1,
           })}
         >
-          {indented ? (
-            <View
-              pointerEvents="none"
-              style={{
-                position: "absolute",
-                left: 14,
-                top: 10,
-                bottom: 10,
-                width: 2,
-                borderRadius: 1,
-                backgroundColor: palette.borderStrong,
-              }}
-            />
-          ) : null}
-
           {isSelecting ? (
             <View style={{ width: 22, paddingTop: 2, alignItems: "center" }}>
               <RowCheckbox
@@ -940,22 +924,6 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
               palette={palette}
               onPress={(mods) => handleToggleRowSelection(g.id, mods)}
             />
-
-            {indented ? (
-              <View
-                style={{
-                  width: 18,
-                  height: 22,
-                  marginLeft: 2,
-                  marginRight: -2,
-                  borderLeftWidth: hairline(),
-                  borderBottomWidth: hairline(),
-                  borderColor: palette.borderStrong,
-                  borderBottomLeftRadius: 5,
-                  marginTop: -12,
-                }}
-              />
-            ) : null}
 
             <IssuePriorityPicker goal={g} busy={busy} compact={false} colors={colors} palette={palette} onPatchGoal={patchGoal} />
             <Text style={{ minWidth: 34, fontSize: 12, fontFamily: MONO_FONT, color: palette.textMuted }}>
@@ -2056,7 +2024,7 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
                     )}
                     <Text style={{ fontSize: 12.5, fontWeight: "600", color: colors.foreground }}>{group.label}</Text>
                     <Text style={{ fontSize: 12, fontFamily: MONO_FONT, color: palette.textMuted }}>
-                      {group.allInGroup.length}
+                      {group.items.length}
                     </Text>
                   </Pressable>
                   {statusGroup ? (
@@ -2202,7 +2170,7 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
                 ) : null}
 
                 {!isCollapsed
-                  ? flattenIssueGroup(group).map(({ goal, depth }) => renderIssueRow(goal, depth > 0))
+                  ? group.items.map((goal) => renderIssueRow(goal))
                   : null}
               </View>
             );

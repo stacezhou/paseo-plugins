@@ -79,7 +79,6 @@ export interface IssueGroup {
   status?: GoalStatus;
   label: string;
   items: Goal[];
-  allInGroup: Goal[];
 }
 
 export interface ViewportLayout {
@@ -461,10 +460,12 @@ export function computeIssueGroups(
   });
   if (options) visible.sort((a, b) => compareIssues(a, b, options));
 
-  const makeGroup = (id: string, label: string, items: Goal[], status?: GoalStatus): IssueGroup => {
-    const ids = new Set(items.map((g) => g.id));
-    return { id, label, status, items: items.filter((g) => !g.parentId || !ids.has(g.parentId)), allInGroup: items };
-  };
+  const makeGroup = (id: string, label: string, items: Goal[], status?: GoalStatus): IssueGroup => ({
+    id,
+    label,
+    status,
+    items,
+  });
 
   if (scope === "archived") {
     return visible.length === 0
@@ -499,23 +500,9 @@ export function getDisplayedIssueIds(
   const ids: string[] = [];
   for (const grp of groups) {
     if (collapsedGroups[grp.id]) continue;
-    ids.push(...flattenIssueGroup(grp).map(({ goal }) => goal.id));
+    ids.push(...grp.items.map((goal) => goal.id));
   }
   return ids;
-}
-
-/** Render and range-select the same full hierarchy, including grandchildren. */
-export function flattenIssueGroup(group: IssueGroup): { goal: Goal; depth: number }[] {
-  const result: { goal: Goal; depth: number }[] = [];
-  const seen = new Set<string>();
-  const visit = (goal: Goal, depth: number) => {
-    if (seen.has(goal.id)) return;
-    seen.add(goal.id);
-    result.push({ goal, depth });
-    for (const child of group.allInGroup) if (child.parentId === goal.id) visit(child, depth + 1);
-  };
-  for (const goal of group.items) visit(goal, 0);
-  return result;
 }
 
 export function filterInboxItems(

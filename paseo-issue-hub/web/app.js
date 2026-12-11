@@ -56,7 +56,6 @@ const state = {
   onlyAttention: false,
 
   collapsedGroups: new Set(["done"]),
-  collapsedParents: new Set(),
 
   selectedGoalId: null,
   editingDescription: false,
@@ -955,7 +954,7 @@ function renderIssuesList(inboxItems) {
   };
 
   const filtered = allGoals.filter(matchesGoal);
-  const filteredSet = new Set(filtered.map((g) => g.id));
+  const goalsById = new Map(allGoals.map((g) => [g.id, g]));
 
   const childrenByParent = new Map();
   for (const g of allGoals) {
@@ -979,12 +978,9 @@ function renderIssuesList(inboxItems) {
 
   let html = "";
   for (const status of STATUS_ORDER) {
-    const groupGoals = filtered.filter((g) => g.status === status);
+    const groupGoals = sortGoals(filtered.filter((g) => g.status === status));
     if (groupGoals.length === 0) continue;
 
-    // Top-level items within this group: either no parent, or parent is not in this same group
-    const groupSet = new Set(groupGoals.map((g) => g.id));
-    const roots = sortGoals(groupGoals.filter((g) => !g.parentId || !groupSet.has(g.parentId)));
     const collapsed = state.collapsedGroups.has(status);
 
     html += `
@@ -998,25 +994,17 @@ function renderIssuesList(inboxItems) {
 
     if (collapsed) continue;
 
-    const renderTree = (goal, depth) => {
-      const kids = sortGoals((childrenByParent.get(goal.id) ?? []).filter((c) => groupSet.has(c.id) && filteredSet.has(c.id)));
-      const hasKids = kids.length > 0;
-      const isCollapsed = state.collapsedParents.has(goal.id);
+    for (const goal of groupGoals) {
       const prog = computeProgress(goal, childrenByParent);
       const prio = PRIORITY_META[goal.priority ?? 0] ?? PRIORITY_META[0];
       const primarySession = getGoalPrimarySession(goal);
       const due = formatDueBadge(goal.dueAt);
       const hasAtt = attentionGoalIds.has(goal.id);
       const activeTasks = (goal.tasks ?? []).filter((t) => t.status === "running" || t.status === "stalled");
+      const parentGoal = goal.parentId ? goalsById.get(goal.parentId) ?? null : null;
 
       html += `
         <div class="issue-row ${state.selectedGoalId === goal.id ? "selected" : ""}" data-action="select-goal" data-id="${esc(goal.id)}">
-          <span class="tree-indent" style="width:${depth * 18}px"></span>
-          ${
-            hasKids
-              ? `<button type="button" class="chevron-btn" data-action="toggle-parent" data-id="${esc(goal.id)}">${isCollapsed ? "▸" : "▾"}</button>`
-              : `<span class="chevron-spacer"></span>`
-          }
           <button type="button" class="status-ring-btn" data-action="cycle-status" data-id="${esc(goal.id)}" title="点击切换状态">
             ${statusRingSvg(goal.status, 15)}
           </button>
@@ -1024,6 +1012,7 @@ function renderIssuesList(inboxItems) {
           <span class="issue-id mono">${esc(goal.identifier || goal.id.slice(0, 6))}</span>
           <div class="issue-title-wrap">
             <span class="issue-title ${goal.status === "done" ? "done" : ""}">${esc(goal.title)}</span>
+            ${parentGoal ? `<span class="issue-parent-label" title="${esc(parentGoal.title)}">› ${esc(parentGoal.title)}</span>` : ""}
           </div>
           <div class="issue-meta">
             ${hasAtt ? `<span class="pill danger">需关注</span>` : ""}
@@ -1039,13 +1028,7 @@ function renderIssuesList(inboxItems) {
           </div>
         </div>
       `;
-
-      if (hasKids && !isCollapsed) {
-        for (const kid of kids) renderTree(kid, depth + 1);
-      }
-    };
-
-    for (const root of roots) renderTree(root, 0);
+    }
   }
 
   return html;
@@ -1878,13 +1861,6 @@ function bindEvents() {
           const st = el.dataset.value;
           if (state.collapsedGroups.has(st)) state.collapsedGroups.delete(st);
           else state.collapsedGroups.add(st);
-          render();
-          break;
-        }
-        case "toggle-parent": {
-          const id = el.dataset.id;
-          if (state.collapsedParents.has(id)) state.collapsedParents.delete(id);
-          else state.collapsedParents.add(id);
           render();
           break;
         }

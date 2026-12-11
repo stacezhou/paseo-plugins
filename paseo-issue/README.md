@@ -31,7 +31,7 @@ The business process does not need to know about Paseo or generate a special pro
 1. Bind the current Agent session to its issue with `issue_bind_session` if needed.
 2. Inspect the real signal and determine what its counters and terminal outcomes mean. Write a small, separate observer in the task workspace using a suitable language. Keep source paths separate from the output report.
 3. Start the observer independently of the Agent turn. Verify that it reads the source without modifying it and produces a valid report. The script's name, location, arguments, and implementation are task-specific, not part of the plugin contract.
-4. Call `issue_track_computation` to register the report (with optional `progressStaleAfterMs` to catch hung/fake-alive runs whose observer keeps refreshing heartbeats without business progress):
+4. Call `issue_track_background_job` to register the report (with optional `progressStaleAfterMs` to catch hung/fake-alive runs whose observer keeps refreshing heartbeats without business progress):
 
 ```json
 {
@@ -105,9 +105,9 @@ Existing heartbeats without a plugin-recorded outcome show an unknown result unt
 ## Strict Tool Allowlist
 
 Only the 7 Issue Tracker tools on Paseo's built-in `paseo` MCP server are auto-approved:
-- `issue_list`, `issue_save`, `issue_comment`, `issue_timeline`, `issue_bind_session`, `issue_track_computation`, `issue_delete`
+- `issue_list`, `issue_save`, `issue_comment`, `issue_timeline`, `issue_bind_session`, `issue_track_background_job`, `issue_delete`
 
-`issue_track_computation` cannot enable automatic nudges (`taskAutoNudge` remains human-only in issue settings).
+`issue_track_background_job` cannot enable automatic nudges (`taskAutoNudge` remains human-only in issue settings).
 
 `issue_save` also accepts `keyResults`. Omit the field to keep existing KRs; supplying it replaces the list, so retain the other entries and their IDs (`[]` removes all). Fields omitted from an existing KR entry keep their values. The server manages `completed` for metrics and `completedAt` for all KRs. For example:
 

@@ -13,7 +13,7 @@ export const ISSUE_TOOL_ALLOWLIST = new Set<string>([
   "issue_comment",
   "issue_timeline",
   "issue_bind_session",
-  "issue_track_computation",
+  "issue_track_background_job",
   "issue_delete",
 ]);
 

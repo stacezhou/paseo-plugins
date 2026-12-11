@@ -37,7 +37,7 @@ describe("goal tool permission allowlist", () => {
       "issue_list",
       "issue_save",
       "issue_timeline",
-      "issue_track_computation",
+      "issue_track_background_job",
     ]);
   });
 

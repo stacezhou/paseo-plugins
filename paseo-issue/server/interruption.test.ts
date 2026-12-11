@@ -420,7 +420,7 @@ describe("3-layer goal interruption, fake-alive timeout, issue_* tools, and Sche
         "issue_list",
         "issue_save",
         "issue_timeline",
-        "issue_track_computation",
+        "issue_track_background_job",
       ]);
 
       // System prompt mentions progressStaleAfterMs and NEVER exposes internal metadata federation key
@@ -429,8 +429,8 @@ describe("3-layer goal interruption, fake-alive timeout, issue_* tools, and Sche
       assert.match(joinedPrompt, /progressStaleAfterMs/);
       assert.doesNotMatch(joinedPrompt, /observedComputations|paseo-goal\./);
 
-      // Worker agent calls issue_track_computation transparently using the Hub issueId
-      const trackTool = opened.tools.find((t: { name: string }) => t.name === "issue_track_computation");
+      // Worker agent calls issue_track_background_job transparently using the Hub issueId
+      const trackTool = opened.tools.find((t: { name: string }) => t.name === "issue_track_background_job");
       await trackTool.execute({
         issueId: "hub-issue-1",
         id: "eval-1",

@@ -114,6 +114,7 @@ export function extractParentSessionKey(
  */
 export class FleetBridge {
   private localPaseo: PaseoApi | null = null;
+  private localOnly = false;
   private selfHost: { serverId: string; label: string } = { serverId: "local", label: "本机" };
   private hosts: HostInfo[] = [{ serverId: "local", label: "本机", self: true, status: "online" }];
   private remoteClients = new Map<string, PaseoApi>();
@@ -128,6 +129,10 @@ export class FleetBridge {
 
   setLocalPaseo(paseo: PaseoApi | null): void {
     if (paseo) this.localPaseo = paseo;
+  }
+
+  setLocalOnly(localOnly: boolean): void {
+    this.localOnly = localOnly;
   }
 
   getSelfHost(): { serverId: string; label: string } {
@@ -159,19 +164,21 @@ export class FleetBridge {
       ];
       const onlineRemoteIds = new Set<string>();
 
-      for (const h of dir?.hosts ?? []) {
-        if (!h.serverId) continue;
-        const status =
-          h.status === "online" || h.status === "offline" || h.status === "connecting" || h.status === "error" || h.status === "disabled"
-            ? h.status
-            : "offline";
-        list.push({
-          serverId: h.serverId,
-          label: readString(h.label) ?? h.targetDescription ?? h.serverId,
-          self: false,
-          status,
-        });
-        if (status === "online") onlineRemoteIds.add(h.serverId);
+      if (!this.localOnly) {
+        for (const h of dir?.hosts ?? []) {
+          if (!h.serverId) continue;
+          const status =
+            h.status === "online" || h.status === "offline" || h.status === "connecting" || h.status === "error" || h.status === "disabled"
+              ? h.status
+              : "offline";
+          list.push({
+            serverId: h.serverId,
+            label: readString(h.label) ?? h.targetDescription ?? h.serverId,
+            self: false,
+            status,
+          });
+          if (status === "online") onlineRemoteIds.add(h.serverId);
+        }
       }
 
       // Drop cached remote clients that went offline
@@ -232,7 +239,7 @@ export class FleetBridge {
     }> = [];
 
     const tasks = hosts
-      .filter((h) => h.self || h.status === "online")
+      .filter((h) => (this.localOnly ? h.self : h.self || h.status === "online"))
       .map(async (host) => {
         const client = await this.getClient(host.serverId);
         if (!client) return;

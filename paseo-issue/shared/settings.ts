@@ -45,11 +45,10 @@ export const issueHubHostSettingsSchema = issueHubSettingsSchema.extend({
 export type IssueHubHostSettings = z.output<typeof issueHubHostSettingsSchema>;
 
 export function resolveIssueHubHostMode(settings: Partial<IssueHubHostSettings> | null | undefined): IssueHubHostMode {
-  if (!settings) return "local";
+  if (!settings) return "federated_hub";
   if (settings.mode) return settings.mode;
   const hasHubCreds = Boolean(settings.hubUrl?.trim() && settings.password);
-  if (!hasHubCreds) return "local";
-  return settings.relayConnectedHosts ? "federated_hub" : "hub";
+  return hasHubCreds ? "hub" : "federated_hub";
 }
 
 export const issueHubDeviceSettings = defineSettings({

@@ -50,23 +50,26 @@ function parseEnvBool(raw: string | undefined): boolean {
 }
 
 function readEnvHubConfig(): IssueHubHostSettings | null {
-  const hubUrl = process.env.PASEO_ISSUE_HUB_URL?.trim() ?? "";
-  const password = process.env.PASEO_ISSUE_HUB_PASSWORD ?? "";
-  if (!hubUrl || !password) return null;
   const rawMode = process.env.PASEO_ISSUE_HUB_MODE?.trim().toLowerCase();
   const parsedMode = issueHubHostModeSchema.safeParse(rawMode);
-  const relayFromEnv = parseEnvBool(process.env.PASEO_ISSUE_HUB_RELAY_HOSTS);
-  const mode: IssueHubHostMode = parsedMode.success
-    ? parsedMode.data
-    : relayFromEnv
-      ? "federated_hub"
-      : "hub";
+  const hubUrl = process.env.PASEO_ISSUE_HUB_URL?.trim() ?? "";
+  const password = process.env.PASEO_ISSUE_HUB_PASSWORD ?? "";
+  if (parsedMode.success && parsedMode.data !== "hub") {
+    return {
+      mode: parsedMode.data,
+      hubUrl: "",
+      password: "",
+      allowRemoteControl: false,
+      relayConnectedHosts: false,
+    };
+  }
+  if (!hubUrl || !password) return null;
   return {
-    mode,
+    mode: "hub",
     hubUrl,
     password,
     allowRemoteControl: parseEnvBool(process.env.PASEO_ISSUE_HUB_ALLOW_REMOTE_CONTROL),
-    relayConnectedHosts: mode === "federated_hub",
+    relayConnectedHosts: parseEnvBool(process.env.PASEO_ISSUE_HUB_RELAY_HOSTS),
   };
 }
 
@@ -95,19 +98,13 @@ export default function contribute(server: PluginServerContext) {
   };
 
   const applyHubConfig = (raw: IssueHubHostSettings | null) => {
-    // Explicit "local" mode in host settings always disables Hub mode (even if env vars exist).
-    if (raw?.mode === "local") {
-      if (hubRuntime) {
-        hubRuntime.agent.stop();
-        hubRuntime = null;
-        activeHubKey = "";
-      }
-      return;
-    }
-
-    const effective = isHubConfigured(raw) ? raw : readEnvHubConfig();
+    const effective = raw?.mode ? raw : isHubConfigured(raw) ? raw : readEnvHubConfig() ?? raw;
     const mode = resolveIssueHubHostMode(effective);
-    if (mode === "local" || !isHubConfigured(effective)) {
+
+    // "local" (only this host) and "federated_hub" (Paseo native federation, no public Hub)
+    // both store data in local SQLite without connecting to an external paseo-issue-hub.
+    if (mode !== "hub" || !isHubConfigured(effective)) {
+      fleet.setLocalOnly(mode === "local");
       if (hubRuntime) {
         hubRuntime.agent.stop();
         hubRuntime = null;
@@ -125,9 +122,10 @@ export default function contribute(server: PluginServerContext) {
     }
 
     const allowRemoteControl = Boolean(effective.allowRemoteControl);
-    const relayConnectedHosts = mode === "federated_hub";
+    const relayConnectedHosts = Boolean(effective.relayConnectedHosts);
+    fleet.setLocalOnly(!relayConnectedHosts);
     const nextConfig: HubConnectionConfig = { hubUrl: safeUrl, password: effective.password };
-    const key = `${mode}\0${safeUrl}\0${effective.password}\0${allowRemoteControl ? "1" : "0"}`;
+    const key = `${mode}\0${safeUrl}\0${effective.password}\0${allowRemoteControl ? "1" : "0"}\0${relayConnectedHosts ? "1" : "0"}`;
     if (key === activeHubKey && hubRuntime) return;
 
     if (hubRuntime) {

@@ -1,7 +1,12 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { saveGoal, type TrackerSnapshot } from "../../paseo-issue/shared/contracts.ts";
-import { toHubWebSocketUrl, validateHubUrl } from "../../paseo-issue/shared/hub-protocol.ts";
+import {
+  computeWsRotateDelayMs,
+  DEFAULT_WS_MAX_LIFETIME_MS,
+  toHubWebSocketUrl,
+  validateHubUrl,
+} from "../../paseo-issue/shared/hub-protocol.ts";
 import { FleetStore } from "../../paseo-issue/client/fleet-store.ts";
 import { connectDirectIssueHub, ISSUE_HUB_HOST_ID, pingIssueHub } from "../../paseo-issue/client/hub-connection.ts";
 import type { FleetBridge } from "../../paseo-issue/server/fleet.ts";
@@ -188,6 +193,65 @@ describe("end-to-end Issue Hub + frontend direct client", () => {
     } finally {
       lockedAgent.stop();
       unlockedAgent.stop();
+      await hub.close();
+    }
+  });
+
+  it("rotates WebSocket connections periodically with jitter and reconnects seamlessly", async () => {
+    assert.equal(DEFAULT_WS_MAX_LIFETIME_MS, 5 * 60 * 60 * 1000);
+    for (let i = 0; i < 20; i += 1) {
+      const delay = computeWsRotateDelayMs(10_000, 0.1);
+      assert.ok(delay >= 9_000 && delay <= 11_000, `expected jittered delay in [9000, 11000], got ${delay}`);
+    }
+
+    const store = new SqliteIssueStore(":memory:");
+    const hub = await createIssueHubServer({
+      store,
+      password: "e2e-password",
+      pollIntervalMs: 60_000,
+    });
+    const { port } = await hub.listen(0, "127.0.0.1");
+    const hubUrl = `http://127.0.0.1:${port}`;
+
+    let upgrades = 0;
+    hub.httpServer.on("upgrade", () => {
+      upgrades += 1;
+    });
+
+    const fleet = {
+      getSelfHost: () => ({ serverId: "srv_rot", label: "Rotate Mac" }),
+      refreshHostDirectory: async () => [],
+      syncAllHosts: async () => ({
+        selfHost: { serverId: "srv_rot", label: "Rotate Mac" },
+        hosts: [],
+        discovered: [],
+        liveSessions: {},
+      }),
+    } as unknown as FleetBridge;
+
+    const agent = new HubDaemonAgent({
+      config: { hubUrl, password: "e2e-password" },
+      fleet,
+      getPaseo: () => null,
+      syncIntervalMs: 60_000,
+      maxConnectionLifetimeMs: 80,
+    });
+    agent.start();
+
+    try {
+      const deadline = Date.now() + 3000;
+      while (upgrades < 2 && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 30));
+      }
+      assert.ok(upgrades >= 2, `expected at least 2 WS connections after rotation, got ${upgrades}`);
+      // Wait for the rotated connection to finish auth
+      const authDeadline = Date.now() + 2000;
+      while (!agent.isConnected() && Date.now() < authDeadline) {
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      assert.equal(agent.isConnected(), true);
+    } finally {
+      agent.stop();
       await hub.close();
     }
   });

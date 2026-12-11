@@ -2,6 +2,8 @@ import type { PluginClientContext } from "@getpaseo/plugin/client";
 import type { TrackerSnapshot } from "../shared/contracts.ts";
 import {
   applyTrackerDelta,
+  computeWsRotateDelayMs,
+  DEFAULT_WS_MAX_LIFETIME_MS,
   HUB_RPC_DEFINITIONS,
   hubPingOutputSchema,
   hubRpcEnvelopeSchema,
@@ -81,14 +83,17 @@ export function connectDirectIssueHub(
   config: HubConnectionConfig,
   store: FleetStore,
   onSnapshot: (snapshot: TrackerSnapshot) => void,
+  options?: { maxConnectionLifetimeMs?: number },
 ): () => void {
   const safeUrl = validateHubUrl(config.hubUrl);
   const normalized: HubConnectionConfig = { hubUrl: safeUrl, password: config.password };
+  const maxLifetimeMs = options?.maxConnectionLifetimeMs ?? DEFAULT_WS_MAX_LIFETIME_MS;
 
   let stopped = false;
   let ws: WebSocket | null = null;
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   let pingTimer: ReturnType<typeof setInterval> | null = null;
+  let rotateTimer: ReturnType<typeof setTimeout> | null = null;
   let attempt = 0;
   let revision = 0;
   let latestSnapshot: TrackerSnapshot | null = null;
@@ -163,6 +168,15 @@ export function connectDirectIssueHub(
             socket.send(JSON.stringify({ type: "ping", ts: Date.now() }));
           }
         }, 45_000);
+        if (rotateTimer) clearTimeout(rotateTimer);
+        if (maxLifetimeMs > 0) {
+          rotateTimer = setTimeout(() => {
+            rotateTimer = null;
+            if (!stopped && ws === socket && socket.readyState === WebSocket.OPEN) {
+              socket.close(1000, "Scheduled connection rotation");
+            }
+          }, computeWsRotateDelayMs(maxLifetimeMs));
+        }
       } else if (msg.type === "client.auth_error") {
         registration.fail(new Error(msg.error));
         stopped = true;
@@ -191,6 +205,10 @@ export function connectDirectIssueHub(
         clearInterval(pingTimer);
         pingTimer = null;
       }
+      if (rotateTimer) {
+        clearTimeout(rotateTimer);
+        rotateTimer = null;
+      }
       if (ws === socket) ws = null;
       scheduleReconnect();
     });
@@ -202,6 +220,7 @@ export function connectDirectIssueHub(
     stopped = true;
     if (reconnectTimer) clearTimeout(reconnectTimer);
     if (pingTimer) clearInterval(pingTimer);
+    if (rotateTimer) clearTimeout(rotateTimer);
     ws?.close();
     ws = null;
     store.setExclusiveHost(null);

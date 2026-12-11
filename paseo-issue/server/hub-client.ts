@@ -5,6 +5,8 @@ import type {
 } from "../shared/contracts.ts";
 import {
   applyTrackerDelta,
+  computeWsRotateDelayMs,
+  DEFAULT_WS_MAX_LIFETIME_MS,
   filterAndPruneAgentsForHubSync,
   HUB_RPC_DEFINITIONS,
   REMOTE_CONTROL_HOST_COMMANDS,
@@ -105,11 +107,14 @@ export function subscribeHubClientSnapshots(
   config: HubConnectionConfig,
   onSnapshot: (snapshot: TrackerSnapshot) => void,
   onError?: (error: Error) => void,
+  options?: { maxConnectionLifetimeMs?: number },
 ): () => void {
+  const maxLifetimeMs = options?.maxConnectionLifetimeMs ?? DEFAULT_WS_MAX_LIFETIME_MS;
   let stopped = false;
   let ws: WebSocket | null = null;
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   let pingTimer: ReturnType<typeof setInterval> | null = null;
+  let rotateTimer: ReturnType<typeof setTimeout> | null = null;
   let attempt = 0;
   let latestSnapshot: TrackerSnapshot | null = null;
 
@@ -163,6 +168,15 @@ export function subscribeHubClientSnapshots(
             socket.send(JSON.stringify({ type: "ping", ts: Date.now() }));
           }
         }, 45_000);
+        if (rotateTimer) clearTimeout(rotateTimer);
+        if (maxLifetimeMs > 0) {
+          rotateTimer = setTimeout(() => {
+            rotateTimer = null;
+            if (!stopped && ws === socket && socket.readyState === WebSocket.OPEN) {
+              socket.close(1000, "Scheduled connection rotation");
+            }
+          }, computeWsRotateDelayMs(maxLifetimeMs));
+        }
       } else if (msg.type === "client.auth_error") {
         onError?.(new Error(msg.error));
         stopped = true;
@@ -187,6 +201,10 @@ export function subscribeHubClientSnapshots(
         clearInterval(pingTimer);
         pingTimer = null;
       }
+      if (rotateTimer) {
+        clearTimeout(rotateTimer);
+        rotateTimer = null;
+      }
       if (ws === socket) ws = null;
       scheduleReconnect();
     });
@@ -198,6 +216,7 @@ export function subscribeHubClientSnapshots(
     stopped = true;
     if (reconnectTimer) clearTimeout(reconnectTimer);
     if (pingTimer) clearInterval(pingTimer);
+    if (rotateTimer) clearTimeout(rotateTimer);
     ws?.close();
     ws = null;
   };
@@ -215,6 +234,7 @@ export class HubDaemonAgent {
   private readonly getPaseo: () => PaseoApi | null;
   private readonly activeSyncIntervalMs: number;
   private readonly idleSyncIntervalMs: number;
+  private readonly maxConnectionLifetimeMs: number;
   private readonly allowRemoteControl: boolean;
   private ws: WebSocket | null = null;
   private authed = false;
@@ -222,6 +242,7 @@ export class HubDaemonAgent {
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private syncTimer: ReturnType<typeof setTimeout> | null = null;
   private pingTimer: ReturnType<typeof setInterval> | null = null;
+  private rotateTimer: ReturnType<typeof setTimeout> | null = null;
   private attempt = 0;
   private serverId = "local";
   private hostLabel = "本机";
@@ -234,6 +255,7 @@ export class HubDaemonAgent {
     getPaseo: () => PaseoApi | null;
     syncIntervalMs?: number;
     idleSyncIntervalMs?: number;
+    maxConnectionLifetimeMs?: number;
     allowRemoteControl?: boolean;
   }) {
     this.config = options.config;
@@ -241,6 +263,7 @@ export class HubDaemonAgent {
     this.getPaseo = options.getPaseo;
     this.activeSyncIntervalMs = options.syncIntervalMs ?? 15_000;
     this.idleSyncIntervalMs = options.idleSyncIntervalMs ?? 60_000;
+    this.maxConnectionLifetimeMs = options.maxConnectionLifetimeMs ?? DEFAULT_WS_MAX_LIFETIME_MS;
     this.allowRemoteControl = Boolean(options.allowRemoteControl);
   }
 
@@ -285,6 +308,10 @@ export class HubDaemonAgent {
     if (this.pingTimer) {
       clearInterval(this.pingTimer);
       this.pingTimer = null;
+    }
+    if (this.rotateTimer) {
+      clearTimeout(this.rotateTimer);
+      this.rotateTimer = null;
     }
     this.ws?.close();
     this.ws = null;
@@ -406,6 +433,15 @@ export class HubDaemonAgent {
             socket.send(JSON.stringify({ type: "ping", ts: Date.now() }));
           }
         }, 45_000);
+        if (this.rotateTimer) clearTimeout(this.rotateTimer);
+        if (this.maxConnectionLifetimeMs > 0) {
+          this.rotateTimer = setTimeout(() => {
+            this.rotateTimer = null;
+            if (!this.stopped && this.ws === socket && socket.readyState === WebSocket.OPEN) {
+              socket.close(1000, "Scheduled connection rotation");
+            }
+          }, computeWsRotateDelayMs(this.maxConnectionLifetimeMs));
+        }
         void this.pushLocalSync(undefined, true).catch(() => undefined);
         return;
       }
@@ -427,6 +463,10 @@ export class HubDaemonAgent {
       if (this.pingTimer) {
         clearInterval(this.pingTimer);
         this.pingTimer = null;
+      }
+      if (this.rotateTimer) {
+        clearTimeout(this.rotateTimer);
+        this.rotateTimer = null;
       }
       if (this.ws === socket) this.ws = null;
       this.scheduleReconnect();

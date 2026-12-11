@@ -84,6 +84,20 @@ export function toHubWebSocketUrl(hubUrl: string, path: "/ws/host" | "/ws/client
   return `${wsBase}${path}`;
 }
 
+/** Default maximum WebSocket connection lifetime before scheduled rotation (5 hours). */
+export const DEFAULT_WS_MAX_LIFETIME_MS = 5 * 60 * 60 * 1000;
+
+/**
+ * Compute a randomized WebSocket rotation delay around `baseMs` (±10% jitter by default)
+ * so periodic disconnects do not happen on a rigid fixed cadence.
+ */
+export function computeWsRotateDelayMs(baseMs = DEFAULT_WS_MAX_LIFETIME_MS, jitterRatio = 0.1): number {
+  if (baseMs <= 0) return 0;
+  const spread = baseMs * jitterRatio;
+  const offset = (Math.random() * 2 - 1) * spread;
+  return Math.max(1, Math.round(baseMs + offset));
+}
+
 // ============================================================================
 // 2. HTTP RPC Protocol (Client / Daemon MCP Tools -> paseo-issue-hub)
 // ============================================================================

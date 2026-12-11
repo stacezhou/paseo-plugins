@@ -96,4 +96,41 @@ describe("native heartbeat waiting and issue recovery", () => {
       assert.equal(tracker.snapshot().liveSessions[live.key].nativeHeartbeats?.[0].lastOutcome, "completed");
     } finally { await tracker.dispose(); }
   });
+
+  it("keeps non-heartbeat background work (shell/monitor/custom) active without auto-continuing or charging idle time", async () => {
+    let clock = Date.now();
+    const now = () => new Date(clock);
+    const prompts: string[] = [];
+    const fleet = {
+      getSelfHost: () => ({ serverId: "self", label: "Self" }),
+      getHostLabel: () => "Self",
+      setAgentGoalMetadata: async () => {},
+      sendPrompt: async (_server: string, _agent: string, prompt: string) => { prompts.push(prompt); },
+      dispose: () => {},
+    } as unknown as FleetBridge;
+    const tracker = new GoalTrackerEngine({ store: new MemoryGoalStore(), fleet, now });
+    await tracker.initialize();
+    try {
+      await tracker.saveGoal({ id: "goal", title: "Train", description: "", status: "in_progress", recoveryMode: "auto_continue" });
+      await tracker.bindSession({ goalId: "goal", serverId: "self", agentId: "agent" });
+      await tracker.onTurnBefore({ serverId: "self", id: "agent" });
+      clock += 1000;
+      await tracker.onTurnAfter({
+        serverId: "self",
+        id: "agent",
+        backgroundWork: [{ id: "proc-1", kind: "shell", description: "pytest", command: "pytest -q", startedAt: now().toISOString() }],
+        backgroundWorkObservedAt: now().toISOString(),
+      }, "completed");
+      const snapshot = tracker.snapshot();
+      assert.equal(snapshot.liveSessions["self:agent"].status, "idle");
+      assert.equal(snapshot.goals[0].recovery.pendingCheck, null);
+      assert.equal(snapshot.goals[0].recovery.attempts, 0);
+      assert.equal(prompts.length, 0);
+      assert.equal(evaluateGoalRadar(snapshot.goals, snapshot.liveSessions, clock).get("goal")?.ownRunning, 1);
+      assert.match(tracker.formatGoalsReport(), /background proc-1 \(shell\)/);
+      clock += 20_000;
+      assert.equal(tracker.snapshot().goals[0].activeMs, 1000);
+      assert.equal(evaluateGoalRadar(tracker.snapshot().goals, tracker.snapshot().liveSessions, clock).get("goal")?.liveTurnMs, null);
+    } finally { await tracker.dispose(); }
+  });
 });

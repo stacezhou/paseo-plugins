@@ -1,8 +1,14 @@
-import type { NativeHeartbeat } from "../shared/contracts.ts";
+import type { BackgroundWorkItem, NativeHeartbeat } from "../shared/contracts.ts";
 
 export const NATIVE_HEARTBEAT_METADATA_KEY = "paseo-goal.nativeHeartbeatOutcomes";
 const MAX_HEARTBEATS = 64;
+const MAX_BACKGROUND_WORK = 64;
 const MAX_TIMELINE_PAGES = 3;
+
+export interface BackgroundWorkObservation {
+  nativeHeartbeats: NativeHeartbeat[];
+  backgroundWork: BackgroundWorkItem[];
+}
 
 type TurnOutcome = { turnId: string; kind: "completed" | "failed" | "canceled" };
 type Cursor = { epoch: string; seq: number };
@@ -48,6 +54,31 @@ function inventoryHeartbeats(items: unknown): NativeHeartbeat[] {
     result.push({ id, name: nonEmpty(row.description), startedAt,
       lastWakeAt: null, lastRunId: null, lastTurnId: null, lastOutcome: "unknown" });
     if (result.length >= MAX_HEARTBEATS) break;
+  }
+  return result;
+}
+
+/** Collects all non-heartbeat background work items regardless of provider-specific kind. */
+export function collectBackgroundWork(items: unknown): BackgroundWorkItem[] {
+  if (!Array.isArray(items)) return [];
+  const seen = new Set<string>();
+  const result: BackgroundWorkItem[] = [];
+  for (const item of items) {
+    const row = record(item);
+    const id = nonEmpty(row?.id);
+    const kind = nonEmpty(row?.kind);
+    const startedAt = timestamp(row?.startedAt);
+    if (!row || !id || !kind || kind === "heartbeat" || !startedAt || seen.has(id)) continue;
+    seen.add(id);
+    const command = nonEmpty(row.command);
+    result.push({
+      id,
+      kind,
+      description: nonEmpty(row.description),
+      ...(command ? { command } : {}),
+      startedAt,
+    });
+    if (result.length >= MAX_BACKGROUND_WORK) break;
   }
   return result;
 }
@@ -106,11 +137,21 @@ export function nativeHeartbeatOutcomeMetadata(heartbeats: readonly NativeHeartb
 /** Inventory is always refreshed; timeline caching never extends a removed heartbeat's life. */
 export class NativeHeartbeatObserver {
   private cache = new Map<string, { stamp: string; entries: unknown[]; outcomes: NativeHeartbeat[] }>();
-  private pending = new Map<string, Promise<NativeHeartbeat[]>>();
+  private pending = new Map<string, Promise<BackgroundWorkObservation>>();
 
   async observe(key: string, handle: NativeHeartbeatHandle, options: ObservationOptions = {}): Promise<NativeHeartbeat[]> {
-    const previous = this.pending.get(key) ?? Promise.resolve([]);
-    const pending = previous.catch(() => []).then(() => this.readObservation(key, handle, options));
+    const result = await this.observeAll(key, handle, options);
+    return result.nativeHeartbeats;
+  }
+
+  async observeAll(
+    key: string,
+    handle: NativeHeartbeatHandle,
+    options: ObservationOptions = {},
+  ): Promise<BackgroundWorkObservation> {
+    const empty = (): BackgroundWorkObservation => ({ nativeHeartbeats: [], backgroundWork: [] });
+    const previous = this.pending.get(key) ?? Promise.resolve(empty());
+    const pending = previous.catch(empty).then(() => this.readObservation(key, handle, options));
     this.pending.set(key, pending);
     try {
       return await pending;
@@ -119,13 +160,21 @@ export class NativeHeartbeatObserver {
     }
   }
 
-  private async readObservation(key: string, handle: NativeHeartbeatHandle, options: ObservationOptions): Promise<NativeHeartbeat[]> {
+  private async readObservation(
+    key: string,
+    handle: NativeHeartbeatHandle,
+    options: ObservationOptions,
+  ): Promise<BackgroundWorkObservation> {
     try {
       if (!handle.backgroundWork) throw new Error("Native background work is unavailable");
       const items = await handle.backgroundWork.list({ timeout: 5_000 });
       if (!Array.isArray(items)) throw new Error("Invalid native background work inventory");
+      const backgroundWork = collectBackgroundWork(items);
       const heartbeats = inventoryHeartbeats(items);
-      if (heartbeats.length === 0) { this.cache.delete(key); return []; }
+      if (heartbeats.length === 0) {
+        this.cache.delete(key);
+        return { nativeHeartbeats: [], backgroundWork };
+      }
       const stamp = JSON.stringify([options.lastActivityAt, options.status, options.activeTurnId,
         heartbeats.map(({ id, startedAt }) => [id, startedAt])]);
       const previous = this.cache.get(key);
@@ -161,10 +210,13 @@ export class NativeHeartbeatObserver {
       }
       const outcomes = collectNativeHeartbeats(items, entries, { ...options, metadata });
       this.cache.set(key, { stamp, entries, outcomes });
-      return outcomes.map((heartbeat) => ({ ...heartbeat }));
+      return {
+        nativeHeartbeats: outcomes.map((heartbeat) => ({ ...heartbeat })),
+        backgroundWork,
+      };
     } catch {
       this.cache.delete(key);
-      return [];
+      return { nativeHeartbeats: [], backgroundWork: [] };
     }
   }
 

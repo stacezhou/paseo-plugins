@@ -11,8 +11,9 @@ import {
 import { getComputationStatusLabel, isComputationHealthy } from "../shared/computation.ts";
 import { computationRegistrationSchema, goalSchema } from "../shared/contracts.ts";
 import { hasOpenHumanAttention } from "../shared/interruption.ts";
-import { hasHealthyNativeHeartbeat } from "../shared/native-heartbeat.ts";
+import { hasActiveBackgroundWork, hasHealthyNativeHeartbeat } from "../shared/native-heartbeat.ts";
 import type {
+  BackgroundWorkItem,
   BoundSession,
   BoundSessionRole,
   CommentAttentionKind,
@@ -513,6 +514,7 @@ export class GoalTrackerEngine {
     if (!live || !live.hostOnline) return false;
     if (live.status === "running" || live.status === "initializing") return true;
     if (live.attentionReason === "permission" || Boolean(live.pendingPermissionId)) return true;
+    if (hasActiveBackgroundWork(live, this.now().getTime())) return true;
     if (hasHealthyNativeHeartbeat(live, this.now().getTime())) return true;
     if (
       live.status !== "closed" &&
@@ -2180,6 +2182,8 @@ export class GoalTrackerEngine {
         const isError = fresh.status === "error" || fresh.attentionReason === "error";
         const heartbeatObservation = (Date.parse(fresh.nativeHeartbeatsObservedAt ?? "") || 0) >=
           (Date.parse(remote.nativeHeartbeatsObservedAt ?? "") || 0) ? fresh : remote;
+        const backgroundWorkObservation = (Date.parse(fresh.backgroundWorkObservedAt ?? "") || 0) >=
+          (Date.parse(remote.backgroundWorkObservedAt ?? "") || 0) ? fresh : remote;
         nextMap.set(key, {
           ...fresh,
           workspaceName: remote.workspaceName ?? fresh.workspaceName ?? prev?.workspaceName ?? null,
@@ -2201,6 +2205,8 @@ export class GoalTrackerEngine {
           background: remote.background ?? fresh.background ?? prev?.background ?? false,
           nativeHeartbeats: heartbeatObservation.nativeHeartbeats ?? [],
           nativeHeartbeatsObservedAt: heartbeatObservation.nativeHeartbeatsObservedAt ?? null,
+          backgroundWork: backgroundWorkObservation.backgroundWork ?? [],
+          backgroundWorkObservedAt: backgroundWorkObservation.backgroundWorkObservedAt ?? null,
         });
 
         if (fresh.status === "running" || fresh.status === "initializing") {
@@ -2603,6 +2609,8 @@ export class GoalTrackerEngine {
               background: ev.session.background,
               nativeHeartbeats: ev.session.nativeHeartbeats,
               nativeHeartbeatsObservedAt: ev.session.nativeHeartbeatsObservedAt,
+              backgroundWork: ev.session.backgroundWork,
+              backgroundWorkObservedAt: ev.session.backgroundWorkObservedAt,
             },
             ev.outcome,
             ev.outcome === "failed" ? (ev.session.lastError ?? null) : null,
@@ -2694,6 +2702,8 @@ export class GoalTrackerEngine {
       background: nextBackground,
       nativeHeartbeats: prev?.nativeHeartbeats,
       nativeHeartbeatsObservedAt: prev?.nativeHeartbeatsObservedAt,
+      backgroundWork: prev?.backgroundWork,
+      backgroundWorkObservedAt: prev?.backgroundWorkObservedAt,
     });
 
     const autoBoundMetadataTargets: Array<{ serverId: string; agentId: string; goalId: string }> = [];
@@ -2755,6 +2765,8 @@ export class GoalTrackerEngine {
       background?: boolean;
       nativeHeartbeats?: NativeHeartbeat[];
       nativeHeartbeatsObservedAt?: string | null;
+      backgroundWork?: BackgroundWorkItem[];
+      backgroundWorkObservedAt?: string | null;
     },
     outcome: "completed" | "failed" | "canceled",
     lastSummary: string | null = null,
@@ -2821,6 +2833,8 @@ export class GoalTrackerEngine {
       background: nextBackground,
       nativeHeartbeats: agent.nativeHeartbeats ?? prev?.nativeHeartbeats,
       nativeHeartbeatsObservedAt: agent.nativeHeartbeatsObservedAt ?? prev?.nativeHeartbeatsObservedAt,
+      backgroundWork: agent.backgroundWork ?? prev?.backgroundWork,
+      backgroundWorkObservedAt: agent.backgroundWorkObservedAt ?? prev?.backgroundWorkObservedAt,
     });
 
     // Determine follow-up actions for each bound active goal
@@ -2850,10 +2864,14 @@ export class GoalTrackerEngine {
         // Already finished -> nothing to recover
         if (g.status === "done") continue;
 
-        // Healthy computations and verified native heartbeat waits are intentional idle time.
+        // Healthy computations, active background work, and verified native heartbeat waits are intentional idle time.
         // A genuine failed Agent turn still follows its existing recovery policy.
-        if (outcome === "completed" && (hasHealthyNativeHeartbeat(this.liveSessions.get(key), nowMs) || g.tasks.some((task) =>
-          makeSessionKey(task.serverId, task.agentId) === key && this.computationIsBound(g, task) && this.computationIsHealthy(task)))) {
+        if (outcome === "completed" && (
+          hasActiveBackgroundWork(this.liveSessions.get(key), nowMs) ||
+          hasHealthyNativeHeartbeat(this.liveSessions.get(key), nowMs) ||
+          g.tasks.some((task) =>
+            makeSessionKey(task.serverId, task.agentId) === key && this.computationIsBound(g, task) && this.computationIsHealthy(task))
+        )) {
           if (g.recovery.pendingCheck?.reason === "session_completed_unfinished") {
             g.recovery.pendingCheck = null;
             dirty = true;
@@ -3522,6 +3540,9 @@ export class GoalTrackerEngine {
           const live = liveObj[boundSessionKey(session)];
           for (const heartbeat of live?.nativeHeartbeats ?? []) {
             lines.push(`${indent}  heartbeat ${heartbeat.id}: ${heartbeat.name ?? "会话心跳"} [${heartbeat.lastOutcome}] lastWake:${heartbeat.lastWakeAt ?? "unknown"}${hasHealthyNativeHeartbeat({ ...live!, nativeHeartbeats: [heartbeat] }, nowMs) ? " [ACTIVE]" : ""}`);
+          }
+          for (const item of live?.backgroundWork ?? []) {
+            lines.push(`${indent}  background ${item.id} (${item.kind}): ${item.description ?? item.command ?? item.id}${hasActiveBackgroundWork({ ...live!, backgroundWork: [item] }, nowMs) ? " [ACTIVE]" : ""}`);
           }
         }
         walk(g.id, depth + 1);

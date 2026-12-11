@@ -1,6 +1,6 @@
 import { getComputationStatusLabel, isComputationHealthy, isSessionActive } from "./computation.ts";
 import type { BoundSession, ComputationTask, Goal, LiveSession } from "./contracts.ts";
-import { hasHealthyNativeHeartbeat } from "./native-heartbeat.ts";
+import { hasActiveBackgroundWork, hasHealthyNativeHeartbeat } from "./native-heartbeat.ts";
 import {
   boundSessionKey,
   getEffectiveBoundSessions,
@@ -109,6 +109,9 @@ export function classifyAgentNode(
     }
     if (completedTask) {
       return { bound, key, live, status: "computation_completed", hasHealthyComputation: false, faultTask, completedTask };
+    }
+    if (hasActiveBackgroundWork(live, nowMs)) {
+      return { bound, key, live, status: "active", hasHealthyComputation: false };
     }
     if (hasHealthyNativeHeartbeat(live, nowMs)) {
       return { bound, key, live, status: "active", hasHealthyComputation: false };

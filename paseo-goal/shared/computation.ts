@@ -1,9 +1,10 @@
 import type { ComputationTask, Goal, LiveSession } from "./contracts.ts";
-import { hasHealthyNativeHeartbeat } from "./native-heartbeat.ts";
+import { hasActiveBackgroundWork, hasHealthyNativeHeartbeat } from "./native-heartbeat.ts";
 
 export function isSessionActive(live: LiveSession | undefined, nowMs = Date.now()): boolean {
   return Boolean(live?.hostOnline && (
-    live.status === "running" || live.status === "initializing" || live.computationActive || hasHealthyNativeHeartbeat(live, nowMs)
+    live.status === "running" || live.status === "initializing" || live.computationActive ||
+    hasActiveBackgroundWork(live, nowMs) || hasHealthyNativeHeartbeat(live, nowMs)
   ));
 }
 

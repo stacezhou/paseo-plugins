@@ -417,6 +417,15 @@ export const nativeHeartbeatSchema = z.object({
 });
 export type NativeHeartbeat = z.infer<typeof nativeHeartbeatSchema>;
 
+export const backgroundWorkItemSchema = z.object({
+  id: z.string(),
+  kind: z.string(),
+  description: z.string().nullable().default(null),
+  command: z.string().nullable().optional(),
+  startedAt: z.string(),
+});
+export type BackgroundWorkItem = z.infer<typeof backgroundWorkItemSchema>;
+
 export const liveSessionSchema = z.object({
   key: z.string(), // `${serverId}:${agentId}`
   serverId: z.string(),
@@ -447,6 +456,8 @@ export const liveSessionSchema = z.object({
   computationActive: z.boolean().optional(),
   nativeHeartbeats: z.array(nativeHeartbeatSchema).optional(),
   nativeHeartbeatsObservedAt: z.string().nullable().optional(),
+  backgroundWork: z.array(backgroundWorkItemSchema).optional(),
+  backgroundWorkObservedAt: z.string().nullable().optional(),
 });
 
 export const trackerSnapshotSchema = z.object({

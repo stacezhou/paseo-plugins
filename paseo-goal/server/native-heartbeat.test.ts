@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
+  collectBackgroundWork,
   collectNativeHeartbeats,
   NativeHeartbeatObserver,
   NATIVE_HEARTBEAT_METADATA_KEY,
@@ -108,5 +109,30 @@ describe("native heartbeat evidence", () => {
     assert.equal((await completedTurn)[0].lastOutcome, "completed");
     assert.equal((await observer.observe("host:agent", handle, { lastActivityAt: "new" }))[0].lastOutcome, "completed");
     assert.equal(reads, 2, "the latest successful result remains cached");
+  });
+
+  it("collects non-heartbeat background work of any kind without fetching timeline when no heartbeats exist", async () => {
+    const items = [
+      { id: "heartbeat:hb", kind: "heartbeat", description: "Watch CI", startedAt },
+      { id: "bash-1", kind: "shell", description: "Run tests", command: "npm test", startedAt },
+      { id: "watch-1", kind: "monitor", description: "PR #42", startedAt },
+      { id: "bg-2", kind: "eval", description: "Custom job", startedAt },
+      { id: "bad", kind: "", description: "Missing kind", startedAt },
+    ];
+    assert.deepEqual(collectBackgroundWork(items), [
+      { id: "bash-1", kind: "shell", description: "Run tests", command: "npm test", startedAt },
+      { id: "watch-1", kind: "monitor", description: "PR #42", startedAt },
+      { id: "bg-2", kind: "eval", description: "Custom job", startedAt },
+    ]);
+
+    let timelineCalls = 0;
+    const observer = new NativeHeartbeatObserver();
+    const observed = await observer.observeAll("host:agent", {
+      backgroundWork: { list: async () => items.slice(1) },
+      timeline: { refetch: async () => { timelineCalls++; return { entries: [], hasOlder: false }; } },
+    });
+    assert.equal(timelineCalls, 0);
+    assert.deepEqual(observed.nativeHeartbeats, []);
+    assert.equal(observed.backgroundWork.length, 3);
   });
 });

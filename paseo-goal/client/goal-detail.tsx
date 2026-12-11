@@ -12,7 +12,7 @@ import type {
   RecoveryMode,
 } from "../shared/contracts";
 import { normalizeLabels } from "../shared/labels";
-import { NATIVE_HEARTBEAT_OUTCOME_LABEL } from "../shared/native-heartbeat.ts";
+import { BACKGROUND_WORK_KIND_LABEL, NATIVE_HEARTBEAT_OUTCOME_LABEL } from "../shared/native-heartbeat.ts";
 import { ISSUE_PRIORITIES } from "../shared/priority";
 import {
   formatClock,
@@ -798,6 +798,11 @@ export function GoalDetail({
               {live?.nativeHeartbeats?.map((heartbeat) => (
                 <Text key={heartbeat.id} numberOfLines={2} style={{ paddingLeft: 27, fontSize: 11, color: colors.foregroundMuted }}>
                   {`原生心跳 · ${heartbeat.name || heartbeat.id} · ${NATIVE_HEARTBEAT_OUTCOME_LABEL[heartbeat.lastOutcome]}${heartbeat.lastWakeAt ? ` · 最近唤醒 ${formatShortRelativeTime(heartbeat.lastWakeAt, nowMs)}` : ""}`}
+                </Text>
+              ))}
+              {live?.backgroundWork?.map((bg) => (
+                <Text key={bg.id} numberOfLines={2} style={{ paddingLeft: 27, fontSize: 11, color: colors.foregroundMuted }}>
+                  {`${BACKGROUND_WORK_KIND_LABEL[bg.kind] ?? `后台任务 (${bg.kind})`} · ${bg.description || bg.command || bg.id}`}
                 </Text>
               ))}
               {item.summary ? (

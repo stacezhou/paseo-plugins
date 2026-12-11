@@ -66,4 +66,35 @@ describe("native heartbeat session activity", () => {
     const evaluation = evaluateGoalInterruption(g, { [live.key]: live }, nowMs);
     assert.equal(evaluation.partialFindings[0]?.kind, "computation_fault");
   });
+
+  it("counts active non-heartbeat background work as momentum and enforces TTL and blocking guards", () => {
+    const bgSession = (patch: Record<string, unknown> = {}) => liveSessionSchema.parse({
+      key: "local:agent", serverId: "local", agentId: "agent", status: "idle",
+      backgroundWork: [{ id: "proc-1", kind: "shell", description: "npm test", startedAt: now }],
+      backgroundWorkObservedAt: now,
+      ...patch,
+    });
+    const live = bgSession();
+    const g = goal();
+    const sessions = { [live.key]: live };
+    assert.equal(isSessionActive(live, nowMs), true);
+    assert.equal(classifyAgentNode(g, g.sessions[0], live, nowMs).status, "active");
+    assert.equal(evaluateGoalInterruption(g, sessions, nowMs).hasActiveTree, true);
+    assert.equal(pickPrimarySessions(g, sessions)[0].status, "running");
+
+    for (const patch of [
+      { backgroundWork: [] },
+      { backgroundWork: [{ id: "heartbeat:hb", kind: "heartbeat", description: "hb", startedAt: now }] },
+      { backgroundWorkObservedAt: null },
+      { backgroundWorkObservedAt: new Date(nowMs - 60_001).toISOString() },
+      { hostOnline: false },
+      { status: "closed" },
+      { status: "error" },
+      { attentionReason: "permission" },
+      { pendingPermissionId: "perm-1" },
+      { attentionReason: "error" },
+    ]) {
+      assert.equal(isSessionActive(bgSession(patch), nowMs), false, JSON.stringify(patch));
+    }
+  });
 });

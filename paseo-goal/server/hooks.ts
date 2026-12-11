@@ -512,9 +512,18 @@ The tracker consumes reports while this session is idle. Task completion does no
         bound.length > 0 && outcome.kind !== "canceled"
           ? errorMessage ?? (await options.fleet.fetchLastTurnSummary(selfId, agent.id, turnId).catch(() => null))
           : errorMessage;
-      const nativeHeartbeatsObservedAt = new Date().toISOString();
-      const nativeHeartbeats = bound.length > 0 || parseAgentGoalBinding(agent.metadata)
-        ? await options.fleet.fetchNativeHeartbeatsForTurn?.(selfId, agent.id, turnId, outcome.kind).catch(() => [])
+      const backgroundWorkObservedAt = new Date().toISOString();
+      const shouldObserveBackground = bound.length > 0 || Boolean(parseAgentGoalBinding(agent.metadata));
+      const observedBackground = shouldObserveBackground
+        ? options.fleet.fetchBackgroundWorkForTurn
+          ? await options.fleet.fetchBackgroundWorkForTurn(selfId, agent.id, turnId, outcome.kind)
+              .catch(() => ({ nativeHeartbeats: [], backgroundWork: [] }))
+          : options.fleet.fetchNativeHeartbeatsForTurn
+            ? {
+                nativeHeartbeats: await options.fleet.fetchNativeHeartbeatsForTurn(selfId, agent.id, turnId, outcome.kind).catch(() => []),
+                backgroundWork: [],
+              }
+            : undefined
         : undefined;
       await tracker.onTurnAfter(
         {
@@ -525,7 +534,14 @@ The tracker consumes reports while this session is idle. Task completion does no
           provider: agent.provider,
           parentSessionKey,
           background: agent.background,
-          ...(nativeHeartbeats ? { nativeHeartbeats, nativeHeartbeatsObservedAt } : {}),
+          ...(observedBackground
+            ? {
+                nativeHeartbeats: observedBackground.nativeHeartbeats,
+                nativeHeartbeatsObservedAt: backgroundWorkObservedAt,
+                backgroundWork: observedBackground.backgroundWork,
+                backgroundWorkObservedAt,
+              }
+            : {}),
         },
         outcome.kind,
         summary,

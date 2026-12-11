@@ -31,6 +31,7 @@ import {
   transitionResourceLease,
   updateSpeculativeBranch,
 } from "./shared/resources.ts";
+import { countOpenInboxItems } from "./shared/inbox.ts";
 import { validateHubUrl, type HubConnectionConfig } from "./shared/hub-protocol.ts";
 import {
   issueHubHostModeSchema,
@@ -207,7 +208,7 @@ export default function contribute(server: PluginServerContext) {
       getGoals: () => engine.snapshot().goals,
       getOpenInboxCount: () => {
         const snap = engine.snapshot();
-        return snap.goals.filter((g) => !g.archivedAt && g.openAttentions.length > 0).length;
+        return countOpenInboxItems(snap.goals, snap.liveSessions);
       },
     });
     resMgr.initialize();
@@ -426,7 +427,7 @@ export default function contribute(server: PluginServerContext) {
 
   server.handle(removeResource, async ({ id }) => {
     const mgr = await requireResourceManager();
-    return mgr.removeResource(id);
+    return await mgr.removeResource(id);
   });
 
   server.handle(refreshResources, async () => {

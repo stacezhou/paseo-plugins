@@ -36,6 +36,7 @@ import type { SqliteIssueStore } from "./sqlite-store.ts";
 const SAMPLE_INTERVAL_MS = 5 * 60_000;
 const SAMPLE_RETENTION_DAYS = 30;
 const SNAPSHOT_HISTORY_DAYS = 7;
+const PROPOSAL_DISMISS_COOLDOWN_MS = 30 * 60_000;
 
 export interface ResourceEngineOptions {
   store: SqliteIssueStore;
@@ -54,6 +55,7 @@ export class ResourceManagerEngine {
   private readonly driver: LeaseDriver;
   private readonly seedDefaults: boolean;
 
+  private readonly resourceLocks = new Map<string, Promise<void>>();
   private readonly probes = new Map<string, ResourceProbeProvider>();
   private readonly probeSnapshots = new Map<string, ResourceProbeSnapshot>();
   private readonly lastSampledMs = new Map<string, number>();
@@ -77,6 +79,93 @@ export class ResourceManagerEngine {
     this.registerProbe("builtin:manual", builtinManualProbe);
     this.registerProbe("builtin:paseo-inbox", builtinPaseoInboxProbe);
     this.registerProbe("command", commandProbeProvider);
+  }
+
+  private async withResourceLock<T>(resourceId: string, fn: () => Promise<T>): Promise<T> {
+    const previous = this.resourceLocks.get(resourceId) ?? Promise.resolve();
+    let unlock!: () => void;
+    const gate = new Promise<void>((resolve) => { unlock = resolve; });
+    const tail = previous.then(() => gate);
+    this.resourceLocks.set(resourceId, tail);
+    await previous;
+    try {
+      return await fn();
+    } finally {
+      unlock();
+      if (this.resourceLocks.get(resourceId) === tail) this.resourceLocks.delete(resourceId);
+    }
+  }
+
+  private resolveIssueId(reference: string): string {
+    const goals = this.getGoals();
+    const goal = goals.find((g) => g.id === reference || g.identifier?.toLowerCase() === reference.toLowerCase());
+    if (goal) return goal.id;
+    if (goals.length > 0) throw new Error(`未找到 Issue：${reference}`);
+    return reference;
+  }
+
+  private stockAmountGb(resource: ResourceDefinition, amount: number): number {
+    const factor = ({ gb: 1, gib: 1, mb: 1 / 1024, mib: 1 / 1024, kb: 1 / 1024 ** 2,
+      kib: 1 / 1024 ** 2, b: 1 / 1024 ** 3, bytes: 1 / 1024 ** 3, tb: 1024, tib: 1024 } as Record<string, number>)[resource.unit.toLowerCase()];
+    if (factor === undefined) throw new Error(`磁盘预算无法换算单位 ${resource.unit}，请使用 GB、MB 或其他标准存储单位`);
+    return amount * factor;
+  }
+
+  private diskBudgetExceeded(lease: ResourceLease): boolean {
+    const limit = lease.budgetCap?.maxDiskGb;
+    if (limit === undefined) return false;
+    let totalGb = 0;
+    for (const owned of this.leases) {
+      if (owned.ownerType !== lease.ownerType || owned.ownerId !== lease.ownerId ||
+          (owned.status !== "active" && owned.status !== "queued")) continue;
+      const resource = this.resources.find((r) => r.id === owned.resourceId);
+      if (resource?.kind === "stock") {
+        try { totalGb += this.stockAmountGb(resource, owned.amount); } catch { return true; }
+      }
+    }
+    return totalGb > limit;
+  }
+
+  private branchBudgetExceeded(branch: SpeculativeBranch): boolean {
+    if (this.now() - Date.parse(branch.createdAt) >= branch.budgetCap.maxDurationMin * 60_000) return true;
+    if (branch.budgetCap.maxDiskGb === undefined) return false;
+    let totalGb = 0;
+    for (const lease of this.leases) {
+      if (!branch.leaseIds.includes(lease.id) || (lease.status !== "active" && lease.status !== "queued")) continue;
+      const resource = this.resources.find((r) => r.id === lease.resourceId);
+      if (resource?.kind === "stock") {
+        try { totalGb += this.stockAmountGb(resource, lease.amount); } catch { return true; }
+      }
+    }
+    return totalGb > branch.budgetCap.maxDiskGb;
+  }
+
+  private leaseBudgetExceeded(lease: ResourceLease): boolean {
+    const branch = this.branches.find((b) => b.leaseIds.includes(lease.id));
+    if (branch && this.branchBudgetExceeded(branch)) return true;
+    if (this.diskBudgetExceeded(lease)) return true;
+    return Boolean(lease.speculative && lease.startedAt && lease.budgetCap?.maxDurationMin &&
+      this.now() - Date.parse(lease.startedAt) >= lease.budgetCap.maxDurationMin * 60_000);
+  }
+
+  private activationBlockReason(lease: ResourceLease): string | null {
+    const parent = this.branches.find((b) => b.leaseIds.includes(lease.id));
+    if (parent && parent.status !== "running" && parent.status !== "paused") return "探索分支已结束，不再分配租约";
+    if (this.leaseBudgetExceeded(lease)) return "探索预算已用尽，无法分配租约";
+    if (parent?.status === "paused" && (lease.pendingActivation ?? "acquire") === "acquire" &&
+        this.leases.some((l) => parent.leaseIds.includes(l.id) && (l.status === "suspended" || l.status === "spilled"))) {
+      return "探索已暂停，请先恢复已有租约";
+    }
+    return null;
+  }
+
+  private syncBranchStatus(lease: ResourceLease, status: "running" | "paused"): void {
+    for (const branch of this.branches) {
+      if (!branch.leaseIds.includes(lease.id) || (branch.status !== "running" && branch.status !== "paused")) continue;
+      branch.status = status;
+      branch.updatedAt = new Date(this.now()).toISOString();
+      this.store.upsertSpeculativeBranch(branch);
+    }
   }
 
   registerProbe(type: ResourceProbeType | string, provider: ResourceProbeProvider): void {
@@ -161,7 +250,7 @@ export class ResourceManagerEngine {
     for (const res of this.resources) {
       const p = this.probeSnapshots.get(res.id);
       if (p) probesObj[res.id] = p;
-      queueOrder[res.id] = evaluateResourceQueue(res, p, this.leases, goalsById);
+      queueOrder[res.id] = evaluateResourceQueue(res, p, this.leases, goalsById, (lease) => this.activationBlockReason(lease));
     }
 
     const sinceIso = new Date(this.now() - SNAPSHOT_HISTORY_DAYS * 24 * 3600_000).toISOString();
@@ -217,23 +306,65 @@ export class ResourceManagerEngine {
     return this.snapshot();
   }
 
-  removeResource(id: string): ResourceSnapshot {
-    this.store.deleteResource(id);
-    this.resources = this.resources.filter((r) => r.id !== id);
-    this.leases = this.leases.filter((l) => l.resourceId !== id);
-    this.probeSnapshots.delete(id);
-    this.lastSampledMs.delete(id);
-    this.emit();
-    return this.snapshot();
+  async removeResource(id: string): Promise<ResourceSnapshot> {
+    return this.withResourceLock(id, async () => {
+      const resource = this.resources.find((r) => r.id === id);
+      if (!resource) return this.snapshot();
+      try {
+        for (const lease of this.leases.filter((l) => l.resourceId === id && l.status === "active")) {
+          await this.driver.release?.(lease, resource);
+          lease.status = "released";
+          this.syncBranchStatus(lease, "paused");
+          lease.releasedAt = new Date(this.now()).toISOString();
+          lease.updatedAt = lease.releasedAt;
+          delete lease.pendingActivation;
+          this.store.upsertResourceLease(lease);
+          this.adjustManualOrCachedProbe(resource, lease.amount);
+        }
+        this.store.deleteResource(id);
+        this.resources = this.resources.filter((r) => r.id !== id);
+        this.leases = this.leases.filter((l) => l.resourceId !== id);
+        this.probeSnapshots.delete(id);
+        this.lastSampledMs.delete(id);
+      } finally {
+        this.refreshProposals();
+        this.emit();
+      }
+      return this.snapshot();
+    });
   }
 
   async requestLease(rawInput: LeaseRequestInput): Promise<{ lease: ResourceLease; snapshot: ResourceSnapshot }> {
     const input = leaseRequestInputSchema.parse(rawInput);
+    return this.withResourceLock(input.resourceId, () => this.requestLeaseUnlocked(input));
+  }
+
+  private async requestLeaseUnlocked(input: ReturnType<typeof leaseRequestInputSchema.parse>): Promise<{ lease: ResourceLease; snapshot: ResourceSnapshot }> {
+    input.issueId = this.resolveIssueId(input.issueId);
     const resource = this.resources.find((r) => r.id === input.resourceId);
     if (!resource) {
       throw new Error(`未找到已注册的资源：${input.resourceId}`);
     }
 
+    if (input.id && this.leases.some((l) => l.id === input.id)) throw new Error(`租约已存在：${input.id}`);
+    const parentBranch = input.ownerType === "job" ? this.branches.find((b) => b.id === input.ownerId) : undefined;
+    if (parentBranch) {
+      if (parentBranch.status !== "running" && parentBranch.status !== "paused") throw new Error("探索分支已结束，无法申请租约");
+      if (parentBranch.issueId !== input.issueId) throw new Error("探索租约必须关联同一 Issue");
+      if (this.branchBudgetExceeded(parentBranch)) throw new Error("探索预算已用尽，无法申请租约");
+      input.budgetCap = parentBranch.budgetCap;
+      input.speculative = true;
+    }
+    if (resource.kind === "stock" && input.budgetCap?.maxDiskGb !== undefined) {
+      const ownedGb = this.leases.filter((l) => l.ownerType === input.ownerType && l.ownerId === input.ownerId &&
+        (l.status === "active" || l.status === "queued")).reduce((sum, l) => {
+          const ownedResource = this.resources.find((r) => r.id === l.resourceId);
+          return sum + (ownedResource?.kind === "stock" ? this.stockAmountGb(ownedResource, l.amount) : 0);
+        }, 0);
+      if (ownedGb + this.stockAmountGb(resource, input.amount) > input.budgetCap.maxDiskGb) {
+        throw new Error(`申请量超过磁盘预算上限 ${input.budgetCap.maxDiskGb}GB`);
+      }
+    }
     const nowIso = new Date(this.now()).toISOString();
     const id = input.id ?? `lease-${randomUUID().slice(0, 8)}`;
 
@@ -247,6 +378,7 @@ export class ResourceManagerEngine {
       resourceId: input.resourceId,
       amount: input.amount,
       status: "queued",
+      pendingActivation: "acquire",
       // Speculative exploration leases are always preemptible so they never block formal work
       yieldMode: isSpeculative ? "pause" : input.yieldMode,
       yieldHint: input.yieldHint ?? null,
@@ -261,13 +393,18 @@ export class ResourceManagerEngine {
 
     this.leases.push(lease);
     this.store.upsertResourceLease(lease);
+    if (parentBranch) {
+      parentBranch.leaseIds.push(lease.id);
+      parentBranch.updatedAt = nowIso;
+      this.store.upsertSpeculativeBranch(parentBranch);
+    }
 
     // If a formal lease needs capacity held by speculative leases, preempt speculative leases first
     if (!isSpeculative) {
       await this.preemptSpeculativeFor(resource, lease.amount);
     }
 
-    await this.drainQueue(resource.id);
+    await this.drainQueueUnlocked(resource.id);
     this.refreshProposals();
     const updated = this.leases.find((l) => l.id === id) ?? lease;
     this.emit();
@@ -281,6 +418,16 @@ export class ResourceManagerEngine {
   }): Promise<ResourceSnapshot> {
     const lease = this.leases.find((l) => l.id === input.leaseId);
     if (!lease) throw new Error(`未找到租约：${input.leaseId}`);
+    return this.withResourceLock(lease.resourceId, () => this.transitionLeaseUnlocked(input));
+  }
+
+  private async transitionLeaseUnlocked(input: {
+    leaseId: string;
+    action: "release" | "pause" | "resume" | "spill" | "restore";
+    target?: string;
+  }): Promise<ResourceSnapshot> {
+    const lease = this.leases.find((l) => l.id === input.leaseId);
+    if (!lease) throw new Error(`未找到租约：${input.leaseId}`);
     const resource = this.resources.find((r) => r.id === lease.resourceId);
     if (!resource) throw new Error(`未找到租约所属资源：${lease.resourceId}`);
 
@@ -288,13 +435,15 @@ export class ResourceManagerEngine {
 
     if (input.action === "release") {
       if (lease.status !== "released") {
-        await this.driver.release?.(lease, resource);
+        const prevStatus = lease.status;
+        if (prevStatus === "active") await this.driver.release?.(lease, resource);
         lease.status = "released";
+        delete lease.pendingActivation;
         lease.releasedAt = nowIso;
         lease.updatedAt = nowIso;
         this.store.upsertResourceLease(lease);
-        this.adjustManualOrCachedProbe(resource, lease.amount);
-        await this.drainQueue(resource.id);
+        if (prevStatus === "active") this.adjustManualOrCachedProbe(resource, lease.amount);
+        await this.drainQueueUnlocked(resource.id);
       }
     } else if (input.action === "pause") {
       if (lease.status !== "active") {
@@ -302,45 +451,43 @@ export class ResourceManagerEngine {
       }
       await this.driver.pause?.(lease, resource);
       lease.status = "suspended";
+      this.syncBranchStatus(lease, "paused");
       lease.updatedAt = nowIso;
       this.store.upsertResourceLease(lease);
       this.adjustManualOrCachedProbe(resource, lease.amount);
-      await this.drainQueue(resource.id);
+      await this.drainQueueUnlocked(resource.id);
     } else if (input.action === "resume") {
       if (lease.status !== "suspended") {
         throw new Error(`只有已休眠的租约才能恢复（当前状态：${lease.status}）`);
       }
+      if (this.leaseBudgetExceeded(lease)) throw new Error("探索预算已用尽，无法恢复租约");
+      lease.pendingActivation = "resume";
       lease.status = "queued";
       lease.updatedAt = nowIso;
       this.store.upsertResourceLease(lease);
-      const promoted = await this.drainQueue(resource.id);
-      if (promoted.some((p) => p.id === lease.id)) {
-        await this.driver.resume?.(lease, resource);
-      }
+      await this.drainQueueUnlocked(resource.id);
     } else if (input.action === "spill") {
       if (lease.status !== "active") {
         throw new Error(`只有活跃租约才能转存腾挪（当前状态：${lease.status}）`);
       }
-      const target = input.target ?? lease.yieldHint?.target ?? resource.spillTarget ?? "";
-      if (target) {
-        await this.driver.spill?.(lease, resource, target);
-      }
+      const target = (input.target ?? lease.yieldHint?.target ?? resource.spillTarget ?? "").trim();
+      if (!target) throw new Error("未配置慢盘转存目标路径，无法执行转存");
+      await this.driver.spill?.(lease, resource, target);
       lease.status = "spilled";
       lease.updatedAt = nowIso;
       this.store.upsertResourceLease(lease);
       this.adjustManualOrCachedProbe(resource, lease.amount);
-      await this.drainQueue(resource.id);
+      await this.drainQueueUnlocked(resource.id);
     } else if (input.action === "restore") {
       if (lease.status !== "spilled") {
         throw new Error(`只有已转存的租约才能迁回（当前状态：${lease.status}）`);
       }
+      if (this.leaseBudgetExceeded(lease)) throw new Error("探索预算已用尽，无法迁回租约");
+      lease.pendingActivation = "restore";
       lease.status = "queued";
       lease.updatedAt = nowIso;
       this.store.upsertResourceLease(lease);
-      const promoted = await this.drainQueue(resource.id);
-      if (promoted.some((p) => p.id === lease.id)) {
-        await this.driver.restore?.(lease, resource);
-      }
+      await this.drainQueueUnlocked(resource.id);
     }
 
     this.refreshProposals();
@@ -392,7 +539,7 @@ export class ResourceManagerEngine {
     for (const res of this.resources) {
       const p = this.probeSnapshots.get(res.id);
       if (p) probesObj[res.id] = p;
-      queueOrder[res.id] = evaluateResourceQueue(res, p, this.leases, goalsById);
+      queueOrder[res.id] = evaluateResourceQueue(res, p, this.leases, goalsById, (lease) => this.activationBlockReason(lease));
     }
 
     const candidates = detectResourceProposals(
@@ -418,18 +565,20 @@ export class ResourceManagerEngine {
     }
 
     for (const cand of candidates) {
-      const existing = this.proposals.find((p) => p.dedupeKey === cand.dedupeKey);
+      const existing = this.proposals.find((p) => p.dedupeKey === cand.dedupeKey && p.status === "open");
       if (existing) {
-        if (existing.status === "open") {
-          existing.title = cand.title;
-          existing.summary = cand.summary;
-          existing.options = cand.options;
-          existing.severity = cand.severity;
-          existing.updatedAt = nowIso;
-          this.store.upsertResourceProposal(existing);
-        }
+        existing.title = cand.title;
+        existing.summary = cand.summary;
+        existing.options = cand.options;
+        existing.severity = cand.severity;
+        existing.updatedAt = nowIso;
+        this.store.upsertResourceProposal(existing);
         continue;
       }
+      const dismissed = this.proposals.find((p) => p.dedupeKey === cand.dedupeKey &&
+        p.status === "dismissed" && p.resolution !== "条件已自动解除" &&
+        this.now() - Date.parse(p.updatedAt) < PROPOSAL_DISMISS_COOLDOWN_MS);
+      if (dismissed) continue;
       const next: ResourceProposal = {
         id: `prop-${randomUUID().slice(0, 8)}`,
         type: cand.type,
@@ -495,13 +644,24 @@ export class ResourceManagerEngine {
   }
 
   /**
-   * Starts an isolated, read-only Speculative Branch Exploration while an issue waits on human decision.
-   * Enforces noExternalSideEffects=true, speculative=true (lowest priority), and yieldMode='pause'.
+   * Registers a read-only exploration plan and optional preemptible lease.
+   * Worktrees and execution are managed by the caller, not created by this engine.
    */
   async startSpeculativeBranch(
     rawInput: SpeculativeBranchStartInput,
   ): Promise<{ branch: SpeculativeBranch; snapshot: ResourceSnapshot }> {
     const input = speculativeBranchStartInputSchema.parse(rawInput);
+    input.issueId = this.resolveIssueId(input.issueId);
+    if (input.resourceId) {
+      return this.withResourceLock(input.resourceId, () => this.startSpeculativeBranchUnlocked(input));
+    }
+    return this.startSpeculativeBranchUnlocked(input);
+  }
+
+  private async startSpeculativeBranchUnlocked(
+    input: ReturnType<typeof speculativeBranchStartInputSchema.parse>,
+  ): Promise<{ branch: SpeculativeBranch; snapshot: ResourceSnapshot }> {
+    if (input.id && this.branches.some((b) => b.id === input.id)) throw new Error(`探索分支已存在：${input.id}`);
     const nowIso = new Date(this.now()).toISOString();
     const id = input.id ?? `spec-${randomUUID().slice(0, 8)}`;
     const branchName = input.branchName ?? `speculative/${input.issueId.toLowerCase()}-${id.slice(-4)}`;
@@ -514,7 +674,7 @@ export class ResourceManagerEngine {
     let initialStatus: SpeculativeBranchStatus = "running";
 
     if (input.resourceId) {
-      const { lease } = await this.requestLease({
+      const { lease } = await this.requestLeaseUnlocked(leaseRequestInputSchema.parse({
         issueId: input.issueId,
         ownerType: "job",
         ownerId: id,
@@ -524,7 +684,7 @@ export class ResourceManagerEngine {
         yieldMode: "pause",
         speculative: true,
         budgetCap,
-      });
+      }));
       leaseIds.push(lease.id);
       if (lease.status !== "active") {
         initialStatus = "paused";
@@ -600,22 +760,29 @@ export class ResourceManagerEngine {
    * Promotes the highest-priority queued leases that fit within current admittable capacity.
    */
   async drainQueue(resourceId: string): Promise<ResourceLease[]> {
+    return this.withResourceLock(resourceId, () => this.drainQueueUnlocked(resourceId));
+  }
+
+  private async drainQueueUnlocked(resourceId: string): Promise<ResourceLease[]> {
     const resource = this.resources.find((r) => r.id === resourceId);
     if (!resource || !resource.enabled) return [];
 
     const goalsById = this.buildGoalsById();
     const probe = this.probeSnapshots.get(resource.id);
-    const ordered = evaluateResourceQueue(resource, probe, this.leases, goalsById);
+    const ordered = evaluateResourceQueue(resource, probe, this.leases, goalsById, (lease) => this.activationBlockReason(lease));
     const promoted: ResourceLease[] = [];
 
     for (const entry of ordered) {
       if (!entry.canAdmitNow) continue;
       const lease = this.leases.find((l) => l.id === entry.leaseId);
-      if (!lease || lease.status !== "queued") continue;
+      if (!lease || lease.status !== "queued" || this.activationBlockReason(lease)) continue;
 
       const nowIso = new Date(this.now()).toISOString();
-      await this.driver.acquire?.(lease, resource);
+      const activation = lease.pendingActivation ?? "acquire";
+      await this.driver[activation]?.(lease, resource);
+      delete lease.pendingActivation;
       lease.status = "active";
+      this.syncBranchStatus(lease, "running");
       lease.startedAt = lease.startedAt ?? nowIso;
       lease.updatedAt = nowIso;
       this.store.upsertResourceLease(lease);
@@ -635,10 +802,33 @@ export class ResourceManagerEngine {
     const nowIso = new Date(nowMs).toISOString();
     const openInboxCount = this.getOpenInboxCount();
 
+    // Mark the parent before pausing leases: a pause may drain a sibling queue.
+    const exceededBranches = new Set<string>();
+    for (const branch of this.branches) {
+      if (branch.status !== "running" || !this.branchBudgetExceeded(branch)) continue;
+      exceededBranches.add(branch.id);
+      branch.status = "paused";
+      branch.updatedAt = nowIso;
+      this.store.upsertSpeculativeBranch(branch);
+    }
+    const shouldPause = (lease: ResourceLease) => this.leaseBudgetExceeded(lease) ||
+      this.branches.some((b) => exceededBranches.has(b.id) && b.leaseIds.includes(lease.id));
+    for (const lease of [...this.leases]) {
+      if (lease.status === "active" && shouldPause(lease)) {
+        await this.withResourceLock(lease.resourceId, async () => {
+          if (lease.status === "active" && shouldPause(lease)) {
+            await this.transitionLeaseUnlocked({ leaseId: lease.id, action: "pause" });
+          }
+        });
+      }
+    }
+
     await Promise.all(
       this.resources
         .filter((r) => r.enabled)
-        .map(async (resource) => {
+        .map((listedResource) => this.withResourceLock(listedResource.id, async () => {
+          const resource = this.resources.find((r) => r.id === listedResource.id);
+          if (!resource || !resource.enabled) return;
           const managedUsed = this.leases
             .filter((l) => l.resourceId === resource.id && l.status === "active")
             .reduce((sum, l) => sum + l.amount, 0);
@@ -650,8 +840,10 @@ export class ResourceManagerEngine {
               openInboxCount,
               nowIso,
             });
+            if (this.resources.find((r) => r.id === resource.id) !== resource) return;
             this.probeSnapshots.set(resource.id, snap);
           } catch (err) {
+            if (this.resources.find((r) => r.id === resource.id) !== resource) return;
             const prev = this.probeSnapshots.get(resource.id);
             this.probeSnapshots.set(resource.id, {
               total: prev?.total ?? resource.capacity,
@@ -663,7 +855,7 @@ export class ResourceManagerEngine {
             });
           }
 
-          await this.drainQueue(resource.id);
+          await this.drainQueueUnlocked(resource.id);
 
           const lastMs = this.lastSampledMs.get(resource.id) ?? 0;
           if (forceSample || lastMs === 0 || nowMs - lastMs >= SAMPLE_INTERVAL_MS) {
@@ -688,22 +880,11 @@ export class ResourceManagerEngine {
             this.store.appendResourceSample(sample);
             this.lastSampledMs.set(resource.id, nowMs);
           }
-        }),
+        })),
     );
 
     const pruneBefore = new Date(nowMs - SAMPLE_RETENTION_DAYS * 24 * 3600_000).toISOString();
     this.store.pruneResourceSamples(pruneBefore);
-
-    // Enforce budgetCap timeouts on active speculative leases
-    for (const lease of this.leases) {
-      if (!lease.speculative || lease.status !== "active" || !lease.startedAt || !lease.budgetCap?.maxDurationMin) {
-        continue;
-      }
-      const elapsedMin = (nowMs - Date.parse(lease.startedAt)) / 60_000;
-      if (Number.isFinite(elapsedMin) && elapsedMin >= lease.budgetCap.maxDurationMin) {
-        await this.transitionLease({ leaseId: lease.id, action: "pause" }).catch(() => undefined);
-      }
-    }
 
     this.refreshProposals();
     this.emit();

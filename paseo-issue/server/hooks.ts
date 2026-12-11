@@ -673,7 +673,7 @@ The tracker consumes reports while this session is idle. Task completion does no
                 name: "issue_speculative_start",
                 title: "Start Speculative Branch Exploration",
                 description:
-                  "When blocked on human decision, start an isolated, read-only speculative exploration branch using idle resources. Automatically enforces noExternalSideEffects=true, lowest-priority speculative lease, preemptible pause mode, and a strict budget cap.",
+                  "Register a read-only speculative exploration plan and optional lowest-priority, preemptible resource lease while awaiting human input. The plugin tracks budgets and findings; it does not create a git worktree or launch an executor. The caller must carry out read-only work and report findings.",
                 input: z.object({
                   issueId: z.string().trim().min(1),
                   title: z.string().trim().min(1).max(200),
@@ -689,7 +689,7 @@ The tracker consumes reports while this session is idle. Task completion does no
                   if (!mgr) return { isError: true, text: "Resource manager not ready." };
                   const { branch } = await mgr.startSpeculativeBranch(input);
                   return {
-                    text: `Speculative branch ${branch.id} (${branch.branchName}) started [${branch.status}]. Policy: noExternalSideEffects=true, budgetCap=${branch.budgetCap.maxDurationMin}m. Report verified findings via issue_speculative_report.`,
+                    text: `Speculative exploration ${branch.id} (${branch.branchName}) registered [${branch.status}]. No worktree or executor was created. Policy: noExternalSideEffects=true, budgetCap=${branch.budgetCap.maxDurationMin}m. Report verified findings via issue_speculative_report.`,
                   };
                 },
               }),

@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import { Icon, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import type { Goal } from "../shared/contracts";
@@ -10,16 +10,8 @@ import {
   type ResourceProbeType,
 } from "../shared/resources";
 import { ActionBtn, MONO_FONT } from "./primitives";
-import {
-  refreshResourcesAction,
-  removeResourceAction,
-  resolveProposalAction,
-  saveResourceAction,
-  startSpeculativeAction,
-  transitionLeaseAction,
-  updateSpeculativeAction,
-  useResourceStore,
-} from "./resource-store";
+import { goalOwner } from "./fleet-store";
+import { useResourceActions, useResourceHostId, useResourceStore } from "./resource-store";
 import { hairline, type Colors, type GoalPalette } from "./theme";
 
 const KIND_LABELS: Record<ResourceKind, string> = {
@@ -77,6 +69,16 @@ export function ResourceStrip({
   palette: GoalPalette;
 }) {
   const { snapshot } = useResourceStore();
+  const { refreshResourcesAction } = useResourceActions();
+  const toast = useToast();
+  const [busy, setBusy] = useState(false);
+  const retryProbe = async () => {
+    if (busy) return;
+    setBusy(true);
+    try { await refreshResourcesAction(); }
+    catch (err) { toast.show(err instanceof Error ? err.message : "刷新失败"); }
+    finally { setBusy(false); }
+  };
   if (!snapshot || snapshot.resources.length === 0) return null;
 
   return (
@@ -85,6 +87,7 @@ export function ResourceStrip({
       showsHorizontalScrollIndicator={false}
       style={{
         flexGrow: 0,
+        flexShrink: 0,
         borderBottomWidth: hairline(),
         borderBottomColor: palette.border,
         backgroundColor: palette.subtle,
@@ -104,8 +107,10 @@ export function ResourceStrip({
         const probe = snapshot.probes[res.id];
         const cap = computeResourceCapacityView(res, probe, snapshot.leases);
         const qCount = (snapshot.queueOrder[res.id] ?? []).length;
-        const tone = resolvePillTone(res, cap.available, cap.total, qCount, colors);
-        const valText =
+        const tone = cap.probeHealthy
+          ? resolvePillTone(res, cap.available, cap.total, qCount, colors)
+          : { color: colors.statusDanger, warn: true };
+        const valText = !cap.probeHealthy ? "探针异常 · 容量未知" :
           res.kind === "human"
             ? `待处理 ${probe?.meta?.openInboxCount ?? "0"}`
             : res.kind === "stock"
@@ -138,6 +143,9 @@ export function ResourceStrip({
           </Pressable>
         );
       })}
+      {snapshot.resources.some((res) => !computeResourceCapacityView(res, snapshot.probes[res.id], snapshot.leases).probeHealthy) ? (
+        <ActionBtn label="重试探针" variant="outline" disabled={busy} onPress={() => void retryProbe()} colors={colors} palette={palette} />
+      ) : null}
     </ScrollView>
   );
 }
@@ -155,12 +163,19 @@ export function ResourceProposalsBanner({
 }) {
   const { snapshot } = useResourceStore();
   const toast = useToast();
+  const { resolveProposalAction } = useResourceActions();
+  const [expanded, setExpanded] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
 
-  const openProposals = (snapshot?.proposals ?? []).filter((p) => p.status === "open");
+  const severityOrder = { critical: 0, warning: 1, info: 2 };
+  const openProposals = (snapshot?.proposals ?? [])
+    .filter((p) => p.status === "open")
+    .sort((a, b) => severityOrder[a.severity] - severityOrder[b.severity]);
+  const visibleProposals = expanded ? openProposals : openProposals.slice(0, 1);
   if (openProposals.length === 0) return null;
 
   const handleOption = async (proposalId: string, optionId: string, label: string) => {
+    if (busyId) return;
     setBusyId(proposalId);
     try {
       await resolveProposalAction({ proposalId, optionId });
@@ -172,9 +187,49 @@ export function ResourceProposalsBanner({
     }
   };
 
+  const proposalCards = visibleProposals.map((prop) => {
+    const borderColor =
+      prop.severity === "critical"
+        ? colors.statusDanger
+        : prop.severity === "warning"
+          ? colors.statusWarning
+          : colors.accent;
+    return (
+      <View
+        key={prop.id}
+        style={{
+          padding: 10,
+          borderRadius: 8,
+          backgroundColor: palette.surface,
+          borderWidth: hairline(),
+          borderColor,
+          gap: 6,
+        }}
+      >
+        <Text numberOfLines={expanded ? 2 : 1} style={{ fontSize: 12.5, fontWeight: "700", color: colors.foreground }}>{prop.title}</Text>
+        <Text numberOfLines={expanded ? 3 : 1} style={{ fontSize: 11.5, color: colors.foregroundMuted }}>{prop.summary}</Text>
+        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6, marginTop: 2 }}>
+          {prop.options.map((opt, idx) => (
+            <ActionBtn
+              key={opt.id}
+              label={opt.action === "adopt_branch" ? "采纳分支" : opt.label}
+              variant={idx === 0 && opt.action !== "dismiss" ? "primary" : "outline"}
+              disabled={busyId !== null}
+              onPress={() => void handleOption(prop.id, opt.id, opt.label)}
+              style={{ flexShrink: 1, minWidth: 0 }}
+              colors={colors}
+              palette={palette}
+            />
+          ))}
+        </View>
+      </View>
+    );
+  });
+
   return (
     <View
       style={{
+        flexShrink: 0,
         paddingHorizontal: 10,
         paddingVertical: 8,
         gap: 8,
@@ -183,46 +238,20 @@ export function ResourceProposalsBanner({
         backgroundColor: palette.subtle,
       }}
     >
-      <Text style={{ fontSize: 11, fontWeight: "700", color: colors.foregroundMuted }}>
-        资源提醒与分支探索提案 ({openProposals.length})
-      </Text>
-      {openProposals.map((prop) => {
-        const borderColor =
-          prop.severity === "critical"
-            ? colors.statusDanger
-            : prop.severity === "warning"
-              ? colors.statusWarning
-              : colors.accent;
-        return (
-          <View
-            key={prop.id}
-            style={{
-              padding: 10,
-              borderRadius: 8,
-              backgroundColor: palette.surface,
-              borderWidth: hairline(),
-              borderColor,
-              gap: 6,
-            }}
-          >
-            <Text style={{ fontSize: 12.5, fontWeight: "700", color: colors.foreground }}>{prop.title}</Text>
-            <Text style={{ fontSize: 11.5, color: colors.foregroundMuted }}>{prop.summary}</Text>
-            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6, marginTop: 2 }}>
-              {prop.options.map((opt, idx) => (
-                <ActionBtn
-                  key={opt.id}
-                  label={opt.label}
-                  variant={idx === 0 && opt.action !== "dismiss" ? "primary" : "outline"}
-                  disabled={busyId === prop.id}
-                  onPress={() => void handleOption(prop.id, opt.id, opt.label)}
-                  colors={colors}
-                  palette={palette}
-                />
-              ))}
-            </View>
-          </View>
-        );
-      })}
+      <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+        <Text numberOfLines={1} style={{ flexShrink: 1, minWidth: 0, fontSize: 11, fontWeight: "700", color: colors.foregroundMuted }}>
+          资源提醒与分支探索提案 ({openProposals.length})
+        </Text>
+        {openProposals.length > 1 ? (
+          <ActionBtn label={expanded ? "收起" : `展开全部 (${openProposals.length})`} size="xs" variant="outline"
+            style={{ flexShrink: 0 }} onPress={() => setExpanded((v) => !v)} colors={colors} palette={palette} />
+        ) : null}
+      </View>
+      {expanded ? (
+        <ScrollView style={{ flexGrow: 0, maxHeight: 220 }} contentContainerStyle={{ gap: 8 }}>
+          {proposalCards}
+        </ScrollView>
+      ) : proposalCards}
     </View>
   );
 }
@@ -240,12 +269,16 @@ export function ResourcesScreen({
   palette: GoalPalette;
 }) {
   const { snapshot, error } = useResourceStore();
+  const hostId = useResourceHostId();
+  const { refreshResourcesAction, removeResourceAction, saveResourceAction, startSpeculativeAction, transitionLeaseAction, updateSpeculativeAction } = useResourceActions();
   const toast = useToast();
 
   const [historyRange, setHistoryRange] = useState<"24h" | "7d">("7d");
   const [showCreateForm, setShowCreateForm] = useState(false);
   const [showSpecForm, setShowSpecForm] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [deleteId, setDeleteId] = useState<string | null>(null);
+  const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
 
   // Speculative branch form fields
   const [specIssueId, setSpecIssueId] = useState("");
@@ -266,7 +299,28 @@ export function ResourcesScreen({
   const [probeCommand, setProbeCommand] = useState("");
   const [spillTarget, setSpillTarget] = useState("");
 
-  const goalsById = useMemo(() => new Map(goals.map((g) => [g.id, g])), [goals]);
+  const localGoals = useMemo(() => goals.flatMap((goal) => {
+    if (!hostId) return [];
+    if (!goal.id.startsWith("[")) return [{ goal, localId: goal.id }];
+    try {
+      const owner = goalOwner(goal.id);
+      return owner.hostId === hostId ? [{ goal, localId: owner.id }] : [];
+    } catch { return []; }
+  }), [goals, hostId]);
+  const goalsById = useMemo(() => new Map(localGoals.map(({ goal, localId }) => [localId, goal])), [localGoals]);
+
+  useEffect(() => {
+    setDeleteId(null);
+    setSpecIssueId("");
+    setSpecResourceId("");
+    setShowCreateForm(false);
+    setShowSpecForm(false);
+    setFieldErrors({});
+  }, [hostId]);
+
+  useEffect(() => {
+    if (deleteId && !snapshot?.resources.some((res) => res.id === deleteId)) setDeleteId(null);
+  }, [deleteId, snapshot]);
 
   const handleRefresh = async () => {
     setBusy(true);
@@ -281,17 +335,18 @@ export function ResourcesScreen({
   };
 
   const handleCreate = async () => {
+    if (busy) return;
     const trimmed = name.trim();
-    if (!trimmed) {
-      toast.show("请填写资源名称");
-      return;
-    }
     const capacity = Number(capacityStr);
     const safetyMargin = Number(safetyStr);
-    if (!Number.isFinite(capacity) || capacity < 0) {
-      toast.show("总量必须为非负数字");
-      return;
-    }
+    const errors: Record<string, string> = {};
+    if (!trimmed) errors.name = "请填写资源名称";
+    if (!capacityStr.trim()) errors.capacity = "总量必填，必须为非负数字";
+    else if (!Number.isFinite(capacity) || capacity < 0) errors.capacity = "总量必须为非负数字";
+    if (!safetyStr.trim() || !Number.isFinite(safetyMargin) || safetyMargin < 0) errors.safety = "安全红线必须为非负数字";
+    if (probeType === "command" && !probeCommand.trim()) errors.command = "请填写自定义探测命令";
+    setFieldErrors(errors);
+    if (Object.keys(errors).length) return;
     setBusy(true);
     try {
       await saveResourceAction({
@@ -300,7 +355,7 @@ export function ResourcesScreen({
         scope: scope.trim() || "global",
         unit: unit.trim() || "单位",
         capacity,
-        safetyMargin: Number.isFinite(safetyMargin) && safetyMargin >= 0 ? safetyMargin : 0,
+        safetyMargin,
         spillTarget: spillTarget.trim() || null,
         probe: {
           type: probeType,
@@ -323,6 +378,7 @@ export function ResourcesScreen({
     leaseId: string,
     action: "release" | "pause" | "resume" | "spill" | "restore",
   ) => {
+    if (busy) return;
     setBusy(true);
     try {
       await transitionLeaseAction({ leaseId, action });
@@ -335,9 +391,11 @@ export function ResourcesScreen({
   };
 
   const handleDeleteResource = async (res: ResourceDefinition) => {
+    if (busy) return;
     setBusy(true);
     try {
       await removeResourceAction(res.id);
+      setDeleteId(null);
       toast.show(`已移除资源「${res.name}」`);
     } catch (err) {
       toast.show(err instanceof Error ? err.message : "移除失败");
@@ -347,9 +405,16 @@ export function ResourcesScreen({
   };
 
   const handleStartSpeculative = async () => {
-    const issueId = specIssueId.trim() || goals[0]?.id || "";
+    if (busy) return;
+    const selectedGoal = specIssueId ? localGoals.find(({ goal }) => goal.id === specIssueId) : localGoals[0];
+    const issueId = selectedGoal?.localId ?? "";
     if (!issueId || !specTitle.trim() || !specHypothesis.trim()) {
       toast.show("请填写 Issue、探索标题与假设");
+      return;
+    }
+    const maxDurationMin = Number(specMaxMin);
+    if (!specMaxMin.trim() || !Number.isFinite(maxDurationMin) || maxDurationMin < 1 || maxDurationMin > 1440) {
+      toast.show("预算上限必须为 1–1440 分钟");
       return;
     }
     setBusy(true);
@@ -359,12 +424,12 @@ export function ResourcesScreen({
         title: specTitle.trim(),
         hypothesis: specHypothesis.trim(),
         resourceId: specResourceId.trim() || undefined,
-        budgetCap: { maxDurationMin: Math.max(5, Number(specMaxMin) || 30) },
+        budgetCap: { maxDurationMin },
       });
       setSpecTitle("");
       setSpecHypothesis("");
       setShowSpecForm(false);
-      toast.show("已启动隔离只读分支探索（随时自动让路正式任务）");
+      toast.show("已登记只读探索与资源预算；不会自动创建 worktree 或启动执行器");
     } catch (err) {
       toast.show(err instanceof Error ? err.message : "启动失败");
     } finally {
@@ -423,7 +488,7 @@ export function ResourcesScreen({
           <ActionBtn
             label={showCreateForm ? "收起表单" : "+ 注册资源"}
             variant="primary"
-            onPress={() => setShowCreateForm((v) => !v)}
+            onPress={() => { setFieldErrors({}); setShowCreateForm((v) => !v); }}
             colors={colors}
             palette={palette}
           />
@@ -449,10 +514,12 @@ export function ResourcesScreen({
           }}
         >
           <Text style={{ fontSize: 13.5, fontWeight: "600", color: colors.foreground }}>注册新资源</Text>
+          {Object.values(fieldErrors).map((message) => <Text key={message} accessibilityRole="alert" style={{ fontSize: 12, color: colors.statusDanger }}>{message}</Text>)}
           <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 10 }}>
             <View style={{ flex: 1, minWidth: 180, gap: 4 }}>
               <Text style={{ fontSize: 11, color: colors.foregroundMuted }}>资源名称</Text>
               <TextInput
+                accessibilityLabel="资源名称"
                 value={name}
                 onChangeText={setName}
                 placeholder="例如：共享云集群 GPU"
@@ -471,6 +538,7 @@ export function ResourcesScreen({
             <View style={{ width: 120, gap: 4 }}>
               <Text style={{ fontSize: 11, color: colors.foregroundMuted }}>总量</Text>
               <TextInput
+                accessibilityLabel="资源总量"
                 value={capacityStr}
                 onChangeText={setCapacityStr}
                 keyboardType="numeric"
@@ -489,6 +557,7 @@ export function ResourcesScreen({
             <View style={{ width: 80, gap: 4 }}>
               <Text style={{ fontSize: 11, color: colors.foregroundMuted }}>单位</Text>
               <TextInput
+                accessibilityLabel="资源单位"
                 value={unit}
                 onChangeText={setUnit}
                 style={{
@@ -505,6 +574,7 @@ export function ResourcesScreen({
             <View style={{ width: 100, gap: 4 }}>
               <Text style={{ fontSize: 11, color: colors.foregroundMuted }}>安全红线</Text>
               <TextInput
+                accessibilityLabel="安全红线"
                 value={safetyStr}
                 onChangeText={setSafetyStr}
                 keyboardType="numeric"
@@ -568,6 +638,7 @@ export function ResourcesScreen({
             <View style={{ gap: 4 }}>
               <Text style={{ fontSize: 11, color: colors.foregroundMuted }}>磁盘挂载路径</Text>
               <TextInput
+                accessibilityLabel="磁盘挂载路径"
                 value={probePath}
                 onChangeText={setProbePath}
                 placeholder="/"
@@ -591,6 +662,7 @@ export function ResourcesScreen({
                 自定义探测命令（stdout 最后一行输出 JSON：{"{\"total\":16,\"available\":3,\"externalUsed\":11}"}）
               </Text>
               <TextInput
+                accessibilityLabel="自定义探测命令"
                 value={probeCommand}
                 onChangeText={setProbeCommand}
                 placeholder="python3 ~/probes/cloud_gpu.py"
@@ -613,6 +685,7 @@ export function ResourcesScreen({
             <View style={{ flex: 1, minWidth: 160, gap: 4 }}>
               <Text style={{ fontSize: 11, color: colors.foregroundMuted }}>作用域 (Scope)</Text>
               <TextInput
+                accessibilityLabel="资源作用域"
                 value={scope}
                 onChangeText={setScope}
                 placeholder="host:local / global"
@@ -631,6 +704,7 @@ export function ResourcesScreen({
             <View style={{ flex: 1, minWidth: 160, gap: 4 }}>
               <Text style={{ fontSize: 11, color: colors.foregroundMuted }}>慢盘转存目标 (可选)</Text>
               <TextInput
+                accessibilityLabel="慢盘转存目标"
                 value={spillTarget}
                 onChangeText={setSpillTarget}
                 placeholder="/mnt/hdd/spill"
@@ -669,7 +743,9 @@ export function ResourcesScreen({
           const totalDenom = cap.total > 0 ? cap.total : 1;
           const managedPct = Math.min(100, Math.round((cap.managedUsed / totalDenom) * 100));
           const externalPct = Math.min(100 - managedPct, Math.round((cap.externalUsed / totalDenom) * 100));
-          const tone = resolvePillTone(res, cap.available, cap.total, queuedEntries.length, colors);
+          const tone = cap.probeHealthy
+            ? resolvePillTone(res, cap.available, cap.total, queuedEntries.length, colors)
+            : { color: colors.statusDanger, warn: true };
 
           return (
             <View
@@ -700,37 +776,55 @@ export function ResourcesScreen({
                 <Pressable
                   accessibilityRole="button"
                   accessibilityLabel={`移除资源 ${res.name}`}
-                  onPress={() => void handleDeleteResource(res)}
+                  disabled={busy}
+                  onPress={() => setDeleteId(res.id)}
                   style={{ padding: 4 }}
                 >
                   <Icon name="Trash2" size={14} color={palette.textMuted} />
                 </Pressable>
               </View>
 
-              {/* Capacity Bar */}
-              <View style={{ gap: 5 }}>
-                <View style={{ flexDirection: "row", justifyContent: "space-between", flexWrap: "wrap", gap: 6 }}>
-                  <Text style={{ fontSize: 12, fontFamily: MONO_FONT, color: colors.foreground }}>
-                    可用 {cap.available} / {cap.total} {res.unit}
-                    {res.safetyMargin > 0 ? `（红线 ${res.safetyMargin}${res.unit}）` : ""}
-                  </Text>
-                  <Text style={{ fontSize: 11.5, fontFamily: MONO_FONT, color: colors.foregroundMuted }}>
-                    我方 {cap.managedUsed} · 外部 {cap.externalUsed} {res.unit}
-                  </Text>
+              {deleteId === res.id ? (
+                <View style={{ gap: 8, padding: 10, borderWidth: hairline(), borderColor: colors.statusDanger, borderRadius: 6 }}>
+                  <Text style={{ fontSize: 12, color: colors.foreground }}>确认移除「{res.name}」？活跃 {activeLeases.length} · 排队 {(snapshot?.leases ?? []).filter((lease) => lease.resourceId === res.id && lease.status === "queued").length}。活跃租约将先释放。</Text>
+                  <View style={{ flexDirection: "row", gap: 8 }}>
+                    <ActionBtn label="取消移除" disabled={busy} onPress={() => setDeleteId(null)} colors={colors} palette={palette} />
+                    <ActionBtn label="确认移除" variant="danger" disabled={busy} onPress={() => void handleDeleteResource(res)} colors={colors} palette={palette} />
+                  </View>
                 </View>
-                <View
-                  style={{
-                    height: 8,
-                    borderRadius: 99,
-                    backgroundColor: palette.subtle,
-                    overflow: "hidden",
-                    flexDirection: "row",
-                  }}
-                >
-                  <View style={{ width: `${managedPct}%`, backgroundColor: colors.statusSuccess }} />
-                  <View style={{ width: `${externalPct}%`, backgroundColor: colors.statusWarning }} />
+              ) : null}
+
+              {!cap.probeHealthy ? (
+                <View style={{ gap: 6 }}>
+                  <Text style={{ fontSize: 12, color: colors.statusDanger }}>探针异常 · 容量未知</Text>
+                  <ActionBtn label="重试探针" variant="outline" disabled={busy} onPress={() => void handleRefresh()} colors={colors} palette={palette} />
                 </View>
-              </View>
+              ) : (
+                <View style={{ gap: 5 }}>
+                  <View style={{ flexDirection: "row", justifyContent: "space-between", flexWrap: "wrap", gap: 6 }}>
+                    <Text style={{ fontSize: 12, fontFamily: MONO_FONT, color: colors.foreground }}>
+                      可用 {cap.available} / {cap.total} {res.unit}
+                      {res.safetyMargin > 0 ? `（红线 ${res.safetyMargin}${res.unit}）` : ""}
+                    </Text>
+                    <Text style={{ fontSize: 11.5, fontFamily: MONO_FONT, color: colors.foregroundMuted }}>
+                      我方 {cap.managedUsed} · 外部 {cap.externalUsed} {res.unit}
+                    </Text>
+                  </View>
+                  <View
+                    style={{
+                      height: 8,
+                      borderRadius: 99,
+                      backgroundColor: palette.subtle,
+                      overflow: "hidden",
+                      flexDirection: "row",
+                    }}
+                  >
+                    <View style={{ width: `${managedPct}%`, backgroundColor: colors.statusSuccess }} />
+                    <View style={{ width: `${externalPct}%`, backgroundColor: colors.statusWarning }} />
+                  </View>
+                </View>
+
+              )}
 
               {/* Active Leases */}
               {activeLeases.length > 0 ? (
@@ -766,6 +860,7 @@ export function ResourcesScreen({
                           {lease.yieldMode === "pause" ? (
                             <ActionBtn
                               label="休眠让行"
+                              disabled={busy}
                               variant="outline"
                               onPress={() => void handleLeaseTransition(lease.id, "pause")}
                               colors={colors}
@@ -773,16 +868,21 @@ export function ResourcesScreen({
                             />
                           ) : null}
                           {lease.yieldMode === "spill" ? (
-                            <ActionBtn
+                            <View style={{ gap: 4 }}>
+                              <ActionBtn
                               label="转存慢盘"
+                              disabled={busy || !(lease.yieldHint?.target ?? res.spillTarget ?? "").trim()}
                               variant="outline"
                               onPress={() => void handleLeaseTransition(lease.id, "spill")}
                               colors={colors}
                               palette={palette}
                             />
+                              {!(lease.yieldHint?.target ?? res.spillTarget ?? "").trim() ? <Text style={{ fontSize: 10, color: colors.statusWarning }}>未配置慢盘转存目标</Text> : null}
+                            </View>
                           ) : null}
                           <ActionBtn
                             label="释放"
+                            disabled={busy}
                             variant="outline"
                             onPress={() => void handleLeaseTransition(lease.id, "release")}
                             colors={colors}
@@ -817,6 +917,7 @@ export function ResourcesScreen({
                       </Text>
                       <ActionBtn
                         label={lease.status === "spilled" ? "迁回" : "恢复"}
+                        disabled={busy}
                         variant="outline"
                         onPress={() => void handleLeaseTransition(lease.id, lease.status === "spilled" ? "restore" : "resume")}
                         colors={colors}
@@ -859,6 +960,7 @@ export function ResourcesScreen({
                         {lease ? (
                           <ActionBtn
                             label="取消排队"
+                            disabled={busy}
                             variant="outline"
                             onPress={() => void handleLeaseTransition(lease.id, "release")}
                             colors={colors}
@@ -878,12 +980,12 @@ export function ResourcesScreen({
       {/* Speculative Branch Exploration Section (M3) */}
       <View style={{ gap: 10, marginTop: 4 }}>
         <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
-          <View>
+          <View style={{ flexShrink: 1, minWidth: 0 }}>
             <Text style={{ fontSize: 14, fontWeight: "700", color: colors.foreground }}>
               分支探索（Speculative Exploration）
             </Text>
             <Text style={{ fontSize: 11.5, color: colors.foregroundMuted }}>
-              等待人类决策时在隔离分支低优预跑，零外部副作用，正式任务到达立刻让路
+              登记只读探索假设与预算；资源可让路正式任务，不会自动创建 worktree 或执行探索
             </Text>
           </View>
           <ActionBtn
@@ -907,29 +1009,23 @@ export function ResourcesScreen({
             }}
           >
             <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
-              <View style={{ flex: 1, minWidth: 140, gap: 4 }}>
-                <Text style={{ fontSize: 11, color: colors.foregroundMuted }}>关联 Issue ID</Text>
-                <TextInput
-                  value={specIssueId}
-                  onChangeText={setSpecIssueId}
-                  placeholder={goals[0]?.id ?? "goal-id"}
-                  placeholderTextColor={palette.textMuted}
-                  style={{
-                    borderWidth: hairline(),
-                    borderColor: palette.borderStrong,
-                    borderRadius: 6,
-                    paddingHorizontal: 9,
-                    paddingVertical: 5,
-                    color: colors.foreground,
-                    fontFamily: MONO_FONT,
-                    fontSize: 12,
-                  }}
-                />
+              <View style={{ width: "100%", minWidth: 0, gap: 6 }}>
+                <Text style={{ fontSize: 11, color: colors.foregroundMuted }}>关联 Issue</Text>
+                {localGoals.length === 0 ? <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>当前主机暂无可关联的 Issue</Text> : null}
+                {localGoals.map(({ goal }, index) => (
+                  <Pressable key={goal.id} accessibilityRole="button" accessibilityLabel={`关联 Issue ${goal.identifier ?? ""} · ${goal.title}`}
+                    accessibilityState={{ selected: specIssueId ? goal.id === specIssueId : index === 0 }}
+                    onPress={() => setSpecIssueId(goal.id)}
+                    style={{ padding: 8, borderRadius: 6, borderWidth: hairline(), borderColor: palette.border, backgroundColor: (specIssueId ? goal.id === specIssueId : index === 0) ? palette.accentSoft : palette.surface }}>
+                    <Text numberOfLines={2} style={{ fontSize: 12, color: colors.foreground }}>{goal.identifier ?? "Issue"} · {goal.title}</Text>
+                  </Pressable>
+                ))}
               </View>
               <View style={{ flex: 2, minWidth: 180, gap: 4 }}>
                 <Text style={{ fontSize: 11, color: colors.foregroundMuted }}>探索标题</Text>
                 <TextInput
-                  value={specTitle}
+                  accessibilityLabel="探索标题"
+                value={specTitle}
                   onChangeText={setSpecTitle}
                   placeholder="例如：验证方案 A 离线指标"
                   placeholderTextColor={palette.textMuted}
@@ -947,7 +1043,8 @@ export function ResourcesScreen({
               <View style={{ width: 90, gap: 4 }}>
                 <Text style={{ fontSize: 11, color: colors.foregroundMuted }}>预算上限(分)</Text>
                 <TextInput
-                  value={specMaxMin}
+                  accessibilityLabel="探索预算上限（分钟）"
+                value={specMaxMin}
                   onChangeText={setSpecMaxMin}
                   keyboardType="numeric"
                   style={{
@@ -966,6 +1063,7 @@ export function ResourcesScreen({
             <View style={{ gap: 4 }}>
               <Text style={{ fontSize: 11, color: colors.foregroundMuted }}>假设 / 预测方向</Text>
               <TextInput
+                accessibilityLabel="探索假设"
                 value={specHypothesis}
                 onChangeText={setSpecHypothesis}
                 placeholder="例如：假设人类更倾向采用方案 A（低显存开销）"
@@ -1013,7 +1111,7 @@ export function ResourcesScreen({
             </View>
             <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 8 }}>
               <ActionBtn label="取消" variant="outline" onPress={() => setShowSpecForm(false)} colors={colors} palette={palette} />
-              <ActionBtn label="启动只读探索" variant="primary" disabled={busy} onPress={() => void handleStartSpeculative()} colors={colors} palette={palette} />
+              <ActionBtn label="登记只读探索" variant="primary" disabled={busy} onPress={() => void handleStartSpeculative()} colors={colors} palette={palette} />
             </View>
           </View>
         ) : null}
@@ -1036,7 +1134,7 @@ export function ResourcesScreen({
           (snapshot?.speculativeBranches ?? []).map((br) => {
             const g = goalsById.get(br.issueId);
             const statusText = {
-              running: "探索中",
+              running: "已登记 / 预算计时中",
               paused: "已让路暂停",
               ready: "待拍板",
               adopted: "已采纳",
@@ -1059,7 +1157,7 @@ export function ResourcesScreen({
                     {g?.identifier ?? br.issueId} · {br.title}
                   </Text>
                   <Text style={{ fontSize: 11, fontFamily: MONO_FONT, color: colors.accent }}>
-                    [{statusText}] · {br.branchName} · 上限 {br.budgetCap.maxDurationMin}m · 无外部副作用
+                    [{statusText}] · {br.branchName} · 上限 {br.budgetCap.maxDurationMin}m · 只读探索预算
                   </Text>
                 </View>
                 <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>假设：{br.hypothesis}</Text>

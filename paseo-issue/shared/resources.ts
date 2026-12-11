@@ -115,6 +115,7 @@ export const resourceLeaseSchema = z.object({
   resourceId: z.string().trim().min(1).max(80),
   amount: z.number().finite().min(0),
   status: leaseStatusSchema,
+  pendingActivation: z.enum(["acquire", "resume", "restore"]).optional(),
   yieldMode: leaseYieldModeSchema.default("none"),
   yieldHint: leaseYieldHintSchema.nullable().default(null),
   speculative: z.boolean().default(false),
@@ -325,6 +326,7 @@ export function computeEffectiveIssuePriority(
 }
 
 export interface ResourceCapacityView {
+  probeHealthy: boolean;
   total: number;
   available: number;
   managedUsed: number;
@@ -353,14 +355,25 @@ export function computeResourceCapacityView(
         ? Math.max(0, probe.externalUsed)
         : Math.max(0, total - available - managedUsed);
     const admittable = Math.max(0, available - resource.safetyMargin);
-    return { total, available, managedUsed, externalUsed, admittable };
+    return { total, available, managedUsed, externalUsed, admittable, probeHealthy: true };
+  }
+
+  if (probe?.error && resource.probe.type !== "builtin:manual") {
+    return {
+      total: Math.max(0, probe.total),
+      available: Math.max(0, probe.available),
+      managedUsed,
+      externalUsed: Math.max(0, probe.externalUsed ?? probe.total - probe.available - managedUsed),
+      admittable: 0,
+      probeHealthy: false,
+    };
   }
 
   // Fallback / manual calculation
   const total = Math.max(0, resource.capacity);
   const available = Math.max(0, total - managedUsed);
   const admittable = Math.max(0, available - resource.safetyMargin);
-  return { total, available, managedUsed, externalUsed: 0, admittable };
+  return { total, available, managedUsed, externalUsed: 0, admittable, probeHealthy: true };
 }
 
 /**
@@ -372,6 +385,7 @@ export function evaluateResourceQueue(
   probe: ResourceProbeSnapshot | undefined,
   leases: readonly ResourceLease[],
   goalsById: ReadonlyMap<string, Pick<Goal, "id" | "identifier" | "parentId" | "priority" | "dependencies">>,
+  activationBlockReason?: (lease: ResourceLease) => string | null,
 ): QueuedLeaseEntry[] {
   const cap = computeResourceCapacityView(resource, probe, leases);
   const queued = leases.filter((l) => l.resourceId === resource.id && l.status === "queued");
@@ -395,13 +409,18 @@ export function evaluateResourceQueue(
   let remainingAdmittable = cap.admittable;
   return enriched.map(({ lease, eff }, index) => {
     const position = index + 1;
-    const canAdmitNow = lease.amount <= remainingAdmittable && (resource.enabled ?? true);
+    const blockedReason = activationBlockReason?.(lease);
+    const canAdmitNow = !blockedReason && cap.probeHealthy && lease.amount <= remainingAdmittable && (resource.enabled ?? true);
     if (canAdmitNow) {
       remainingAdmittable = Math.max(0, remainingAdmittable - lease.amount);
     }
 
     let reason: string;
-    if (canAdmitNow) {
+    if (blockedReason) {
+      reason = blockedReason;
+    } else if (!cap.probeHealthy) {
+      reason = "探针异常 · 容量未知，等待探针恢复后分配";
+    } else if (canAdmitNow) {
       reason = lease.speculative
         ? `资源空闲，可立即运行分支探索 (${resource.name})`
         : `资源充足，可立即分配 ${resource.name}`;

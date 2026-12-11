@@ -6,12 +6,13 @@ import {
   type PluginClientContext,
   type PluginComposerItemProps,
   type PluginSidebarItemProps,
+  type PluginScreenProps,
 } from "@getpaseo/plugin/client";
 import { SidebarRow } from "@getpaseo/plugin/client/ui";
 import { evaluateGoalRadar } from "./shared/health";
 import { AgentGoalPanel } from "./client/agent-goal-panel";
 import { clearTrackerSnapshot, setTrackerSnapshot } from "./client/goal-store";
-import { clearResourceStore, connectResourceTracker } from "./client/resource-store";
+import { ResourceHostProvider, connectResourceTracker } from "./client/resource-store";
 import { GoalsScreen } from "./client/goals-screen";
 import { GoalWorkspaceBadge } from "./client/workspace-badge";
 import { fleetStore, mergeFleet } from "./client/fleet-store";
@@ -112,8 +113,14 @@ export default function contribute(client: PluginClientContext) {
     />
   );
 
+  const BoundGoalsScreen = (props: PluginScreenProps) => (
+    <ResourceHostProvider hostId={props.host.id}>
+      <GoalsScreen {...props} />
+    </ResourceHostProvider>
+  );
+
   const removeFleetScreen = fleetScreen.register(() => {
-    const removeScreen = client.addScreen({ id: "goals", title: "目标", Component: GoalsScreen });
+    const removeScreen = client.addScreen({ id: "goals", title: "目标", Component: BoundGoalsScreen });
     const removeSidebar = client.addSidebarHeaderItem({ id: "goals", title: "目标", Component: GoalsSidebarItem });
     return () => { removeSidebar(); removeScreen(); };
   }, (input) => client.openScreen(input));
@@ -155,7 +162,6 @@ export default function contribute(client: PluginClientContext) {
     removeAgentPanel();
     removeFleetScreen();
     removeSettings();
-    clearResourceStore();
     clearTrackerSnapshot();
   };
 }

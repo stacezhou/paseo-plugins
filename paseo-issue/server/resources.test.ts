@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import type { Goal } from "../shared/contracts.ts";
+import { goalSchema, liveSessionSchema, type Goal } from "../shared/contracts.ts";
+import { countOpenInboxItems } from "../shared/inbox.ts";
 import {
   buildResourceHistoryBuckets,
   computeEffectiveIssuePriority,
+  computeResourceCapacityView,
   evaluateResourceQueue,
   type ResourceDefinition,
   type ResourceLease,
@@ -549,4 +551,329 @@ describe("M3 Exception Proposals & Speculative Branch Exploration", () => {
 
     await store.close();
   });
+});
+
+
+describe("Resource safety regressions", () => {
+  it("counts review, permission and error Inbox items, deduplicates covered kinds and excludes archived/done live attention", async (t) => {
+    const now = "2026-12-12T00:00:00.000Z";
+    const goal = (id: string, extra: Record<string, unknown> = {}) => goalSchema.parse({
+      id, title: id, status: "in_progress", createdAt: now, updatedAt: now, ...extra,
+    });
+    const bound = (agentId: string) => ({ serverId: "local", agentId, role: "primary", boundAt: now });
+    const live = (agentId: string, error = false) => liveSessionSchema.parse({
+      key: `local:${agentId}`, serverId: "local", agentId, title: agentId, provider: "codex",
+      hostLabel: "Local", hostOnline: true, workspaceId: null, workspaceName: null,
+      status: error ? "error" : "idle", isRunning: false, attentionReason: error ? "error" : "permission",
+      pendingPermissionId: error ? null : `permission-${agentId}`, pendingPermissionTitle: null,
+      lastActivityAt: now, lastSummary: null,
+    });
+    const review = goal("review", { status: "in_review" });
+    const permission = goal("permission", { sessions: [bound("perm")], openAttentions: [{
+      commentId: "permission-comment", kind: "permission", author: { kind: "system", label: "System" },
+      snippet: "Approve", createdAt: now,
+    }] });
+    const failed = goal("failed", { sessions: [bound("err")] });
+    const multiple = goal("multiple", { status: "in_review", sessions: [bound("multi")] });
+    const done = goal("done", { status: "done", sessions: [bound("perm")] });
+    const archived = goal("archived", { status: "in_review", archivedAt: now });
+    let goals = [review, permission, failed, multiple, done, archived];
+    const sessions = Object.fromEntries([live("perm"), live("err", true), live("multi")].map((s) => [s.key, s]));
+    assert.equal(countOpenInboxItems([review], {}), 1);
+    assert.equal(countOpenInboxItems(goals, sessions), 5);
+    const store = new SqliteIssueStore(":memory:");
+    t.after(() => store.close());
+    const engine = new ResourceManagerEngine({ store, getGoals: () => goals, seedDefaults: false,
+      getOpenInboxCount: () => countOpenInboxItems(goals, sessions) });
+    engine.initialize();
+    engine.saveResource({ id: "inbox", name: "Inbox", kind: "human", unit: "项", capacity: 1, probe: { type: "builtin:paseo-inbox" } });
+    assert.equal((await engine.pollProbesAndSample()).probes.inbox.meta?.openInboxCount, "5");
+    goals = [done, archived];
+    const empty = await engine.pollProbesAndSample();
+    assert.equal(empty.probes.inbox.meta?.openInboxCount, "0");
+    assert.equal(empty.probes.inbox.available, 1);
+  });
+
+  function fixture(options: { capacity?: number; goals?: Goal[]; driver?: Record<string, (...args: any[]) => Promise<void>> } = {}) {
+    const store = new SqliteIssueStore(":memory:");
+    let clock = Date.parse("2026-12-12T00:00:00Z");
+    const calls: string[] = [];
+    const driver = Object.fromEntries(["acquire", "release", "pause", "resume", "spill", "restore"].map((action) => [action,
+      async (lease: ResourceLease) => { calls.push(`${action}:${lease.id}`); await options.driver?.[action]?.(lease); },
+    ]));
+    const engine = new ResourceManagerEngine({ store, getGoals: () => options.goals ?? [], now: () => clock, seedDefaults: false, driver });
+    engine.initialize();
+    engine.saveResource({ id: "r", name: "Resource", kind: "capacity", capacity: options.capacity ?? 1, unit: "卡", probe: { type: "builtin:manual" } });
+    const request = (id: string, extra: Record<string, unknown> = {}) => engine.requestLease({ id, issueId: "g", ownerType: "job", ownerId: id, title: id, resourceId: "r", amount: 1, yieldMode: "pause", ...extra });
+    return { engine, store, calls, request, advance: (minutes: number) => { clock += minutes * 60_000; } };
+  }
+
+  it("does not return capacity or invoke release for queued, suspended, or spilled leases", async (t) => {
+    const { engine, store, calls, request } = fixture(); t.after(() => store.close());
+    await engine.pollProbesAndSample(true);
+    await request("a"); await request("b"); await request("c");
+    await engine.transitionLease({ leaseId: "b", action: "release" });
+    assert.equal(engine.snapshot().leases.find((l) => l.id === "c")?.status, "queued");
+    assert.equal(engine.snapshot().probes.r.available, 0);
+    assert.ok(!calls.includes("release:b"));
+    await engine.transitionLease({ leaseId: "a", action: "pause" });
+    const available = engine.snapshot().probes.r.available;
+    await engine.transitionLease({ leaseId: "a", action: "release" });
+    assert.equal(engine.snapshot().probes.r.available, available);
+    assert.ok(!calls.includes("release:a"));
+    engine.saveResource({ id: "r", name: "Resource", kind: "capacity", capacity: 1, unit: "卡", spillTarget: "/tmp/spill" });
+    await engine.transitionLease({ leaseId: "c", action: "spill" });
+    await request("d");
+    await engine.transitionLease({ leaseId: "c", action: "release" });
+    assert.equal(engine.snapshot().probes.r.available, 0);
+    assert.ok(!calls.includes("release:c"));
+  });
+
+  for (const [yieldAction, activation] of [["pause", "resume"], ["spill", "restore"]] as const) {
+    for (const queued of [false, true]) {
+      it(`uses only ${activation} after ${queued ? "queued" : "immediate"} reactivation`, async (t) => {
+        const { engine, store, calls, request } = fixture(); t.after(() => store.close());
+        engine.saveResource({ id: "r", name: "Resource", kind: "capacity", capacity: 1, unit: "卡", spillTarget: "/tmp/spill" });
+        await engine.pollProbesAndSample(true); await request("a");
+        await engine.transitionLease({ leaseId: "a", action: yieldAction });
+        if (queued) await request("b");
+        await engine.transitionLease({ leaseId: "a", action: activation });
+        if (queued) {
+          assert.equal(store.listResourceLeases().find((l) => l.id === "a")?.pendingActivation, activation);
+          await engine.transitionLease({ leaseId: "b", action: "release" });
+        }
+        assert.deepEqual(calls.filter((c) => c.endsWith(":a")), ["acquire:a", `${yieldAction}:a`, `${activation}:a`]);
+        assert.equal(engine.snapshot().leases.find((l) => l.id === "a")?.pendingActivation, undefined);
+      });
+    }
+  }
+
+  it("rejects missing or blank spill targets without changing the active lease", async (t) => {
+    const { engine, store, calls, request } = fixture(); t.after(() => store.close());
+    await engine.pollProbesAndSample(true); await request("a");
+    await assert.rejects(engine.transitionLease({ leaseId: "a", action: "spill", target: "  " }), /未配置慢盘转存目标路径，无法执行转存/);
+    assert.equal(engine.snapshot().leases[0].status, "active");
+    assert.equal(engine.snapshot().probes.r.available, 0);
+    assert.ok(!calls.includes("spill:a"));
+  });
+
+  it("serializes concurrent requests and drains without duplicate acquisition", async (t) => {
+    let finishAcquire!: () => void;
+    const acquiring = new Promise<void>((resolve) => { finishAcquire = resolve; });
+    const { engine, store, calls, request } = fixture({ driver: { acquire: async () => acquiring } }); t.after(() => store.close());
+    const first = request("a"); const second = request("b"); const drain = engine.drainQueue("r");
+    await Promise.resolve(); finishAcquire();
+    await Promise.all([first, second, drain]);
+    assert.deepEqual(calls, ["acquire:a"]);
+    assert.deepEqual(engine.snapshot().leases.map((l) => l.status), ["active", "queued"]);
+  });
+
+  it("releases active leases before removal, preserving the resource if a release fails", async (t) => {
+    let failing = true;
+    const { engine, store, calls, request } = fixture({ driver: { release: async () => { if (failing) throw new Error("release failed"); } } }); t.after(() => store.close());
+    await request("a"); await request("b");
+    await assert.rejects(engine.removeResource("r"), /release failed/);
+    assert.equal(engine.snapshot().resources.length, 1);
+    assert.equal(engine.snapshot().leases[0].status, "active");
+    failing = false; await engine.removeResource("r");
+    assert.equal(engine.snapshot().resources.length, 0); assert.equal(engine.snapshot().leases.length, 0);
+    assert.ok(!calls.includes("release:b"));
+  });
+
+  it("does not recreate a deleted resource from an overlapping probe poll", async (t) => {
+    const { engine, store } = fixture(); t.after(() => store.close());
+    let finishSample!: () => void;
+    const samplePending = new Promise<void>((resolve) => { finishSample = resolve; });
+    engine.registerProbe("command", { sample: async (_resource, ctx) => { await samplePending; return { total: 1, available: 1, sampledAt: ctx.nowIso }; } });
+    engine.saveResource({ id: "r", name: "Resource", kind: "capacity", capacity: 1, unit: "卡", probe: { type: "command", command: "probe" } });
+    const poll = engine.pollProbesAndSample(true);
+    let removed = false;
+    const removal = engine.removeResource("r").then(() => { removed = true; });
+    await Promise.resolve(); await Promise.resolve();
+    assert.equal(removed, false);
+    finishSample(); await Promise.all([poll, removal]);
+    assert.equal(engine.snapshot().resources.length, 0); assert.equal(engine.snapshot().probes.r, undefined);
+  });
+
+  it("fails closed for failed automated probes and recovers after a healthy sample", async (t) => {
+    const { engine, store, request } = fixture(); t.after(() => store.close());
+    let healthy = false;
+    engine.registerProbe("command", { sample: async (_resource, ctx) => { if (!healthy) throw new Error("bad probe"); return { total: 1, available: 1, sampledAt: ctx.nowIso }; } });
+    engine.saveResource({ id: "r", name: "Resource", kind: "capacity", capacity: 1, unit: "卡", probe: { type: "command", command: "probe" } });
+    await engine.pollProbesAndSample(true); await request("a");
+    const cap = computeResourceCapacityView(engine.snapshot().resources[0], engine.snapshot().probes.r, engine.snapshot().leases);
+    assert.equal(cap.probeHealthy, false); assert.equal(cap.admittable, 0); assert.equal(engine.snapshot().leases[0].status, "queued");
+    healthy = true; await engine.pollProbesAndSample(true); assert.equal(engine.snapshot().leases[0].status, "active");
+  });
+
+  it("resolves case-insensitive identifiers and rejects unknown issues without persisting records", async (t) => {
+    const { engine, store, request } = fixture({ capacity: 3, goals: [makeGoal({ id: "g", identifier: "G-1", priority: 1 })] }); t.after(() => store.close());
+    assert.equal((await request("a", { issueId: "g-1" })).lease.issueId, "g");
+    const { branch } = await engine.startSpeculativeBranch({ issueId: "g-1", title: "Explore", hypothesis: "H", resourceId: "r" });
+    assert.equal(branch.issueId, "g");
+    await assert.rejects(request("unknown", { issueId: "missing" }), /未找到 Issue/);
+    await assert.rejects(engine.startSpeculativeBranch({ issueId: '["host","g"]', title: "Explore", hypothesis: "H" }), /未找到 Issue/);
+    assert.equal(engine.snapshot().leases.length, 2); assert.equal(engine.snapshot().speculativeBranches.length, 1);
+  });
+
+  it("reopens resolved conditions and limits manual dismissals to a 30 minute cooldown", async (t) => {
+    const { engine, store, advance } = fixture(); t.after(() => store.close());
+    let available = 0;
+    engine.registerProbe("builtin:disk", { sample: async (_resource, ctx) => ({ total: 100, available, sampledAt: ctx.nowIso }) });
+    engine.saveResource({ id: "disk", name: "Disk", kind: "stock", capacity: 100, unit: "GB", safetyMargin: 20, probe: { type: "builtin:disk" } });
+    await engine.pollProbesAndSample(true);
+    const first = engine.snapshot().proposals.find((p) => p.type === "disk_warning")!;
+    available = 100; await engine.pollProbesAndSample(true);
+    available = 0; await engine.pollProbesAndSample(true);
+    const second = engine.snapshot().proposals.find((p) => p.type === "disk_warning" && p.status === "open")!;
+    assert.notEqual(second.id, first.id);
+    await engine.resolveProposal({ proposalId: second.id, optionId: second.options.find((o) => o.action === "dismiss")!.id });
+    advance(29); await engine.pollProbesAndSample(true);
+    assert.equal(engine.snapshot().proposals.filter((p) => p.status === "open").length, 0);
+    advance(1); await engine.pollProbesAndSample(true);
+    assert.equal(engine.snapshot().proposals.filter((p) => p.status === "open" && p.type === "disk_warning").length, 1);
+  });
+
+  it("pauses timed-out branches with and without leases and syncs resumed lease state", async (t) => {
+    const { engine, store, advance } = fixture(); t.after(() => store.close());
+    const a = await engine.startSpeculativeBranch({ id: "with-resource", issueId: "g", title: "A", hypothesis: "H", resourceId: "r", budgetCap: { maxDurationMin: 1 } });
+    await engine.startSpeculativeBranch({ id: "without-resource", issueId: "g", title: "B", hypothesis: "H", budgetCap: { maxDurationMin: 1 } });
+    await engine.transitionLease({ leaseId: a.branch.leaseIds[0], action: "pause" });
+    await engine.transitionLease({ leaseId: a.branch.leaseIds[0], action: "resume" });
+    assert.equal(engine.snapshot().speculativeBranches.find((b) => b.id === "with-resource")?.status, "running");
+    advance(2); await engine.pollProbesAndSample(true);
+    assert.ok(engine.snapshot().speculativeBranches.every((b) => b.status === "paused"));
+    assert.equal(engine.snapshot().leases[0].status, "suspended");
+    await assert.rejects(engine.transitionLease({ leaseId: a.branch.leaseIds[0], action: "resume" }), /探索预算/);
+  });
+
+  it("rejects stock disk budgets above the cap, including non-GB resources, and pauses over-budget persisted leases", async (t) => {
+    const { engine, store, request } = fixture(); t.after(() => store.close());
+    engine.saveResource({ id: "r", name: "Disk", kind: "stock", capacity: 10_000, unit: "MB", probe: { type: "builtin:manual" } });
+    await assert.rejects(request("large", { amount: 2048, speculative: true, budgetCap: { maxDurationMin: 30, maxDiskGb: 1 } }), /磁盘预算/);
+    await request("small", { amount: 512, speculative: true, budgetCap: { maxDurationMin: 30, maxDiskGb: 1 } });
+    engine.saveResource({ id: "r", name: "Disk", kind: "stock", capacity: 10_000, unit: "GB", probe: { type: "builtin:manual" } });
+    await engine.pollProbesAndSample(true);
+    assert.equal(engine.snapshot().leases[0].status, "suspended");
+  });
+
+  it("preserves queued resume/restore intent across reload and retries a failed driver without leaking the lock", async (t) => {
+    for (const [yieldAction, activation] of [["pause", "resume"], ["spill", "restore"]] as const) {
+      const { engine, store, request } = fixture(); t.after(() => store.close());
+      engine.saveResource({ id: "r", name: "Resource", kind: "capacity", capacity: 1, unit: "卡", spillTarget: "/tmp/spill" });
+      await engine.pollProbesAndSample(true); await request("a");
+      await engine.transitionLease({ leaseId: "a", action: yieldAction }); await request("b");
+      await engine.transitionLease({ leaseId: "a", action: activation });
+      let fail = true; const calls: string[] = [];
+      const recovered = new ResourceManagerEngine({ store, getGoals: () => [], seedDefaults: false, driver: {
+        acquire: async (l) => { calls.push(`acquire:${l.id}`); },
+        [activation]: async (l: ResourceLease) => { calls.push(`${activation}:${l.id}`); if (fail) throw new Error("activation failed"); },
+      } });
+      recovered.initialize();
+      await assert.rejects(recovered.transitionLease({ leaseId: "b", action: "release" }), /activation failed/);
+      assert.equal(recovered.snapshot().leases.find((l) => l.id === "a")?.status, "queued");
+      assert.equal(store.listResourceLeases().find((l) => l.id === "a")?.pendingActivation, activation);
+      fail = false; await recovered.drainQueue("r");
+      assert.equal(recovered.snapshot().leases.find((l) => l.id === "a")?.status, "active");
+      assert.deepEqual(calls, [`${activation}:a`, `${activation}:a`]);
+    }
+  });
+
+  it("does not repeat successful releases after partial deletion failure", async (t) => {
+    let fail = true;
+    const { engine, store, calls, request } = fixture({ capacity: 2, driver: { release: async (l: ResourceLease) => { if (l.id === "b" && fail) throw new Error("release b failed"); } } }); t.after(() => store.close());
+    await request("a"); await request("b"); await request("c");
+    await assert.rejects(engine.removeResource("r"), /release b failed/);
+    assert.deepEqual(engine.snapshot().leases.map((l) => l.status), ["released", "active", "queued"]);
+    fail = false; await engine.removeResource("r");
+    assert.deepEqual(calls.filter((c) => c.startsWith("release:")), ["release:a", "release:b", "release:b"]);
+    assert.equal(engine.snapshot().resources.length, 0);
+  });
+
+  it("keeps expired sibling leases queued instead of reacquiring during budget pause", async (t) => {
+    const { engine, store, advance } = fixture(); t.after(() => store.close());
+    const { branch } = await engine.startSpeculativeBranch({ id: "parent", issueId: "g", title: "Explore", hypothesis: "H", resourceId: "r", budgetCap: { maxDurationMin: 1 } });
+    await engine.requestLease({ id: "sibling", issueId: "g", ownerType: "job", ownerId: branch.id, title: "Sibling", resourceId: "r", amount: 1 });
+    advance(1); await engine.pollProbesAndSample(true);
+    assert.equal(engine.snapshot().speculativeBranches[0].status, "paused");
+    assert.deepEqual(engine.snapshot().leases.map((l) => l.status), ["suspended", "queued"]);
+    assert.equal(engine.snapshot().probes.r.available, 1);
+  });
+
+  it("applies a branch disk budget cumulatively and rejects unknown storage units", async (t) => {
+    const { engine, store } = fixture(); t.after(() => store.close());
+    engine.saveResource({ id: "disk", name: "Disk", kind: "stock", capacity: 10, unit: "GiB", probe: { type: "builtin:manual" } });
+    const { branch } = await engine.startSpeculativeBranch({ id: "disk-parent", issueId: "g", title: "Explore", hypothesis: "H", resourceId: "disk", resourceAmount: 0.75, budgetCap: { maxDurationMin: 30, maxDiskGb: 1 } });
+    await assert.rejects(engine.requestLease({ issueId: "g", ownerType: "job", ownerId: branch.id, title: "Too much", resourceId: "disk", amount: 0.5 }), /磁盘预算/);
+    engine.saveResource({ id: "unknown", name: "Disk", kind: "stock", capacity: 10, unit: "块", probe: { type: "builtin:manual" } });
+    await assert.rejects(engine.requestLease({ issueId: "g", ownerType: "job", ownerId: "other", title: "Unknown", resourceId: "unknown", amount: 0.5, budgetCap: { maxDurationMin: 30, maxDiskGb: 1 } }), /磁盘预算无法换算单位/);
+  });
+
+
+  it("reserves disk budgets before awaiting drivers across different resource locks", async (t) => {
+    let finish!: () => void;
+    const acquiring = new Promise<void>((resolve) => { finish = resolve; });
+    const { engine, store, calls } = fixture({ driver: { acquire: async () => acquiring } }); t.after(() => store.close());
+    for (const id of ["one", "two"]) engine.saveResource({ id, name: id, kind: "stock", capacity: 10, unit: "GB", probe: { type: "builtin:manual" } });
+    const request = (resourceId: string) => engine.requestLease({ id: resourceId, issueId: "g", ownerType: "job", ownerId: "same-owner", title: resourceId, resourceId, amount: 0.75, budgetCap: { maxDurationMin: 30, maxDiskGb: 1 } });
+    const one = request("one");
+    const two = assert.rejects(request("two"), /磁盘预算/);
+    await Promise.resolve(); finish(); await Promise.all([one, two]);
+    assert.equal(engine.snapshot().leases.length, 1);
+    assert.deepEqual(calls, ["acquire:one"]);
+  });
+
+  it("pauses every active lease of a branch whose cumulative disk use exceeds its budget", async (t) => {
+    const { engine, store } = fixture(); t.after(() => store.close());
+    engine.saveResource({ id: "disk", name: "Disk", kind: "stock", capacity: 10, unit: "GB", probe: { type: "builtin:manual" } });
+    const { branch } = await engine.startSpeculativeBranch({ id: "parent", issueId: "g", title: "Explore", hypothesis: "H", resourceId: "disk", resourceAmount: 0.4, budgetCap: { maxDurationMin: 30, maxDiskGb: 1 } });
+    await engine.requestLease({ id: "sibling", issueId: "g", ownerType: "job", ownerId: branch.id, title: "Sibling", resourceId: "disk", amount: 0.4 });
+    // Simulate persisted accounting drift from an external consumer or older version.
+    const persisted = store.listResourceLeases();
+    for (const lease of persisted) { lease.amount = 0.6; store.upsertResourceLease(lease); }
+    const recovered = new ResourceManagerEngine({ store, getGoals: () => [], seedDefaults: false }); recovered.initialize();
+    await recovered.pollProbesAndSample(true);
+    assert.equal(recovered.snapshot().speculativeBranches[0].status, "paused");
+    assert.deepEqual(recovered.snapshot().leases.map((l) => l.status), ["suspended", "suspended"]);
+  });
+
+  it("preserves dismissal cooldown over reload and expires it at exactly 30 minutes", async (t) => {
+    const { engine, store } = fixture(); t.after(() => store.close());
+    engine.saveResource({ id: "disk", name: "Disk", kind: "stock", capacity: 10, unit: "GB", safetyMargin: 20, probe: { type: "builtin:manual" } });
+    await engine.pollProbesAndSample(true);
+    const prop = engine.snapshot().proposals.find((p) => p.type === "disk_warning")!;
+    await engine.resolveProposal({ proposalId: prop.id, optionId: prop.options.find((o) => o.action === "dismiss")!.id });
+    let elapsedMs = 29 * 60_000 + 59_999;
+    const recovered = new ResourceManagerEngine({ store, getGoals: () => [], seedDefaults: false, now: () => Date.parse(prop.updatedAt) + elapsedMs });
+    recovered.initialize(); await recovered.pollProbesAndSample(true);
+    assert.equal(recovered.snapshot().proposals.filter((p) => p.status === "open").length, 0);
+    elapsedMs += 1; await recovered.pollProbesAndSample(true);
+    assert.equal(recovered.snapshot().proposals.filter((p) => p.status === "open").length, 1);
+  });
+
+
+  it("does not let an expired queued head reserve capacity ahead of valid work", async (t) => {
+    const { engine, store, request, advance } = fixture(); t.after(() => store.close());
+    await engine.pollProbesAndSample(true); await request("formal");
+    await engine.startSpeculativeBranch({ id: "expired", issueId: "g", title: "Expired", hypothesis: "H", resourceId: "r", budgetCap: { maxDurationMin: 1 } });
+    advance(2); await engine.pollProbesAndSample(true);
+    const { branch } = await engine.startSpeculativeBranch({ id: "valid", issueId: "g", title: "Valid", hypothesis: "H", resourceId: "r", budgetCap: { maxDurationMin: 30 } });
+    const after = await engine.transitionLease({ leaseId: "formal", action: "release" });
+    assert.equal(after.leases.find((l) => l.id === branch.leaseIds[0])?.status, "active");
+    assert.equal(after.queueOrder.r[0].canAdmitNow, false);
+    assert.match(after.queueOrder.r[0].reason, /预算/);
+  });
+
+  for (const status of ["ready", "adopted", "discarded"] as const) {
+    it(`does not acquire a queued sibling while marking a branch ${status}`, async (t) => {
+      const { engine, store, calls } = fixture(); t.after(() => store.close());
+      const { branch } = await engine.startSpeculativeBranch({ id: "parent", issueId: "g", title: "Explore", hypothesis: "H", resourceId: "r" });
+      await engine.requestLease({ id: "sibling", issueId: "g", ownerType: "job", ownerId: branch.id, title: "Sibling", resourceId: "r", amount: 1 });
+      await engine.updateSpeculativeBranch({ branchId: branch.id, status });
+      assert.ok(!calls.includes("acquire:sibling"));
+      assert.equal(engine.snapshot().leases.find((l) => l.id === "sibling")?.status, "released");
+      await assert.rejects(engine.requestLease({ issueId: "g", ownerType: "job", ownerId: branch.id, title: "Late", resourceId: "r", amount: 1 }), /探索分支已结束/);
+    });
+  }
+
 });

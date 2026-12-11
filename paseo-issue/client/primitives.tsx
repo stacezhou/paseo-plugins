@@ -658,6 +658,8 @@ export function ActionBtn({
 
   return (
     <Pressable
+      accessibilityRole="button"
+      accessibilityState={{ disabled: Boolean(disabled) }}
       disabled={disabled}
       onPress={(e) => {
         e.stopPropagation?.();

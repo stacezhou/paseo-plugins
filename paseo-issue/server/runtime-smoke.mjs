@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { cp, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -20,7 +21,7 @@ async function main() {
   const repo = join(tempRoot, "repo");
   const cleanEnv = { ...process.env, PASEO_HOME: home };
   for (const key of Object.keys(cleanEnv)) {
-    if (/^PASEO_(AGENT|WORKSPACE|PARENT|CALLER)(_|$)/.test(key) || key === "PASEO_HOST") {
+    if (/^PASEO_(AGENT|WORKSPACE|PARENT|CALLER)(_|$)/.test(key) || key === "PASEO_HOST" || key === "PASEO_LISTEN") {
       delete cleanEnv[key];
     }
   }
@@ -33,7 +34,18 @@ async function main() {
     await run("git", ["-C", repo, "-c", "user.name=Smoke", "-c", "user.email=smoke@test", "commit", "-m", "init"]);
 
     await mkdir(home, { recursive: true });
-    await writeFile(join(home, "config.json"), JSON.stringify({ pluginsEnabled: true }, null, 2), "utf8");
+    // Avoid shadowing a desktop daemon already bound to the default port.
+    const reservation = createServer();
+    await new Promise((resolve, reject) => {
+      reservation.once("error", reject);
+      reservation.listen(0, "127.0.0.1", resolve);
+    });
+    const port = reservation.address().port;
+    await new Promise((resolve, reject) => reservation.close((error) => error ? reject(error) : resolve()));
+    await writeFile(join(home, "config.json"), JSON.stringify({
+      pluginsEnabled: true,
+      daemon: { listen: `127.0.0.1:${port}` },
+    }, null, 2), "utf8");
     await run("paseo", ["--home", home, "daemon", "start", "--timeout", "60"], cleanEnv);
     daemonStarted = true;
 

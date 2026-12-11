@@ -376,6 +376,37 @@ describe("paseo-issue-hub server", () => {
       assert.equal(forwardedPayloads.length, 1);
       assert.equal(forwardedPayloads[0].targetServerId, "srv_b");
       assert.equal(forwardedPayloads[0].agentId, "ag-b1");
+
+      // When Host C connects directly, Host A receives updated host.direct_hosts including srv_c
+      const directWithCPromise = waitForMessage(
+        hostAWs,
+        (m) =>
+          m.type === "host.direct_hosts" &&
+          Array.isArray(m.directHostIds) &&
+          m.directHostIds.includes("srv_c"),
+      );
+      const hostCWs = new WebSocket(`${wsBase}/ws/host`);
+      await new Promise<void>((resolve) => hostCWs.once("open", () => resolve()));
+      hostCWs.send(JSON.stringify({
+        type: "host.auth",
+        password: "secret-password",
+        serverId: "srv_c",
+        hostLabel: "Host C",
+      }));
+      const directWithC = await directWithCPromise;
+      assert.deepEqual(directWithC.directHostIds, ["srv_a", "srv_c"]);
+
+      // When Host C disconnects, Host A is notified so it can resume fallback relaying if needed
+      const directWithoutCPromise = waitForMessage(
+        hostAWs,
+        (m) =>
+          m.type === "host.direct_hosts" &&
+          Array.isArray(m.directHostIds) &&
+          !m.directHostIds.includes("srv_c"),
+      );
+      hostCWs.close();
+      const directWithoutC = await directWithoutCPromise;
+      assert.deepEqual(directWithoutC.directHostIds, ["srv_a"]);
     } finally {
       hostAWs?.close();
       await hub.close();

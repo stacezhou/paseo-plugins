@@ -252,6 +252,7 @@ export class HubDaemonAgent {
   private lastSyncPayload = "";
   private hasActiveSessions = false;
   private paseoNotified = false;
+  private directHubHostIds = new Set<string>();
 
   constructor(options: {
     config: HubConnectionConfig;
@@ -304,6 +305,7 @@ export class HubDaemonAgent {
     this.authed = false;
     this.authedServerId = "";
     this.lastSyncPayload = "";
+    this.directHubHostIds.clear();
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
@@ -401,20 +403,27 @@ export class HubDaemonAgent {
       this.hostLabel = res.selfHost.label;
     }
     // Report either this daemon's own agents/sessions, or (when relayConnectedHosts is enabled)
-    // also include Paseo-federated remote hosts reachable through this daemon (e.g. Host A -> Host B).
-    const selectedAgents = this.relayConnectedHosts
-      ? res.discovered
-      : res.discovered.filter((a) => a.serverId === selfId || a.serverId === "local");
-    const selectedSessions = this.relayConnectedHosts
-      ? Object.values(res.liveSessions)
-      : Object.values(res.liveSessions).filter((s) => s.serverId === selfId || s.serverId === "local");
+    // also include Paseo-federated remote hosts that are NOT already directly connected to Hub.
+    const shouldIncludeServer = (sid: string): boolean => {
+      if (sid === selfId || sid === "local") return true;
+      if (!this.relayConnectedHosts) return false;
+      return !this.directHubHostIds.has(sid);
+    };
+    const selectedAgents = res.discovered.filter((a) => shouldIncludeServer(a.serverId));
+    const selectedSessions = Object.values(res.liveSessions).filter((s) => shouldIncludeServer(s.serverId));
     const { agents: localAgents, sessions: localSessions } = filterAndPruneAgentsForHubSync(
       selectedAgents,
       selectedSessions,
     );
     const relayedHosts = this.relayConnectedHosts
       ? res.hosts
-          .filter((h) => !h.self && h.serverId !== selfId && h.serverId !== "local")
+          .filter(
+            (h) =>
+              !h.self &&
+              h.serverId !== selfId &&
+              h.serverId !== "local" &&
+              !this.directHubHostIds.has(h.serverId),
+          )
           .map((h) => ({ ...h, self: false }))
       : undefined;
     this.hasActiveSessions = localSessions.some(
@@ -516,6 +525,18 @@ export class HubDaemonAgent {
         return;
       }
 
+      if (msg.type === "host.direct_hosts") {
+        const nextSet = new Set(msg.directHostIds);
+        const changed =
+          nextSet.size !== this.directHubHostIds.size ||
+          msg.directHostIds.some((id) => !this.directHubHostIds.has(id));
+        this.directHubHostIds = nextSet;
+        if (changed && this.relayConnectedHosts) {
+          this.requestDebouncedSync(200);
+        }
+        return;
+      }
+
       if (msg.type === "host.cmd_request") {
         await this.executeCommand(socket, msg.requestId, msg.command, msg.payload);
       }
@@ -524,6 +545,7 @@ export class HubDaemonAgent {
     socket.addEventListener("close", () => {
       this.authed = false;
       this.authedServerId = "";
+      this.directHubHostIds.clear();
       if (this.pingTimer) {
         clearInterval(this.pingTimer);
         this.pingTimer = null;

@@ -367,6 +367,7 @@ export async function createIssueHubServer(options: IssueHubServerOptions): Prom
         authedServerId = msg.serverId;
         registry.registerHost(msg.serverId, msg.hostLabel, ws);
         sendWs(ws, { type: "host.auth_ok", hubId, serverId: msg.serverId });
+        registry.broadcastDirectHosts();
         void tracker.syncFleet().catch(() => undefined);
         return;
       }
@@ -477,6 +478,7 @@ export async function createIssueHubServer(options: IssueHubServerOptions): Prom
       clearTimeout(authTimer);
       if (authedServerId) {
         registry.markHostOffline(authedServerId, ws);
+        registry.broadcastDirectHosts();
         void tracker.syncFleet().catch(() => undefined);
       }
     });

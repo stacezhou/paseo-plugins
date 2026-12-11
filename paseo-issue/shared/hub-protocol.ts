@@ -314,6 +314,10 @@ export const hubToHostMessageSchema = z.discriminatedUnion("type", [
     payload: z.record(z.string(), z.unknown()),
   }),
   z.object({
+    type: z.literal("host.direct_hosts"),
+    directHostIds: z.array(z.string()),
+  }),
+  z.object({
     type: z.literal("pong"),
     ts: z.number().optional(),
   }),

@@ -99,6 +99,29 @@ export class HubHostRegistry {
     return this.listHosts();
   }
 
+  listDirectOnlineHostIds(): string[] {
+    const ids: string[] = [];
+    for (const rec of this.hosts.values()) {
+      if (rec.status === "online" && rec.ws && rec.ws.readyState === 1) {
+        ids.push(rec.serverId);
+      }
+    }
+    return ids.sort();
+  }
+
+  broadcastDirectHosts(): void {
+    const directHostIds = this.listDirectOnlineHostIds();
+    const serialized = JSON.stringify({
+      type: "host.direct_hosts",
+      directHostIds,
+    } satisfies HubToHostMessage);
+    for (const rec of this.hosts.values()) {
+      if (rec.status === "online" && rec.ws && rec.ws.readyState === 1) {
+        rec.ws.send(serialized);
+      }
+    }
+  }
+
   registerHost(serverId: string, label: string, ws: WebSocket): void {
     const prev = this.hosts.get(serverId);
     if (prev?.ws && prev.ws !== ws) {

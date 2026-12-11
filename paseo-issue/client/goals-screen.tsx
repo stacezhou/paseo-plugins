@@ -31,6 +31,7 @@ import {
   type IssueScope,
 } from "./linear-view-model";
 import { ActionBtn, ModeSwitch, MONO_FONT, ProviderBadge, RowCheckbox, StatusRing, WorkingCapsule } from "./primitives";
+import { ResourcesScreen, ResourceStrip } from "./resources-screen";
 import { openGoalSession } from "./session-navigation";
 import { buildPalette, formatShortRelativeTime, hairline, labelDotColor, STATUS_META, type Colors, type GoalPalette } from "./theme";
 import { borderlessInputStyle, extractEventModifiers, useWebEscapeKey } from "./web";
@@ -195,7 +196,7 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
     return goalKey(params.hostId ?? host.id, params.goalId);
   }, [params?.goalId, params?.hostId, host.id]);
 
-  const [selectedView, setView] = useState<"inbox" | "issues" | null>(paramGoalKey ? "issues" : null);
+  const [selectedView, setView] = useState<"inbox" | "issues" | "resources" | null>(paramGoalKey ? "issues" : null);
   const [selectedId, setSelectedId] = useState<string | null>(paramGoalKey);
 
   // Inbox state
@@ -270,7 +271,7 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
   const radar = useMemo(() => evaluateGoalRadar(allGoals, liveSessions, nowMs), [allGoals, liveSessions, nowMs]);
 
   const allInboxItems = useMemo(() => buildInboxItems(allGoals, liveSessions, radar), [allGoals, liveSessions, radar]);
-  const view: "inbox" | "issues" = selectedView ?? resolveInitialView(allInboxItems.length, Boolean(paramGoalKey), defaultView);
+  const view: "inbox" | "issues" | "resources" = selectedView ?? resolveInitialView(allInboxItems.length, Boolean(paramGoalKey), defaultView);
 
   useEffect(() => {
     if (selectedView !== null || !snapshot || loading || settings.status === "loading") return;
@@ -402,7 +403,7 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
   );
 
   // Actions
-  const handleSwitchView = useCallback((nextView: "inbox" | "issues") => {
+  const handleSwitchView = useCallback((nextView: "inbox" | "issues" | "resources") => {
     setView(nextView);
     setInboxOverflowOpen(false);
     setInboxDetailMenuOpen(false);
@@ -1092,6 +1093,31 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
   };
 
   // ---------------------------------------------------------------------------
+  // 0) Resources & Historical Utilization View (M2)
+  // ---------------------------------------------------------------------------
+  if (view === "resources") {
+    return (
+      <View style={{ flex: 1, backgroundColor: palette.surface }}>
+        <View
+          style={{
+            height: isMobile ? 48 : 44,
+            paddingLeft: 12,
+            paddingRight: 12,
+            flexDirection: "row",
+            alignItems: "center",
+            justifyContent: "space-between",
+            borderBottomWidth: hairline(),
+            borderBottomColor: palette.border,
+          }}
+        >
+          <ModeSwitch view={view} unreadCount={allInboxItems.length} compact={isNarrowPhone} onChange={handleSwitchView} colors={colors} palette={palette} />
+        </View>
+        <ResourcesScreen goals={allGoals} colors={colors} palette={palette} />
+      </View>
+    );
+  }
+
+  // ---------------------------------------------------------------------------
   // 1) Inbox Two-Pane View
   // ---------------------------------------------------------------------------
   if (view === "inbox") {
@@ -1204,6 +1230,8 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
               ) : null}
             </View>
           </View>
+
+          <ResourceStrip onOpenResources={() => handleSwitchView("resources")} colors={colors} palette={palette} />
 
           {inboxOverflowOpen ? (
             <View style={[popoverContainerStyle(palette), { top: isMobile ? 50 : 44, right: 10, minWidth: 186 }]}>
@@ -1919,6 +1947,8 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
           </>
         )}
       </View>
+
+      <ResourceStrip onOpenResources={() => handleSwitchView("resources")} colors={colors} palette={palette} />
 
       {hasNonDefaultFilter && !isSelecting ? (
         <ScrollView horizontal showsHorizontalScrollIndicator={false}

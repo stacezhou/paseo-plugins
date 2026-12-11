@@ -12,6 +12,14 @@ import {
   type GoalTimelineEntry,
   type RemoteObservedComputation,
 } from "../shared/contracts.ts";
+import {
+  resourceDefinitionSchema,
+  resourceLeaseSchema,
+  resourceSampleSchema,
+  type ResourceDefinition,
+  type ResourceLease,
+  type ResourceSample,
+} from "../shared/resources.ts";
 import { parseIssueNumber, type GoalStore } from "./store.ts";
 
 const legacyGoalsFileSchema = z.object({
@@ -86,6 +94,31 @@ export class SqliteIssueStore implements GoalStore {
         task_key TEXT PRIMARY KEY,
         data TEXT NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS resources (
+        id TEXT PRIMARY KEY,
+        data TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS resource_leases (
+        id TEXT PRIMARY KEY,
+        resource_id TEXT NOT NULL,
+        issue_id TEXT NOT NULL,
+        status TEXT NOT NULL,
+        data TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_resource_leases_res_status ON resource_leases (resource_id, status);
+      CREATE INDEX IF NOT EXISTS idx_resource_leases_issue ON resource_leases (issue_id);
+
+      CREATE TABLE IF NOT EXISTS resource_samples (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        resource_id TEXT NOT NULL,
+        ts TEXT NOT NULL,
+        data TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_resource_samples_res_ts ON resource_samples (resource_id, ts);
     `);
   }
 
@@ -286,6 +319,93 @@ export class SqliteIssueStore implements GoalStore {
 
   async deleteTimeline(goalId: string): Promise<void> {
     this.db.prepare("DELETE FROM issue_timeline WHERE issue_id = ?").run(goalId);
+  }
+
+  // ---- Resource Registry, Leases & History Samples (M1 + M2) ----
+
+  listResources(): ResourceDefinition[] {
+    const rows = this.db
+      .prepare("SELECT data FROM resources ORDER BY updated_at ASC")
+      .all() as Array<{ data: string }>;
+    const out: ResourceDefinition[] = [];
+    for (const row of rows) {
+      try {
+        const parsed = resourceDefinitionSchema.safeParse(JSON.parse(row.data));
+        if (parsed.success) out.push(parsed.data);
+      } catch {
+        // Ignore corrupt row
+      }
+    }
+    return out;
+  }
+
+  upsertResource(resource: ResourceDefinition): void {
+    this.db
+      .prepare("INSERT OR REPLACE INTO resources (id, data, updated_at) VALUES (?, ?, ?)")
+      .run(resource.id, JSON.stringify(resource), resource.updatedAt);
+  }
+
+  deleteResource(id: string): void {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      this.db.prepare("DELETE FROM resources WHERE id = ?").run(id);
+      this.db.prepare("DELETE FROM resource_leases WHERE resource_id = ?").run(id);
+      this.db.prepare("DELETE FROM resource_samples WHERE resource_id = ?").run(id);
+      this.db.exec("COMMIT");
+    } catch (err) {
+      this.db.exec("ROLLBACK");
+      throw err;
+    }
+  }
+
+  listResourceLeases(): ResourceLease[] {
+    const rows = this.db
+      .prepare("SELECT data FROM resource_leases ORDER BY updated_at ASC")
+      .all() as Array<{ data: string }>;
+    const out: ResourceLease[] = [];
+    for (const row of rows) {
+      try {
+        const parsed = resourceLeaseSchema.safeParse(JSON.parse(row.data));
+        if (parsed.success) out.push(parsed.data);
+      } catch {
+        // Ignore corrupt row
+      }
+    }
+    return out;
+  }
+
+  upsertResourceLease(lease: ResourceLease): void {
+    this.db
+      .prepare(
+        "INSERT OR REPLACE INTO resource_leases (id, resource_id, issue_id, status, data, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+      )
+      .run(lease.id, lease.resourceId, lease.issueId, lease.status, JSON.stringify(lease), lease.updatedAt);
+  }
+
+  appendResourceSample(sample: ResourceSample): void {
+    this.db
+      .prepare("INSERT INTO resource_samples (resource_id, ts, data) VALUES (?, ?, ?)")
+      .run(sample.resourceId, sample.ts, JSON.stringify(sample));
+  }
+
+  listResourceSamples(sinceIso: string, limit = 2000): ResourceSample[] {
+    const rows = this.db
+      .prepare("SELECT data FROM resource_samples WHERE ts >= ? ORDER BY ts ASC LIMIT ?")
+      .all(sinceIso, limit) as Array<{ data: string }>;
+    const out: ResourceSample[] = [];
+    for (const row of rows) {
+      try {
+        const parsed = resourceSampleSchema.safeParse(JSON.parse(row.data));
+        if (parsed.success) out.push(parsed.data);
+      } catch {
+        // Ignore corrupt row
+      }
+    }
+    return out;
+  }
+
+  pruneResourceSamples(beforeIso: string): void {
+    this.db.prepare("DELETE FROM resource_samples WHERE ts < ?").run(beforeIso);
   }
 
   async close(): Promise<void> {

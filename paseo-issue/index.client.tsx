@@ -11,6 +11,7 @@ import { SidebarRow } from "@getpaseo/plugin/client/ui";
 import { evaluateGoalRadar } from "./shared/health";
 import { AgentGoalPanel } from "./client/agent-goal-panel";
 import { clearTrackerSnapshot, setTrackerSnapshot } from "./client/goal-store";
+import { clearResourceStore, connectResourceTracker } from "./client/resource-store";
 import { GoalsScreen } from "./client/goals-screen";
 import { GoalWorkspaceBadge } from "./client/workspace-badge";
 import { fleetStore, mergeFleet } from "./client/fleet-store";
@@ -84,6 +85,7 @@ function GoalsSidebarItem({ currentScreen, openScreen, theme }: PluginSidebarIte
 
 export default function contribute(client: PluginClientContext) {
   const disconnectTracker = connectFleetTracker(client, fleetStore, setTrackerSnapshot);
+  const disconnectResources = connectResourceTracker(client);
   const removeSettings = client.addSettingsScreen({
     id: "issue-display",
     title: "Issue 视图",
@@ -144,6 +146,7 @@ export default function contribute(client: PluginClientContext) {
   return () => {
     removeHubSettings();
     removeNotificationSettings();
+    disconnectResources();
     disconnectTracker();
     removeComposerPill();
     removeComposerIssue();
@@ -152,6 +155,7 @@ export default function contribute(client: PluginClientContext) {
     removeAgentPanel();
     removeFleetScreen();
     removeSettings();
+    clearResourceStore();
     clearTrackerSnapshot();
   };
 }

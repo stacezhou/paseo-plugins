@@ -19,6 +19,15 @@ import {
   subscribeTracker,
   unbindSession,
 } from "./shared/contracts.ts";
+import {
+  getResourceSnapshot,
+  refreshResources,
+  removeResource,
+  requestResourceLease,
+  saveResource,
+  subscribeResources,
+  transitionResourceLease,
+} from "./shared/resources.ts";
 import { validateHubUrl, type HubConnectionConfig } from "./shared/hub-protocol.ts";
 import {
   issueHubHostModeSchema,
@@ -38,6 +47,7 @@ import {
 } from "./server/hub-client.ts";
 import { openSqliteIssueStore, type SqliteIssueStore } from "./server/sqlite-store.ts";
 import { GoalTrackerEngine } from "./server/tracker.ts";
+import { ResourceManagerEngine } from "./server/resource-engine.ts";
 import { createPollingTask } from "./server/computation-monitor.ts";
 import { createGoalNotifier } from "./server/notifications.ts";
 
@@ -81,6 +91,7 @@ export default function contribute(server: PluginServerContext) {
 
   const fleet = new FleetBridge();
   let tracker: GoalTrackerEngine | null = null;
+  let resourceManager: ResourceManagerEngine | null = null;
   let store: SqliteIssueStore | null = null;
   let cachedPaseo: PaseoApi | null = null;
   let disposed = false;
@@ -161,6 +172,10 @@ export default function contribute(server: PluginServerContext) {
     }
   };
 
+  const logPollingError = (error: unknown) => {
+    console.error(`Issue tracker polling failed: ${error instanceof Error ? error.message : String(error)}`);
+  };
+
   // Initialize Hub mode immediately if configured via env or persisted host settings.
   applyHubConfig(null);
   void refreshHubConfig();
@@ -184,6 +199,17 @@ export default function contribute(server: PluginServerContext) {
       return null;
     }
     tracker = engine;
+    const resMgr = new ResourceManagerEngine({
+      store: opened,
+      getGoals: () => engine.snapshot().goals,
+      getOpenInboxCount: () => {
+        const snap = engine.snapshot();
+        return snap.goals.filter((g) => !g.archivedAt && g.openAttentions.length > 0).length;
+      },
+    });
+    resMgr.initialize();
+    resourceManager = resMgr;
+    void resMgr.pollProbesAndSample(true).catch(logPollingError);
     return engine;
   })();
 
@@ -193,9 +219,12 @@ export default function contribute(server: PluginServerContext) {
     return inst;
   };
 
-  const logPollingError = (error: unknown) => {
-    console.error(`Issue tracker polling failed: ${error instanceof Error ? error.message : String(error)}`);
+  const requireResourceManager = async (): Promise<ResourceManagerEngine> => {
+    if (!resourceManager) await ready;
+    if (!resourceManager) throw new Error("资源管理器尚未就绪。");
+    return resourceManager;
   };
+
   const syncFleet = createPollingTask(async () => {
     await refreshHubConfig();
     if (hubRuntime) return; // HubDaemonAgent handles local sync in Hub mode
@@ -205,13 +234,26 @@ export default function contribute(server: PluginServerContext) {
     if (hubRuntime) return; // Central hub handles computation staleness in Hub mode
     if (!disposed && tracker) await tracker.pollComputations();
   }, logPollingError);
+  let lastResourcePollAt = 0;
+  const pollResources = createPollingTask(async () => {
+    if (disposed || !resourceManager) return;
+    const nowMs = Date.now();
+    if (nowMs - lastResourcePollAt < 30_000) return;
+    lastResourcePollAt = nowMs;
+    await resourceManager.pollProbesAndSample(false);
+  }, logPollingError);
   const timer = setInterval(() => {
     syncFleet();
     pollComputations();
+    pollResources();
   }, SYNC_INTERVAL_MS);
 
   const unregisterHooks = registerTrackerHooks(server, {
     getTracker: () => ready,
+    getResourceManager: async () => {
+      await ready;
+      return resourceManager;
+    },
     getHubRuntime: () => hubRuntime,
     fleet,
     onPaseo: rememberPaseo,
@@ -353,6 +395,50 @@ export default function contribute(server: PluginServerContext) {
     rememberPaseo(context.paseo);
     if (hubRuntime) return (await hubRuntime.rpc.call("deleteGoalComment", { goalId, entryId })) as ReturnType<GoalTrackerEngine["snapshot"]>;
     return (await requireTracker()).deleteComment(goalId, entryId);
+  });
+
+  // ---- Resource Registry, Leases & History RPCs (M1 + M2) ----
+  server.handle(getResourceSnapshot, async () => {
+    const mgr = await requireResourceManager();
+    return mgr.snapshot();
+  });
+
+  server.handle(subscribeResources, async (_input, context) => {
+    const mgr = await requireResourceManager();
+    const unsub = mgr.subscribe((snap) => {
+      void context.push(snap).catch(() => undefined);
+    });
+    await new Promise<void>((resolve) => {
+      if (context.signal.aborted) resolve();
+      else context.signal.addEventListener("abort", () => resolve(), { once: true });
+    });
+    unsub();
+  });
+
+  server.handle(saveResource, async (input) => {
+    const mgr = await requireResourceManager();
+    mgr.saveResource(input);
+    return mgr.pollProbesAndSample(true);
+  });
+
+  server.handle(removeResource, async ({ id }) => {
+    const mgr = await requireResourceManager();
+    return mgr.removeResource(id);
+  });
+
+  server.handle(refreshResources, async () => {
+    const mgr = await requireResourceManager();
+    return mgr.pollProbesAndSample(true);
+  });
+
+  server.handle(requestResourceLease, async (input) => {
+    const mgr = await requireResourceManager();
+    return mgr.requestLease(input);
+  });
+
+  server.handle(transitionResourceLease, async (input) => {
+    const mgr = await requireResourceManager();
+    return mgr.transitionLease(input);
   });
 
   return async () => {

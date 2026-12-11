@@ -24,6 +24,13 @@ import { getEffectiveBoundSessions, makeSessionKey } from "../shared/health.ts";
 import { isAllowlistedGoalToolPermission } from "./allowlist.ts";
 import { extractParentSessionKey, type FleetBridge, type PaseoApi } from "./fleet.ts";
 import type { HubDaemonAgent, HubRpcClient } from "./hub-client.ts";
+import {
+  computeResourceCapacityView,
+  leaseOwnerTypeSchema,
+  leaseYieldHintSchema,
+  leaseYieldModeSchema,
+} from "../shared/resources.ts";
+import type { ResourceManagerEngine } from "./resource-engine.ts";
 import { formatKeyResults, type GoalTrackerEngine } from "./tracker.ts";
 
 export interface HubRuntime {
@@ -53,6 +60,7 @@ export function registerTrackerHooks(
   server: PluginServerContext,
   options: {
     getTracker: () => Promise<GoalTrackerEngine | null>;
+    getResourceManager?: () => Promise<ResourceManagerEngine | null>;
     getHubRuntime?: () => HubRuntime | null;
     fleet: FleetBridge;
     onPaseo?: (paseo: PaseoApi) => void;
@@ -588,6 +596,79 @@ The tracker consumes reports while this session is idle. Task completion does no
             return { text: `Deleted issue ${input.id}.` };
           },
         }),
+        ...(options.getResourceManager
+          ? [
+              defineAgentTool({
+                name: "issue_resource_list",
+                title: "List Registered Resources & Queues",
+                description: "Inspect registered resources, live availability, active leases, and priority queues before starting a heavy job or artifact write.",
+                input: z.object({}),
+                async execute() {
+                  const mgr = await options.getResourceManager?.();
+                  if (!mgr) return { isError: true, text: "Resource manager not ready." };
+                  const snap = mgr.snapshot();
+                  if (snap.resources.length === 0) return { text: "No resources registered." };
+                  const lines = snap.resources.map((r) => {
+                    const cap = computeResourceCapacityView(r, snap.probes[r.id], snap.leases);
+                    const q = snap.queueOrder[r.id] ?? [];
+                    const active = snap.leases.filter((l) => l.resourceId === r.id && l.status === "active");
+                    return `- ${r.id} (${r.name}, ${r.kind}): available ${cap.available}/${cap.total}${r.unit} (managed ${cap.managedUsed}, external ${cap.externalUsed}, safetyMargin ${r.safetyMargin}) | active=${active.length}, queued=${q.length}`;
+                  });
+                  return { text: `Resources:\n${lines.join("\n")}` };
+                },
+              }),
+              defineAgentTool({
+                name: "issue_resource_lease_request",
+                title: "Request Resource Lease",
+                description: "Request a resource lease for a specific action (job, session, inbox, or artifact) under an issue. Returns whether it is immediately active or queued with its queue position.",
+                input: z.object({
+                  issueId: z.string().trim().min(1),
+                  resourceId: z.string().trim().min(1),
+                  title: z.string().trim().min(1).max(200),
+                  ownerType: leaseOwnerTypeSchema.optional(),
+                  ownerId: z.string().trim().min(1).max(200).optional(),
+                  amount: z.number().finite().min(0).optional(),
+                  yieldMode: leaseYieldModeSchema.optional(),
+                  yieldHint: leaseYieldHintSchema.optional(),
+                }),
+                async execute(input) {
+                  const mgr = await options.getResourceManager?.();
+                  if (!mgr) return { isError: true, text: "Resource manager not ready." };
+                  const { lease, snapshot } = await mgr.requestLease({
+                    issueId: input.issueId,
+                    resourceId: input.resourceId,
+                    title: input.title,
+                    ownerType: input.ownerType ?? "job",
+                    ownerId: input.ownerId ?? request.agentId,
+                    amount: input.amount ?? 1,
+                    yieldMode: input.yieldMode ?? "none",
+                    yieldHint: input.yieldHint ?? null,
+                  });
+                  if (lease.status === "active") {
+                    return { text: `Lease ${lease.id} ACTIVE on ${lease.resourceId} (${lease.amount}). Release it when this step finishes.` };
+                  }
+                  const qEntry = (snapshot.queueOrder[lease.resourceId] ?? []).find((e) => e.leaseId === lease.id);
+                  return { text: `Lease ${lease.id} QUEUED on ${lease.resourceId}: ${qEntry?.reason ?? "waiting in priority queue"}` };
+                },
+              }),
+              defineAgentTool({
+                name: "issue_resource_lease_transition",
+                title: "Transition Resource Lease",
+                description: "Release, pause, resume, spill (to slower storage), or restore an existing resource lease.",
+                input: z.object({
+                  leaseId: z.string().trim().min(1),
+                  action: z.enum(["release", "pause", "resume", "spill", "restore"]),
+                  target: z.string().trim().max(1024).optional(),
+                }),
+                async execute(input) {
+                  const mgr = await options.getResourceManager?.();
+                  if (!mgr) return { isError: true, text: "Resource manager not ready." };
+                  await mgr.transitionLease(input);
+                  return { text: `Lease ${input.leaseId} transitioned via '${input.action}'.` };
+                },
+              }),
+            ]
+          : []),
       ];
 
       return { ...request, appendSystemPrompt: nextSystemPrompt, tools: nextTools };

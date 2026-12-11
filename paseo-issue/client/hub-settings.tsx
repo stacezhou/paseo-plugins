@@ -6,13 +6,26 @@ import {
   SettingsCard,
   SettingsRow,
   SettingsSection,
+  SettingsSelect,
   SettingsSwitch,
 } from "@getpaseo/plugin/client/ui";
 import { validateHubUrl } from "../shared/hub-protocol";
-import { issueHubDeviceSettings, issueHubHostSettings } from "../shared/settings";
+import {
+  issueHubDeviceSettings,
+  issueHubHostModeSchema,
+  issueHubHostSettings,
+  resolveIssueHubHostMode,
+  type IssueHubHostMode,
+} from "../shared/settings";
 import { fleetStore } from "./fleet-store";
 import { setTrackerSnapshot } from "./goal-store";
 import { pingIssueHub, syncDirectIssueHubConnection } from "./hub-connection";
+
+const MODE_DESCRIPTIONS: Record<IssueHubHostMode, string> = {
+  local: "数据仅保存在本机 SQLite（~/.paseo/paseo-issue/issues.sqlite），不连接公网 Hub。隔离网子主机（如无法直连 Hub 的 Host B）请选择此模式。",
+  hub: "本机直连公网 Issue Hub（HTTPS / WSS），仅上报本机状态，本机 Agent 的 issue_* MCP 工具直接读写中心。",
+  federated_hub: "本机直连公网 Issue Hub，并作为联邦中继网关：把 Paseo 联邦中已连接且未直连 Hub 的子主机（如 A → B、A → C）一并代理上报给 Hub 并代转指令。",
+};
 
 export function IssueHubSettingsScreen({ theme }: PluginSurfaceProps) {
   const deviceSettings = useSettings(issueHubDeviceSettings);
@@ -20,6 +33,7 @@ export function IssueHubSettingsScreen({ theme }: PluginSurfaceProps) {
 
   const [deviceUrl, setDeviceUrl] = useState("");
   const [devicePassword, setDevicePassword] = useState("");
+  const [hostMode, setHostMode] = useState<IssueHubHostMode>("local");
   const [hostUrl, setHostUrl] = useState("");
   const [hostPassword, setHostPassword] = useState("");
   const [testState, setTestState] = useState<{ kind: "idle" | "testing" | "ok" | "error"; message: string }>({
@@ -33,14 +47,25 @@ export function IssueHubSettingsScreen({ theme }: PluginSurfaceProps) {
       setDevicePassword(deviceSettings.values.password);
       syncDirectIssueHubConnection(deviceSettings.values, fleetStore, setTrackerSnapshot);
     }
-  }, [deviceSettings.status, deviceSettings.status === "ready" ? deviceSettings.values.hubUrl : "", deviceSettings.status === "ready" ? deviceSettings.values.password : ""]);
+  }, [
+    deviceSettings.status,
+    deviceSettings.status === "ready" ? deviceSettings.values.hubUrl : "",
+    deviceSettings.status === "ready" ? deviceSettings.values.password : "",
+  ]);
 
   useEffect(() => {
     if (hostSettings.status === "ready") {
+      setHostMode(resolveIssueHubHostMode(hostSettings.values));
       setHostUrl(hostSettings.values.hubUrl);
       setHostPassword(hostSettings.values.password);
     }
-  }, [hostSettings.status, hostSettings.status === "ready" ? hostSettings.values.hubUrl : "", hostSettings.status === "ready" ? hostSettings.values.password : ""]);
+  }, [
+    hostSettings.status,
+    hostSettings.status === "ready" ? hostSettings.values.mode ?? "" : "",
+    hostSettings.status === "ready" ? hostSettings.values.hubUrl : "",
+    hostSettings.status === "ready" ? hostSettings.values.password : "",
+    hostSettings.status === "ready" ? String(hostSettings.values.relayConnectedHosts) : "",
+  ]);
 
   const inputStyle = {
     borderWidth: 1,
@@ -70,14 +95,14 @@ export function IssueHubSettingsScreen({ theme }: PluginSurfaceProps) {
     syncDirectIssueHubConnection(next, fleetStore, setTrackerSnapshot);
     setTestState({
       kind: "ok",
-      message: trimmedUrl ? "已保存设备直连配置，前端将直接通过 HTTPS / WSS 连接 Issue Hub。" : "已清空设备直连配置，已切回本地模式。",
+      message: trimmedUrl ? "已保存设备直连配置，前端将直接通过 HTTPS / WSS 连接 Issue Hub。" : "已清空设备直连配置，前端将通过已连接主机读取。",
     });
   };
 
-  const handleTestConnection = async () => {
+  const handleTestConnection = async (urlToTest: string, passwordToTest: string) => {
     setTestState({ kind: "testing", message: "正在测试连接…" });
     try {
-      const res = await pingIssueHub({ hubUrl: deviceUrl, password: devicePassword });
+      const res = await pingIssueHub({ hubUrl: urlToTest, password: passwordToTest });
       const online = res.hosts.filter((h) => h.status === "online").length;
       setTestState({
         kind: "ok",
@@ -88,10 +113,19 @@ export function IssueHubSettingsScreen({ theme }: PluginSurfaceProps) {
     }
   };
 
-  const handleSaveHost = async (urlValue: string, passwordValue: string, allowRemoteControl?: boolean) => {
+  const handleSaveHost = async (
+    nextMode: IssueHubHostMode,
+    urlValue: string,
+    passwordValue: string,
+    allowRemoteControl?: boolean,
+  ) => {
     if (hostSettings.status !== "ready") return;
     const trimmedUrl = urlValue.trim();
-    if (trimmedUrl) {
+    if (nextMode !== "local") {
+      if (!trimmedUrl || !passwordValue) {
+        setTestState({ kind: "error", message: "请填写 Hub 地址（HTTPS）和访问密码。" });
+        return;
+      }
       try {
         validateHubUrl(trimmedUrl);
       } catch (err) {
@@ -102,24 +136,124 @@ export function IssueHubSettingsScreen({ theme }: PluginSurfaceProps) {
     const nextAllowRemoteControl = allowRemoteControl ?? hostSettings.values.allowRemoteControl;
     await hostSettings.save(
       {
+        mode: nextMode,
         hubUrl: trimmedUrl,
         password: passwordValue,
         allowRemoteControl: nextAllowRemoteControl,
-        relayConnectedHosts: hostSettings.values.relayConnectedHosts,
+        relayConnectedHosts: nextMode === "federated_hub",
       },
       hostSettings.revision,
     );
+    const modeLabel = nextMode === "local" ? "仅本地" : nextMode === "hub" ? "独立 Hub" : "联邦 Hub";
     setTestState({
       kind: "ok",
-      message: trimmedUrl ? "已保存当前主机配置，daemon 将通过 WSS 自动连接 Issue Hub。" : "已清空当前主机配置，daemon 已切回本地模式。",
+      message:
+        nextMode === "local"
+          ? "已切换当前主机为「仅本地」模式（数据保存在本机 issues.sqlite）。"
+          : `已保存当前主机为「${modeLabel}」模式，daemon 将通过 WSS 自动连接 Issue Hub。`,
     });
   };
+
+  const isHubHostMode = hostMode === "hub" || hostMode === "federated_hub";
 
   return (
     <View style={{ gap: 16 }}>
       <SettingsSection
-        title="Issue Hub（当前设备 · 前端直连）"
-        info="配置后前端直接通过 HTTPS + WSS 读写中心服务，即使部分电脑休眠离线也能查看和编辑所有 Issue。留空则使用本地模式。"
+        title="当前主机运行模式（Daemon）"
+        info="支持三种模式：仅本地、独立 Hub、联邦 Hub。环境变量可用 PASEO_ISSUE_HUB_MODE=local|hub|federated_hub。"
+      >
+        <SettingsCard>
+          <SettingsSelect
+            label="运行模式"
+            hint={MODE_DESCRIPTIONS[hostMode]}
+            value={hostMode}
+            options={[
+              { label: "仅本地（Local SQLite）", value: "local" },
+              { label: "独立 Hub（直连中心）", value: "hub" },
+              { label: "联邦 Hub（直连中心 + 代理子主机）", value: "federated_hub" },
+            ]}
+            disabled={hostSettings.status !== "ready" || hostSettings.saving}
+            onValueChange={(value) => {
+              const parsed = issueHubHostModeSchema.safeParse(value);
+              if (!parsed.success) return;
+              const nextMode = parsed.data;
+              setHostMode(nextMode);
+              if (nextMode === "local") {
+                void handleSaveHost("local", hostUrl, hostPassword);
+              } else if (hostUrl.trim() && hostPassword) {
+                void handleSaveHost(nextMode, hostUrl, hostPassword);
+              }
+            }}
+          />
+
+          {isHubHostMode ? (
+            <>
+              <View style={{ padding: 12, gap: 10 }}>
+                <View>
+                  <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "600" }}>主机 Hub 地址（HTTPS）</Text>
+                  <TextInput
+                    style={inputStyle}
+                    value={hostUrl}
+                    onChangeText={setHostUrl}
+                    placeholder="https://issues.yourdomain.com"
+                    placeholderTextColor={theme.colors.foregroundMuted}
+                    autoCapitalize="none"
+                    autoCorrect={false}
+                  />
+                </View>
+                <View>
+                  <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "600" }}>主机访问密码</Text>
+                  <TextInput
+                    style={inputStyle}
+                    value={hostPassword}
+                    onChangeText={setHostPassword}
+                    placeholder="PASEO_ISSUE_HUB_PASSWORD"
+                    placeholderTextColor={theme.colors.foregroundMuted}
+                    secureTextEntry
+                    autoCapitalize="none"
+                    autoCorrect={false}
+                  />
+                </View>
+              </View>
+              <SettingsAction
+                label="保存当前主机配置"
+                actionLabel="保存"
+                disabled={hostSettings.status !== "ready" || hostSettings.saving}
+                onPress={() => void handleSaveHost(hostMode, hostUrl, hostPassword)}
+              />
+              <SettingsAction
+                label="复用下方设备直连地址到当前主机"
+                actionLabel="同步到主机"
+                disabled={hostSettings.status !== "ready" || hostSettings.saving || !deviceUrl.trim() || !devicePassword}
+                onPress={() => {
+                  setHostUrl(deviceUrl);
+                  setHostPassword(devicePassword);
+                  void handleSaveHost(hostMode, deviceUrl, devicePassword);
+                }}
+              />
+              {hostSettings.status === "ready" ? (
+                <SettingsSwitch
+                  label="允许 Hub 远程控制本机（高风险）"
+                  hint={
+                    hostMode === "federated_hub"
+                      ? "默认关闭以防公网 Hub 泄露导致远程控机。开启后允许 Hub 向本机及代理的子主机派发会话、发送 Prompt 和批准权限。"
+                      : "默认关闭以防公网 Hub 泄露导致远程控机：仅上报状态、同步绑定元数据并允许 MCP 读写。开启后允许 Hub 向本机派发会话、发送 Prompt 和批准权限。"
+                  }
+                  value={hostSettings.values.allowRemoteControl}
+                  disabled={hostSettings.saving}
+                  onValueChange={(next) => {
+                    void handleSaveHost(hostMode, hostUrl, hostPassword, next);
+                  }}
+                />
+              ) : null}
+            </>
+          ) : null}
+        </SettingsCard>
+      </SettingsSection>
+
+      <SettingsSection
+        title="当前设备前端直连（可选）"
+        info="填写后当前手机/桌面端直接通过 HTTPS + WSS 读写中心，不依赖任何主机开机；留空则通过已连接的主机读取。"
       >
         <SettingsCard>
           <View style={{ padding: 12, gap: 10 }}>
@@ -158,94 +292,20 @@ export function IssueHubSettingsScreen({ theme }: PluginSurfaceProps) {
           <SettingsAction
             label="测试中心连接"
             actionLabel={testState.kind === "testing" ? "测试中…" : "测试"}
-            disabled={!deviceUrl.trim() || !devicePassword || testState.kind === "testing"}
-            onPress={() => void handleTestConnection()}
+            disabled={!(deviceUrl.trim() || hostUrl.trim()) || !(devicePassword || hostPassword) || testState.kind === "testing"}
+            onPress={() =>
+              void handleTestConnection(
+                deviceUrl.trim() ? deviceUrl : hostUrl,
+                deviceUrl.trim() ? devicePassword : hostPassword,
+              )
+            }
           />
           {testState.kind !== "idle" ? (
             <SettingsRow
-              label={testState.kind === "error" ? "状态异常" : "连接状态"}
+              label={testState.kind === "error" ? "状态异常" : "状态"}
               hint={testState.kind === "error" ? undefined : testState.message}
               error={testState.kind === "error" ? testState.message : undefined}
             />
-          ) : null}
-        </SettingsCard>
-      </SettingsSection>
-
-      <SettingsSection
-        title="Issue Hub（当前主机 · Daemon 上报与 MCP）"
-        info="配置后当前主机的 paseo-daemon 会通过出站 WSS 实时上报会话状态，且本机 Agent 的 issue_* MCP 工具直接读写中心。也可用环境变量 PASEO_ISSUE_HUB_URL / PASEO_ISSUE_HUB_PASSWORD。"
-      >
-        <SettingsCard>
-          <View style={{ padding: 12, gap: 10 }}>
-            <View>
-              <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "600" }}>主机 Hub 地址（HTTPS）</Text>
-              <TextInput
-                style={inputStyle}
-                value={hostUrl}
-                onChangeText={setHostUrl}
-                placeholder="https://issues.yourdomain.com"
-                placeholderTextColor={theme.colors.foregroundMuted}
-                autoCapitalize="none"
-                autoCorrect={false}
-              />
-            </View>
-            <View>
-              <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "600" }}>主机访问密码</Text>
-              <TextInput
-                style={inputStyle}
-                value={hostPassword}
-                onChangeText={setHostPassword}
-                placeholder="PASEO_ISSUE_HUB_PASSWORD"
-                placeholderTextColor={theme.colors.foregroundMuted}
-                secureTextEntry
-                autoCapitalize="none"
-                autoCorrect={false}
-              />
-            </View>
-          </View>
-          <SettingsAction
-            label="保存当前主机配置"
-            actionLabel="保存"
-            disabled={hostSettings.status !== "ready" || hostSettings.saving}
-            onPress={() => void handleSaveHost(hostUrl, hostPassword)}
-          />
-          <SettingsAction
-            label="一键复用上方设备配置到当前主机"
-            actionLabel="同步到主机"
-            disabled={hostSettings.status !== "ready" || hostSettings.saving || !deviceUrl.trim() || !devicePassword}
-            onPress={() => {
-              setHostUrl(deviceUrl);
-              setHostPassword(devicePassword);
-              void handleSaveHost(deviceUrl, devicePassword);
-            }}
-          />
-          {hostSettings.status === "ready" ? (
-            <>
-              <SettingsSwitch
-                label="代理上报已连接的子主机（联邦中继）"
-                hint="适用于 A → B 且 B 无法访问 Hub 的网络环境：开启后，当前主机会将 Paseo 联邦中已连接且未直连 Hub 的远程主机（如 B）的会话与后台任务一并同步到 Hub，并代转指令。"
-                value={hostSettings.values.relayConnectedHosts}
-                disabled={hostSettings.saving}
-                onValueChange={(next) => {
-                  void hostSettings.save(
-                    { ...hostSettings.values, relayConnectedHosts: next },
-                    hostSettings.revision,
-                  );
-                }}
-              />
-              <SettingsSwitch
-                label="允许 Hub 远程控制本机（高风险）"
-                hint="默认关闭以防公网 Hub 泄露导致远程控机：仅上报状态、同步绑定元数据并允许 MCP 读写。开启后允许 Hub 向本机（及代理的子主机）派发会话、发送 Prompt 和批准权限。"
-                value={hostSettings.values.allowRemoteControl}
-                disabled={hostSettings.saving}
-                onValueChange={(next) => {
-                  void hostSettings.save(
-                    { ...hostSettings.values, allowRemoteControl: next },
-                    hostSettings.revision,
-                  );
-                }}
-              />
-            </>
           ) : null}
         </SettingsCard>
       </SettingsSection>

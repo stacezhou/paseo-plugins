@@ -20,7 +20,14 @@ import {
   unbindSession,
 } from "./shared/contracts.ts";
 import { validateHubUrl, type HubConnectionConfig } from "./shared/hub-protocol.ts";
-import { issueHubHostSettings, notificationSettings, type IssueHubHostSettings } from "./shared/settings.ts";
+import {
+  issueHubHostModeSchema,
+  issueHubHostSettings,
+  notificationSettings,
+  resolveIssueHubHostMode,
+  type IssueHubHostMode,
+  type IssueHubHostSettings,
+} from "./shared/settings.ts";
 import { FleetBridge, type PaseoApi } from "./server/fleet.ts";
 import { registerTrackerHooks, type HubRuntime } from "./server/hooks.ts";
 import {
@@ -46,11 +53,20 @@ function readEnvHubConfig(): IssueHubHostSettings | null {
   const hubUrl = process.env.PASEO_ISSUE_HUB_URL?.trim() ?? "";
   const password = process.env.PASEO_ISSUE_HUB_PASSWORD ?? "";
   if (!hubUrl || !password) return null;
+  const rawMode = process.env.PASEO_ISSUE_HUB_MODE?.trim().toLowerCase();
+  const parsedMode = issueHubHostModeSchema.safeParse(rawMode);
+  const relayFromEnv = parseEnvBool(process.env.PASEO_ISSUE_HUB_RELAY_HOSTS);
+  const mode: IssueHubHostMode = parsedMode.success
+    ? parsedMode.data
+    : relayFromEnv
+      ? "federated_hub"
+      : "hub";
   return {
+    mode,
     hubUrl,
     password,
     allowRemoteControl: parseEnvBool(process.env.PASEO_ISSUE_HUB_ALLOW_REMOTE_CONTROL),
-    relayConnectedHosts: parseEnvBool(process.env.PASEO_ISSUE_HUB_RELAY_HOSTS),
+    relayConnectedHosts: mode === "federated_hub",
   };
 }
 
@@ -79,8 +95,19 @@ export default function contribute(server: PluginServerContext) {
   };
 
   const applyHubConfig = (raw: IssueHubHostSettings | null) => {
+    // Explicit "local" mode in host settings always disables Hub mode (even if env vars exist).
+    if (raw?.mode === "local") {
+      if (hubRuntime) {
+        hubRuntime.agent.stop();
+        hubRuntime = null;
+        activeHubKey = "";
+      }
+      return;
+    }
+
     const effective = isHubConfigured(raw) ? raw : readEnvHubConfig();
-    if (!isHubConfigured(effective)) {
+    const mode = resolveIssueHubHostMode(effective);
+    if (mode === "local" || !isHubConfigured(effective)) {
       if (hubRuntime) {
         hubRuntime.agent.stop();
         hubRuntime = null;
@@ -98,9 +125,9 @@ export default function contribute(server: PluginServerContext) {
     }
 
     const allowRemoteControl = Boolean(effective.allowRemoteControl);
-    const relayConnectedHosts = Boolean(effective.relayConnectedHosts);
+    const relayConnectedHosts = mode === "federated_hub";
     const nextConfig: HubConnectionConfig = { hubUrl: safeUrl, password: effective.password };
-    const key = `${safeUrl}\0${effective.password}\0${allowRemoteControl ? "1" : "0"}\0${relayConnectedHosts ? "1" : "0"}`;
+    const key = `${mode}\0${safeUrl}\0${effective.password}\0${allowRemoteControl ? "1" : "0"}`;
     if (key === activeHubKey && hubRuntime) return;
 
     if (hubRuntime) {

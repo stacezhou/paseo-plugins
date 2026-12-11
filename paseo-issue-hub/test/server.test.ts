@@ -41,12 +41,11 @@ describe("paseo-issue-hub server", () => {
     let clientWs: WebSocket | null = null;
 
     try {
-      // 1. Unauthenticated /health works; /api/ping requires Bearer password
+      // 1. Unauthenticated /health returns only { ok: true }; /api/ping requires Bearer password
       const healthRes = await fetch(`${baseUrl}/health`);
       assert.equal(healthRes.status, 200);
-      const healthJson = (await healthRes.json()) as { ok: boolean; service: string };
-      assert.equal(healthJson.ok, true);
-      assert.equal(healthJson.service, "paseo-issue-hub");
+      const healthJson = await healthRes.json();
+      assert.deepEqual(healthJson, { ok: true });
 
       const unauthed = await fetch(`${baseUrl}/api/ping`);
       assert.equal(unauthed.status, 401);
@@ -125,6 +124,99 @@ describe("paseo-issue-hub server", () => {
       });
       assert.equal(approveRes.status, 200);
       assert.ok(receivedCommands.includes("approvePermission"));
+    } finally {
+      hostWs?.close();
+      clientWs?.close();
+      await hub.close();
+    }
+  });
+
+  it("closes WebSocket connections exceeding maxPayload with 1009", async () => {
+    const store = new SqliteIssueStore(":memory:");
+    const hub = await createIssueHubServer({
+      store,
+      password: "secret-password",
+      pollIntervalMs: 60_000,
+      maxWsPayloadBytes: 1024,
+    });
+    const { port } = await hub.listen(0, "127.0.0.1");
+    const wsBase = `ws://127.0.0.1:${port}`;
+
+    try {
+      for (const path of ["/ws/host", "/ws/client"] as const) {
+        const ws = new WebSocket(`${wsBase}${path}`);
+        await new Promise<void>((resolve) => ws.once("open", () => resolve()));
+        const closeCodePromise = new Promise<number>((resolve) => {
+          ws.once("close", (code) => resolve(code));
+        });
+        ws.send("x".repeat(2048));
+        const code = await closeCodePromise;
+        assert.equal(code, 1009);
+      }
+    } finally {
+      await hub.close();
+    }
+  });
+
+  it("deduplicates identical host.sync frames and coalesces burst snapshot broadcasts", async () => {
+    const store = new SqliteIssueStore(":memory:");
+    const hub = await createIssueHubServer({
+      store,
+      password: "secret-password",
+      pollIntervalMs: 60_000,
+      broadcastCoalesceMs: 120,
+    });
+    const { port } = await hub.listen(0, "127.0.0.1");
+    const baseUrl = `http://127.0.0.1:${port}`;
+    const wsBase = `ws://127.0.0.1:${port}`;
+
+    let hostWs: WebSocket | null = null;
+    let clientWs: WebSocket | null = null;
+
+    try {
+      hostWs = new WebSocket(`${wsBase}/ws/host`);
+      await new Promise<void>((resolve) => hostWs!.once("open", () => resolve()));
+      const hostAuthed = waitForMessage(hostWs, (m) => m.type === "host.auth_ok");
+      hostWs.send(JSON.stringify({
+        type: "host.auth",
+        password: "secret-password",
+        serverId: "srv_pro",
+        hostLabel: "MacBook Pro",
+      }));
+      await hostAuthed;
+
+      clientWs = new WebSocket(`${wsBase}/ws/client`);
+      await new Promise<void>((resolve) => clientWs!.once("open", () => resolve()));
+      const initialSnap = waitForMessage(clientWs, (m) => m.type === "client.snapshot");
+      clientWs.send(JSON.stringify({ type: "client.auth", password: "secret-password" }));
+      await initialSnap;
+
+      let broadcastCount = 0;
+      clientWs.on("message", (raw) => {
+        const msg = JSON.parse(raw.toString("utf8")) as { type?: string };
+        if (msg.type === "client.snapshot") broadcastCount += 1;
+      });
+
+      // Send 3 identical empty host.sync frames -> should not spam client broadcasts
+      for (let i = 0; i < 3; i++) {
+        hostWs.send(JSON.stringify({ type: "host.sync", agents: [], sessions: [] }));
+      }
+      await new Promise((r) => setTimeout(r, 200));
+      assert.equal(broadcastCount, 0);
+
+      // Burst 3 rapid issue creates -> should coalesce into 1 broadcast frame
+      await Promise.all([1, 2, 3].map((n) =>
+        fetch(`${baseUrl}/api/rpc/saveGoal`, {
+          method: "POST",
+          headers: {
+            Authorization: "Bearer secret-password",
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ title: `Burst issue ${n}` }),
+        }),
+      ));
+      await new Promise((r) => setTimeout(r, 220));
+      assert.equal(broadcastCount, 1);
     } finally {
       hostWs?.close();
       clientWs?.close();

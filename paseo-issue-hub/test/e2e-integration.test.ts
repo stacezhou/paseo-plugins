@@ -54,8 +54,8 @@ describe("end-to-end Issue Hub + frontend direct client", () => {
       assert.equal(saved.goals.length, 1);
       assert.equal(saved.goals[0].identifier, "G-1");
 
-      // Wait briefly for WS snapshot broadcast to land
-      await new Promise((r) => setTimeout(r, 80));
+      // Wait for coalesced WS snapshot broadcast to land
+      await new Promise((r) => setTimeout(r, 320));
       const latest = fleetStore.read()[0]?.snapshot;
       assert.ok(latest);
       assert.equal(latest.goals.length, 1);

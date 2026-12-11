@@ -157,7 +157,7 @@ export function subscribeHubClientSnapshots(
           if (socket.readyState === WebSocket.OPEN) {
             socket.send(JSON.stringify({ type: "ping", ts: Date.now() }));
           }
-        }, 25_000);
+        }, 45_000);
       } else if (msg.type === "client.auth_error") {
         onError?.(new Error(msg.error));
         stopped = true;
@@ -202,27 +202,32 @@ export class HubDaemonAgent {
   private readonly config: HubConnectionConfig;
   private readonly fleet: FleetBridge;
   private readonly getPaseo: () => PaseoApi | null;
-  private readonly syncIntervalMs: number;
+  private readonly activeSyncIntervalMs: number;
+  private readonly idleSyncIntervalMs: number;
   private ws: WebSocket | null = null;
   private authed = false;
   private stopped = false;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
-  private syncTimer: ReturnType<typeof setInterval> | null = null;
+  private syncTimer: ReturnType<typeof setTimeout> | null = null;
   private pingTimer: ReturnType<typeof setInterval> | null = null;
   private attempt = 0;
   private serverId = "local";
   private hostLabel = "本机";
+  private lastSyncPayload = "";
+  private hasActiveSessions = false;
 
   constructor(options: {
     config: HubConnectionConfig;
     fleet: FleetBridge;
     getPaseo: () => PaseoApi | null;
     syncIntervalMs?: number;
+    idleSyncIntervalMs?: number;
   }) {
     this.config = options.config;
     this.fleet = options.fleet;
     this.getPaseo = options.getPaseo;
-    this.syncIntervalMs = options.syncIntervalMs ?? 12_000;
+    this.activeSyncIntervalMs = options.syncIntervalMs ?? 15_000;
+    this.idleSyncIntervalMs = options.idleSyncIntervalMs ?? 60_000;
   }
 
   getIdentity(): { serverId: string; hostLabel: string } {
@@ -233,23 +238,34 @@ export class HubDaemonAgent {
     return this.authed && this.ws?.readyState === WebSocket.OPEN;
   }
 
+  private scheduleNextSync(): void {
+    if (this.stopped) return;
+    if (this.syncTimer) clearTimeout(this.syncTimer);
+    const delay = this.hasActiveSessions ? this.activeSyncIntervalMs : this.idleSyncIntervalMs;
+    this.syncTimer = setTimeout(() => {
+      this.syncTimer = null;
+      void this.pushLocalSync()
+        .catch(() => undefined)
+        .finally(() => this.scheduleNextSync());
+    }, delay);
+  }
+
   start(): void {
     this.stopped = false;
     void this.connect();
-    this.syncTimer = setInterval(() => {
-      void this.pushLocalSync().catch(() => undefined);
-    }, this.syncIntervalMs);
+    this.scheduleNextSync();
   }
 
   stop(): void {
     this.stopped = true;
     this.authed = false;
+    this.lastSyncPayload = "";
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
     if (this.syncTimer) {
-      clearInterval(this.syncTimer);
+      clearTimeout(this.syncTimer);
       this.syncTimer = null;
     }
     if (this.pingTimer) {
@@ -262,6 +278,10 @@ export class HubDaemonAgent {
 
   sendEvent(event: HubHostEvent): void {
     if (!this.authed || !this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    if (event.kind === "turn_before") {
+      this.hasActiveSessions = true;
+      this.scheduleNextSync();
+    }
     const msg: HostToHubMessage = { type: "host.event", event };
     this.ws.send(JSON.stringify(msg));
   }
@@ -279,10 +299,10 @@ export class HubDaemonAgent {
     return { serverId: this.serverId, hostLabel: this.hostLabel };
   }
 
-  async pushLocalSync(paseoInput?: PaseoApi | null): Promise<void> {
-    if (!this.authed || !this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+  async pushLocalSync(paseoInput?: PaseoApi | null, force = false): Promise<boolean> {
+    if (!this.authed || !this.ws || this.ws.readyState !== WebSocket.OPEN) return false;
     const paseo = paseoInput ?? this.getPaseo();
-    if (!paseo) return;
+    if (!paseo) return false;
     const res = await this.fleet.syncAllHosts(paseo);
     const selfId = res.selfHost.serverId;
     if (selfId && selfId !== "local") {
@@ -294,12 +314,22 @@ export class HubDaemonAgent {
     const localSessions = Object.values(res.liveSessions).filter(
       (s) => s.serverId === selfId || s.serverId === "local",
     );
+    this.hasActiveSessions = localSessions.some(
+      (s) => s.status === "running" || s.status === "initializing",
+    );
+
     const msg: HostToHubMessage = {
       type: "host.sync",
       agents: localAgents,
       sessions: localSessions,
     };
-    this.ws.send(JSON.stringify(msg));
+    const serialized = JSON.stringify(msg);
+    if (!force && serialized === this.lastSyncPayload) {
+      return false;
+    }
+    this.lastSyncPayload = serialized;
+    this.ws.send(serialized);
+    return true;
   }
 
   private scheduleReconnect(): void {
@@ -354,13 +384,14 @@ export class HubDaemonAgent {
       if (msg.type === "host.auth_ok") {
         this.authed = true;
         this.attempt = 0;
+        this.lastSyncPayload = "";
         if (this.pingTimer) clearInterval(this.pingTimer);
         this.pingTimer = setInterval(() => {
           if (socket.readyState === WebSocket.OPEN) {
             socket.send(JSON.stringify({ type: "ping", ts: Date.now() }));
           }
-        }, 25_000);
-        void this.pushLocalSync().catch(() => undefined);
+        }, 45_000);
+        void this.pushLocalSync(undefined, true).catch(() => undefined);
         return;
       }
 
@@ -482,7 +513,7 @@ export class HubDaemonAgent {
           break;
         }
         case "syncNow": {
-          await this.pushLocalSync();
+          await this.pushLocalSync(undefined, true);
           reply(true, null);
           break;
         }

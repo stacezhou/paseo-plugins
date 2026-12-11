@@ -159,7 +159,7 @@ export function connectDirectIssueHub(
           if (socket.readyState === WebSocket.OPEN) {
             socket.send(JSON.stringify({ type: "ping", ts: Date.now() }));
           }
-        }, 25_000);
+        }, 45_000);
       } else if (msg.type === "client.auth_error") {
         registration.fail(new Error(msg.error));
         stopped = true;

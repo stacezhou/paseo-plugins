@@ -22,6 +22,7 @@ interface HostRecord {
   status: HostInfo["status"];
   ws: WebSocket | null;
   lastSeenAt: number;
+  lastSyncDigest: string;
   agents: HubDiscoveredAgent[];
   sessions: LiveSession[];
 }
@@ -94,6 +95,7 @@ export class HubHostRegistry {
       status: "online",
       ws,
       lastSeenAt: this.now().getTime(),
+      lastSyncDigest: "",
       agents: prev?.agents ?? [],
       sessions: prev?.sessions ?? [],
     });
@@ -112,13 +114,20 @@ export class HubHostRegistry {
     if (rec) rec.lastSeenAt = this.now().getTime();
   }
 
-  updateHostSync(serverId: string, agents: HubDiscoveredAgent[], sessions: LiveSession[]): void {
+  updateHostSync(serverId: string, agents: HubDiscoveredAgent[], sessions: LiveSession[]): boolean {
     const rec = this.hosts.get(serverId);
-    if (!rec) return;
+    if (!rec) return false;
     rec.lastSeenAt = this.now().getTime();
+    const wasOffline = rec.status !== "online";
     rec.status = "online";
+    const digest = JSON.stringify({ agents, sessions });
+    if (!wasOffline && digest === rec.lastSyncDigest) {
+      return false;
+    }
+    rec.lastSyncDigest = digest;
     rec.agents = agents;
     rec.sessions = sessions;
+    return true;
   }
 
   handleCommandResult(requestId: string, ok: boolean, result: unknown, error?: string): void {

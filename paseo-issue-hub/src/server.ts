@@ -23,7 +23,9 @@ export interface IssueHubServerOptions {
   hubLabel?: string;
   hostOfflineGraceMs?: number;
   pollIntervalMs?: number;
+  broadcastCoalesceMs?: number;
   commandTimeoutMs?: number;
+  maxWsPayloadBytes?: number;
   now?: () => Date;
 }
 
@@ -36,6 +38,8 @@ export interface IssueHubInstance {
 }
 
 const MAX_BODY_BYTES = 4 * 1024 * 1024; // 4 MiB
+const DEFAULT_HOST_WS_MAX_PAYLOAD_BYTES = 2 * 1024 * 1024; // 2 MiB
+const CLIENT_WS_MAX_PAYLOAD_BYTES = 64 * 1024; // 64 KiB (client only sends auth/ping)
 
 function sha256(value: string): Buffer {
   return createHash("sha256").update(value, "utf8").digest();
@@ -98,7 +102,6 @@ export async function createIssueHubServer(options: IssueHubServerOptions): Prom
 
   const hubId = options.hubId ?? "issue-hub";
   const hubLabel = options.hubLabel ?? "Issue Hub";
-  const startedAt = Date.now();
 
   const registry = new HubHostRegistry({
     hubId,
@@ -116,13 +119,36 @@ export async function createIssueHubServer(options: IssueHubServerOptions): Prom
   await tracker.initialize();
 
   const authedClients = new Set<WebSocket>();
-  const unsubTracker = tracker.subscribe((snapshot: TrackerSnapshot) => {
-    const msg: HubToClientMessage = { type: "client.snapshot", snapshot };
+  const broadcastCoalesceMs = options.broadcastCoalesceMs ?? 250;
+  let lastBroadcastJson = "";
+  let pendingSnapshot: TrackerSnapshot | null = null;
+  let broadcastTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const flushBroadcast = () => {
+    broadcastTimer = null;
+    const snap = pendingSnapshot;
+    pendingSnapshot = null;
+    if (!snap || authedClients.size === 0) return;
+    const msg: HubToClientMessage = { type: "client.snapshot", snapshot: snap };
     const serialized = JSON.stringify(msg);
+    if (serialized === lastBroadcastJson) return;
+    lastBroadcastJson = serialized;
     for (const ws of authedClients) {
       if (ws.readyState === 1) {
         ws.send(serialized);
       }
+    }
+  };
+
+  const unsubTracker = tracker.subscribe((snapshot: TrackerSnapshot) => {
+    if (authedClients.size === 0) return;
+    pendingSnapshot = snapshot;
+    if (broadcastCoalesceMs <= 0) {
+      flushBroadcast();
+      return;
+    }
+    if (!broadcastTimer) {
+      broadcastTimer = setTimeout(flushBroadcast, broadcastCoalesceMs);
     }
   });
 
@@ -222,16 +248,7 @@ export async function createIssueHubServer(options: IssueHubServerOptions): Prom
     const pathname = url.pathname;
 
     if (req.method === "GET" && pathname === "/health") {
-      const hosts = registry.listHosts();
-      sendJson(res, 200, {
-        ok: true,
-        service: "paseo-issue-hub",
-        hubId,
-        hostsOnline: hosts.filter((h) => h.status === "online").length,
-        hostsTotal: hosts.length,
-        issueCount: tracker.snapshot().goals.length,
-        uptimeSec: Math.floor((Date.now() - startedAt) / 1000),
-      });
+      sendJson(res, 200, { ok: true });
       return;
     }
 
@@ -272,8 +289,10 @@ export async function createIssueHubServer(options: IssueHubServerOptions): Prom
     sendJson(res, 404, { ok: false, error: "Not found" });
   });
 
-  const hostWss = new WebSocketServer({ noServer: true });
-  const clientWss = new WebSocketServer({ noServer: true });
+  const hostMaxPayload = options.maxWsPayloadBytes ?? DEFAULT_HOST_WS_MAX_PAYLOAD_BYTES;
+  const clientMaxPayload = Math.min(hostMaxPayload, CLIENT_WS_MAX_PAYLOAD_BYTES);
+  const hostWss = new WebSocketServer({ noServer: true, maxPayload: hostMaxPayload, perMessageDeflate: true });
+  const clientWss = new WebSocketServer({ noServer: true, maxPayload: clientMaxPayload, perMessageDeflate: true });
 
   httpServer.on("upgrade", (req, socket, head) => {
     const url = new URL(req.url ?? "/", "http://localhost");
@@ -293,6 +312,7 @@ export async function createIssueHubServer(options: IssueHubServerOptions): Prom
 
   // ---- /ws/host: Paseo Daemon connections ----
   hostWss.on("connection", (ws) => {
+    ws.on("error", () => undefined);
     let authedServerId: string | null = null;
     const authTimer = setTimeout(() => {
       if (!authedServerId) {
@@ -339,8 +359,10 @@ export async function createIssueHubServer(options: IssueHubServerOptions): Prom
       }
 
       if (msg.type === "host.sync") {
-        registry.updateHostSync(authedServerId, msg.agents, msg.sessions);
-        await tracker.syncFleet().catch(() => undefined);
+        const changed = registry.updateHostSync(authedServerId, msg.agents, msg.sessions);
+        if (changed) {
+          await tracker.syncFleet().catch(() => undefined);
+        }
         return;
       }
 
@@ -438,6 +460,7 @@ export async function createIssueHubServer(options: IssueHubServerOptions): Prom
 
   // ---- /ws/client: Frontend UI subscriptions ----
   clientWss.on("connection", (ws) => {
+    ws.on("error", () => undefined);
     let authed = false;
     const authTimer = setTimeout(() => {
       if (!authed) {
@@ -472,7 +495,12 @@ export async function createIssueHubServer(options: IssueHubServerOptions): Prom
         authed = true;
         authedClients.add(ws);
         sendWs(ws, { type: "client.auth_ok", hubId });
-        sendWs(ws, { type: "client.snapshot", snapshot: tracker.snapshot() });
+        const initialSerialized = JSON.stringify({
+          type: "client.snapshot",
+          snapshot: tracker.snapshot(),
+        } satisfies HubToClientMessage);
+        lastBroadcastJson = initialSerialized;
+        if (ws.readyState === 1) ws.send(initialSerialized);
       }
     });
 
@@ -499,6 +527,10 @@ export async function createIssueHubServer(options: IssueHubServerOptions): Prom
     },
     async close() {
       clearInterval(pollTimer);
+      if (broadcastTimer) {
+        clearTimeout(broadcastTimer);
+        broadcastTimer = null;
+      }
       unsubTracker();
       for (const ws of authedClients) {
         try {

@@ -177,6 +177,7 @@ export function GoalDetail({
   const [descDraft, setDescDraft] = useState(goal.description);
   const [titleDirty, setTitleDirty] = useState(false);
   const [descDirty, setDescDirty] = useState(false);
+  const [editingTitle, setEditingTitle] = useState(false);
   const [editingDesc, setEditingDesc] = useState(false);
   const [localPropsOpen, setLocalPropsOpen] = useState(false);
 
@@ -199,6 +200,7 @@ export function GoalDetail({
     setDescDraft(goal.description);
     setTitleDirty(false);
     setDescDirty(false);
+    setEditingTitle(false);
     setEditingDesc(false);
     setCustomDue(formatDeadlineInput(goal.dueAt));
     setActivePanel("none");
@@ -224,6 +226,7 @@ export function GoalDetail({
 
   const togglePanel = (p: PanelKind) => {
     if (p === "due" && activePanel !== "due") setCustomDue(formatDeadlineInput(goal.dueAt));
+    if (p === "dispatch" && activePanel !== "dispatch") void onRefreshSessions?.();
     setActivePanel((prev) => (prev === p ? "none" : p));
   };
 
@@ -281,9 +284,11 @@ export function GoalDetail({
     if (!next) {
       setTitleDraft(goal.title);
       setTitleDirty(false);
+      setEditingTitle(false);
       return;
     }
     setTitleDirty(false);
+    setEditingTitle(false);
     if (next !== goal.title) {
       await onPatchGoal({ id: goal.id, title: next });
     }
@@ -385,233 +390,399 @@ export function GoalDetail({
   const backHandler = onBack ?? onCloseMobile;
   const effectiveShowProps = onToggleProps ? showProps : compact ? localPropsOpen : showProps;
   const togglePropsVisibility = onToggleProps ?? (compact ? () => setLocalPropsOpen((v) => !v) : undefined);
-  const hasInlinePropPanelOpen =
+  const isCompactQuickPanel =
     activePanel === "status" ||
     activePanel === "priority" ||
     activePanel === "due" ||
-    activePanel === "labels" ||
-    activePanel === "dispatch" ||
-    activePanel === "session" ||
-    activePanel === "parent" ||
-    activePanel === "dep" ||
-    activePanel === "recovery";
-  const showCompactPropsCard = compact && (effectiveShowProps || hasInlinePropPanelOpen);
+    activePanel === "dispatch";
+  const showCompactPropsCard = compact && effectiveShowProps;
+  const showCompactQuickPicker = compact && !effectiveShowProps && isCompactQuickPanel;
   const handleToggleMobileProps = () => {
     if (showCompactPropsCard) {
-      if (effectiveShowProps && togglePropsVisibility) togglePropsVisibility();
-      if (hasInlinePropPanelOpen) setActivePanel("none");
+      togglePropsVisibility?.();
+      setActivePanel("none");
       return;
     }
+    setActivePanel("none");
     togglePropsVisibility?.();
   };
 
   const priority = ISSUE_PRIORITIES.find((item) => item.value === goal.priority) ?? ISSUE_PRIORITIES[0];
 
+  const renderStatusPicker = () => (
+    <View style={{ padding: 6, borderRadius: 8, backgroundColor: palette.surface, borderWidth: hairline(), borderColor: palette.borderStrong, gap: 3 }}>
+      {STATUS_ORDER.map((st) => {
+        const selected = goal.status === st;
+        return (
+          <Pressable
+            key={st}
+            disabled={busy}
+            onPress={async () => {
+              await onPatchGoal({ id: goal.id, status: st });
+              setActivePanel("none");
+            }}
+            style={{
+              minHeight: compact ? 36 : 28,
+              paddingHorizontal: 8,
+              borderRadius: 5,
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "space-between",
+              backgroundColor: selected ? palette.active : "transparent",
+            }}
+          >
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+              <StatusRing status={st} size={14} colors={colors} />
+              <Text style={{ fontSize: 12.5, fontWeight: selected ? "600" : "400", color: colors.foreground }}>
+                {STATUS_META[st].label}
+              </Text>
+            </View>
+            {selected ? <Text style={{ fontSize: 12, color: colors.accent }}>✓</Text> : null}
+          </Pressable>
+        );
+      })}
+    </View>
+  );
+
+  const renderPriorityPicker = () => (
+    <View style={{ padding: 6, borderRadius: 8, backgroundColor: palette.surface, borderWidth: hairline(), borderColor: palette.borderStrong, gap: 3 }}>
+      {ISSUE_PRIORITIES.map((item) => (
+        <Pressable
+          key={item.value}
+          accessibilityRole="button"
+          accessibilityLabel={`优先级：${item.label}`}
+          accessibilityState={{ selected: goal.priority === item.value }}
+          disabled={busy || Boolean(goal.archivedAt)}
+          onPress={async () => {
+            try {
+              const result = await onPatchGoal({ id: goal.id, priority: item.value });
+              if (result !== false) setActivePanel("none");
+            } catch (err) {
+              toast.error(err instanceof Error ? err.message : "设置优先级失败");
+            }
+          }}
+          style={{ minHeight: compact ? 36 : 30, paddingHorizontal: 8, borderRadius: 5, flexDirection: "row", alignItems: "center", gap: 8, backgroundColor: goal.priority === item.value ? palette.active : "transparent" }}
+        >
+          <Icon icon={item.icon} size={14} color={colors.foregroundMuted} />
+          <Text style={{ flex: 1, fontSize: 12.5, color: colors.foreground }}>{item.label}</Text>
+          {goal.priority === item.value ? <Icon name="Check" size={12} color={colors.accent} /> : null}
+        </Pressable>
+      ))}
+    </View>
+  );
+
+  const renderDuePicker = () => (
+    <View style={{ padding: 10, borderRadius: 8, backgroundColor: palette.elevated, borderWidth: hairline(), borderColor: palette.borderStrong, gap: 8 }}>
+      <Text style={{ fontSize: 11, fontWeight: "600", color: colors.foregroundMuted }}>
+        截止时间（{deadlineTimezoneLabel()}）
+      </Text>
+      <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 5 }}>
+        {presets.map((p) => (
+          <ActionBtn
+            key={p.label}
+            label={p.label}
+            size="xs"
+            disabled={busy}
+            variant={goal.dueAt === p.value ? "primary" : "default"}
+            colors={colors}
+            palette={palette}
+            onPress={async () => {
+              if (await onPatchGoal({ id: goal.id, dueAt: p.value }) !== false) {
+                setCustomDue(formatDeadlineInput(p.value));
+                setActivePanel("none");
+              }
+            }}
+          />
+        ))}
+        {goal.dueAt ? (
+          <ActionBtn
+            label="清除"
+            size="xs"
+            variant="ghost"
+            disabled={busy}
+            colors={colors}
+            palette={palette}
+            onPress={async () => {
+              if (await onPatchGoal({ id: goal.id, dueAt: null }) !== false) {
+                setCustomDue("");
+                setActivePanel("none");
+              }
+            }}
+          />
+        ) : null}
+      </View>
+      <View style={{ flexDirection: "row", gap: 6 }}>
+        <TextInput
+          value={customDue}
+          onChangeText={setCustomDue}
+          placeholder="YYYY-MM-DD HH:mm"
+          accessibilityLabel="目标截止时间"
+          placeholderTextColor={colors.foregroundMuted}
+          style={{
+            flex: 1,
+            fontSize: 11.5,
+            fontFamily: MONO_FONT,
+            color: colors.foreground,
+            backgroundColor: palette.subtle,
+            borderWidth: hairline(),
+            borderColor: palette.borderStrong,
+            borderRadius: 6,
+            paddingVertical: compact ? 7 : 4,
+            paddingHorizontal: 7,
+          }}
+        />
+        <ActionBtn
+          label="应用"
+          size="xs"
+          variant="primary"
+          disabled={busy}
+          colors={colors}
+          palette={palette}
+          onPress={async () => {
+            try {
+              const dueAt = customDue === formatDeadlineInput(goal.dueAt) ? goal.dueAt : parseDeadlineInput(customDue);
+              if (await onPatchGoal({ id: goal.id, dueAt }) !== false) setActivePanel("none");
+            } catch (error) {
+              toast.error(error instanceof Error ? error.message : String(error));
+            }
+          }}
+        />
+      </View>
+    </View>
+  );
+
+  const renderDispatchPicker = () => (
+    <View style={{ padding: 9, borderRadius: 8, backgroundColor: palette.surface, borderWidth: hairline(), borderColor: palette.borderStrong, gap: 6 }}>
+      <Text style={{ fontSize: 11, fontWeight: "600", color: colors.foregroundMuted }}>派发新会话</Text>
+      {onlineHosts.length > 0 ? onlineHosts.map((h) => (
+        <Pressable
+          key={h.serverId}
+          disabled={busy}
+          onPress={async () => {
+            setActivePanel("none");
+            await onDispatchSession(goal.id, h.serverId);
+          }}
+          style={{
+            minHeight: compact ? 34 : 28,
+            paddingHorizontal: 8,
+            borderRadius: 5,
+            flexDirection: "row",
+            alignItems: "center",
+            justifyContent: "space-between",
+            backgroundColor: palette.canvas,
+          }}
+        >
+          <Text style={{ fontSize: 12, color: colors.foreground }}>@{h.label}{h.self ? "（本机）" : ""}</Text>
+          <Text style={{ fontSize: 11, color: colors.accent }}>新开</Text>
+        </Pressable>
+      )) : (
+        <ActionBtn
+          label="立即派发新会话"
+          size="xs"
+          variant="primary"
+          disabled={busy}
+          colors={colors}
+          palette={palette}
+          onPress={async () => {
+            setActivePanel("none");
+            await onDispatchSession(goal.id);
+          }}
+        />
+      )}
+
+      <View style={{ height: hairline(), backgroundColor: palette.border, marginVertical: 2 }} />
+      <Text style={{ fontSize: 11, fontWeight: "600", color: colors.foregroundMuted }}>绑定已有会话</Text>
+      <TextInput
+        value={sessionSearch}
+        onChangeText={setSessionSearch}
+        placeholder="搜索标题、分支、主机或最新消息…"
+        placeholderTextColor={palette.textMuted}
+        style={[
+          {
+            height: compact ? 34 : 28,
+            fontSize: 12,
+            color: colors.foreground,
+            backgroundColor: palette.subtle,
+            borderWidth: hairline(),
+            borderColor: palette.borderStrong,
+            borderRadius: 5,
+            paddingHorizontal: 8,
+          },
+          borderlessInputStyle(),
+        ]}
+      />
+      {availableSessions.length === 0 ? (
+        <Text style={{ fontSize: 11.5, color: colors.foregroundMuted, paddingVertical: 2 }}>暂无可绑定的会话</Text>
+      ) : availableSessions.slice(0, 8).map((s) => {
+        const vis = sessionVisual(s, colors);
+        return (
+          <Pressable
+            key={s.key}
+            disabled={busy}
+            accessibilityRole="button"
+            accessibilityLabel={`绑定会话 ${s.title}`}
+            onPress={async () => {
+              await onBindSession({
+                goalId: goal.id,
+                serverId: s.serverId,
+                hostLabel: s.hostLabel,
+                agentId: s.agentId,
+                workspaceId: s.workspaceId,
+                workspaceName: s.workspaceName,
+                title: s.title,
+                provider: s.provider,
+              });
+              setActivePanel("none");
+            }}
+            style={({ pressed }) => ({
+              paddingVertical: compact ? 8 : 6,
+              paddingHorizontal: 7,
+              borderRadius: 6,
+              backgroundColor: pressed ? palette.hover : "transparent",
+              gap: 3,
+            })}
+          >
+            {/* Row 1: Session Title (primary) + Bind CTA */}
+            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+              <Text
+                numberOfLines={1}
+                style={{ flex: 1, minWidth: 0, fontSize: 12.5, fontWeight: "500", color: colors.foreground }}
+              >
+                {s.title}
+              </Text>
+              <Text style={{ fontSize: 11, fontWeight: "500", color: colors.accent, flexShrink: 0 }}>绑定</Text>
+            </View>
+
+            {/* Row 2: Branch -> Host -> Status */}
+            <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
+              {s.branch ? (
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 3, maxWidth: "60%" }}>
+                  <Icon name="GitBranch" size={10.5} color={colors.foregroundMuted} />
+                  <Text
+                    numberOfLines={1}
+                    style={{ fontSize: 11, fontFamily: MONO_FONT, color: colors.foregroundMuted, flexShrink: 1 }}
+                  >
+                    {s.branch}
+                  </Text>
+                </View>
+              ) : null}
+              <Text numberOfLines={1} style={{ fontSize: 11, color: colors.foregroundMuted }}>
+                @{s.hostLabel}
+              </Text>
+              <Text numberOfLines={1} style={{ fontSize: 10.5, color: vis.color }}>
+                · {vis.label}
+              </Text>
+            </View>
+
+            {/* Row 3: Latest User Message */}
+            {s.lastUserMessage ? (
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+                <Icon name="MessageSquare" size={10} color={palette.textMuted} />
+                <Text
+                  numberOfLines={1}
+                  style={{ flex: 1, minWidth: 0, fontSize: 11, color: palette.textMuted }}
+                >
+                  {s.lastUserMessage}
+                </Text>
+              </View>
+            ) : null}
+          </Pressable>
+        );
+      })}
+    </View>
+  );
+
   const renderSidebar = () => (
-    <View style={{ gap: 20 }}>
+    <View style={{ gap: 16 }}>
       {/* Properties */}
-      <View style={{ gap: 6 }}>
-        <Text style={{ fontSize: 12, fontWeight: "500", color: colors.foregroundMuted, marginBottom: 2 }}>Properties</Text>
+      <View style={{ gap: 4 }}>
+        <Text style={{ fontSize: 11.5, fontWeight: "600", color: colors.foregroundMuted, marginBottom: 4 }}>属性</Text>
         <Pressable
           disabled={busy || Boolean(goal.archivedAt)}
           onPress={() => togglePanel("status")}
           style={({ pressed }) => ({
-            minHeight: compact ? 36 : 30,
-            paddingHorizontal: compact ? 10 : 8,
+            minHeight: compact ? 38 : 30,
+            paddingHorizontal: compact ? 8 : 8,
             marginHorizontal: compact ? 0 : -8,
             borderRadius: 6,
             flexDirection: "row",
             alignItems: "center",
-            gap: 9,
+            gap: 8,
             backgroundColor: activePanel === "status" ? palette.elevated : pressed ? palette.hover : "transparent",
           })}
         >
-          <StatusRing status={goal.status} size={14} colors={colors} />
-          <Text style={{ fontSize: 13, color: colors.foreground }}>{STATUS_META[goal.status].label}</Text>
+          <Text style={{ width: 52, fontSize: 12, color: colors.foregroundMuted }}>状态</Text>
+          <View style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 7 }}>
+            <StatusRing status={goal.status} size={14} colors={colors} />
+            <Text style={{ fontSize: 13, color: colors.foreground }}>{STATUS_META[goal.status].label}</Text>
+          </View>
         </Pressable>
 
-        {activePanel === "status" ? (
-          <View style={{ padding: 6, borderRadius: 8, backgroundColor: palette.surface, borderWidth: hairline(), borderColor: palette.borderStrong, gap: 3 }}>
-            {STATUS_ORDER.map((st) => {
-              const selected = goal.status === st;
-              return (
-                <Pressable
-                  key={st}
-                  disabled={busy}
-                  onPress={async () => {
-                    await onPatchGoal({ id: goal.id, status: st });
-                    setActivePanel("none");
-                  }}
-                  style={{
-                    minHeight: compact ? 32 : 28,
-                    paddingHorizontal: 8,
-                    borderRadius: 5,
-                    flexDirection: "row",
-                    alignItems: "center",
-                    justifyContent: "space-between",
-                    backgroundColor: selected ? palette.active : "transparent",
-                  }}
-                >
-                  <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-                    <StatusRing status={st} size={14} colors={colors} />
-                    <Text style={{ fontSize: 12.5, fontWeight: selected ? "600" : "400", color: colors.foreground }}>
-                      {STATUS_META[st].label}
-                    </Text>
-                  </View>
-                  {selected ? <Text style={{ fontSize: 12, color: colors.accent }}>✓</Text> : null}
-                </Pressable>
-              );
-            })}
-          </View>
-        ) : null}
+        {activePanel === "status" ? renderStatusPicker() : null}
 
         <Pressable
           accessibilityRole="button"
           accessibilityLabel="设置优先级"
           disabled={busy || Boolean(goal.archivedAt)}
           onPress={() => togglePanel("priority")}
-          style={({ pressed }) => ({ minHeight: compact ? 36 : 30, paddingHorizontal: compact ? 10 : 8, marginHorizontal: compact ? 0 : -8, borderRadius: 6, flexDirection: "row", alignItems: "center", gap: 9, backgroundColor: activePanel === "priority" ? palette.elevated : pressed ? palette.hover : "transparent" })}
+          style={({ pressed }) => ({
+            minHeight: compact ? 38 : 30,
+            paddingHorizontal: compact ? 8 : 8,
+            marginHorizontal: compact ? 0 : -8,
+            borderRadius: 6,
+            flexDirection: "row",
+            alignItems: "center",
+            gap: 8,
+            backgroundColor: activePanel === "priority" ? palette.elevated : pressed ? palette.hover : "transparent",
+          })}
         >
-          <Icon icon={priority.icon} size={14} color={colors.foregroundMuted} />
-          <Text style={{ fontSize: 13, color: colors.foreground }}>优先级 · {priority.label}</Text>
-        </Pressable>
-        {activePanel === "priority" ? (
-          <View style={{ padding: 6, borderRadius: 8, backgroundColor: palette.surface, borderWidth: hairline(), borderColor: palette.borderStrong, gap: 3 }}>
-            {ISSUE_PRIORITIES.map((item) => (
-              <Pressable
-                key={item.value}
-                accessibilityRole="button"
-                accessibilityLabel={`优先级：${item.label}`}
-                accessibilityState={{ selected: goal.priority === item.value }}
-                disabled={busy || Boolean(goal.archivedAt)}
-                onPress={async () => {
-                  try {
-                    const result = await onPatchGoal({ id: goal.id, priority: item.value });
-                    if (result !== false) setActivePanel("none");
-                  } catch (err) {
-                    toast.error(err instanceof Error ? err.message : "设置优先级失败");
-                  }
-                }}
-                style={{ minHeight: compact ? 36 : 30, paddingHorizontal: 8, borderRadius: 5, flexDirection: "row", alignItems: "center", gap: 8, backgroundColor: goal.priority === item.value ? palette.active : "transparent" }}
-              >
-                <Icon icon={item.icon} size={14} color={colors.foregroundMuted} />
-                <Text style={{ flex: 1, fontSize: 12.5, color: colors.foreground }}>{item.label}</Text>
-                {goal.priority === item.value ? <Icon name="Check" size={12} color={colors.accent} /> : null}
-              </Pressable>
-            ))}
+          <Text style={{ width: 52, fontSize: 12, color: colors.foregroundMuted }}>优先级</Text>
+          <View style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 7 }}>
+            <Icon icon={priority.icon} size={14} color={colors.foregroundMuted} />
+            <Text style={{ fontSize: 13, color: colors.foreground }}>{priority.label}</Text>
           </View>
-        ) : null}
+        </Pressable>
+        {activePanel === "priority" ? renderPriorityPicker() : null}
 
         <Pressable
           disabled={busy || Boolean(goal.archivedAt)}
           onPress={() => togglePanel("due")}
           style={({ pressed }) => ({
-            minHeight: compact ? 36 : 30,
-            paddingHorizontal: compact ? 10 : 8,
+            minHeight: compact ? 38 : 30,
+            paddingHorizontal: compact ? 8 : 8,
             marginHorizontal: compact ? 0 : -8,
             borderRadius: 6,
             flexDirection: "row",
             alignItems: "center",
-            gap: 9,
+            gap: 8,
             backgroundColor: activePanel === "due" ? palette.elevated : pressed ? palette.hover : "transparent",
           })}
         >
-          <Icon name="Calendar" size={13} color={colors.foregroundMuted} />
-          <Text
-            style={{
-              fontSize: 13,
-              fontWeight: info?.overdue ? "600" : "400",
-              color: info?.overdue ? colors.statusDanger : goal.dueAt ? colors.foreground : colors.foregroundMuted,
-            }}
-          >
-            {goal.dueAt ? (info?.dueLabel || formatDeadlineAt(goal.dueAt)) : "Set due date"}
-          </Text>
+          <Text style={{ width: 52, fontSize: 12, color: colors.foregroundMuted }}>截止</Text>
+          <View style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 7 }}>
+            <Icon name="Calendar" size={13} color={info?.overdue ? colors.statusDanger : colors.foregroundMuted} />
+            <Text
+              numberOfLines={1}
+              style={{
+                flexShrink: 1,
+                fontSize: 13,
+                fontWeight: info?.overdue ? "600" : "400",
+                color: info?.overdue ? colors.statusDanger : goal.dueAt ? colors.foreground : colors.foregroundMuted,
+              }}
+            >
+              {goal.dueAt ? (info?.dueLabel || formatDeadlineAt(goal.dueAt)) : "设置截止时间"}
+            </Text>
+          </View>
         </Pressable>
 
-        {activePanel === "due" ? (
-          <View style={{ padding: 10, borderRadius: 8, backgroundColor: palette.elevated, borderWidth: hairline(), borderColor: palette.borderStrong, gap: 8 }}>
-            <Text style={{ fontSize: 11, fontWeight: "600", color: colors.foregroundMuted }}>
-              截止时间（{deadlineTimezoneLabel()}）
-            </Text>
-            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 5 }}>
-              {presets.map((p) => (
-                <ActionBtn
-                  key={p.label}
-                  label={p.label}
-                  size="xs"
-                  disabled={busy}
-                  variant={goal.dueAt === p.value ? "primary" : "default"}
-                  colors={colors}
-                  palette={palette}
-                  onPress={async () => {
-                    if (await onPatchGoal({ id: goal.id, dueAt: p.value }) !== false) {
-                      setCustomDue(formatDeadlineInput(p.value));
-                      setActivePanel("none");
-                    }
-                  }}
-                />
-              ))}
-              {goal.dueAt ? (
-                <ActionBtn
-                  label="清除"
-                  size="xs"
-                  variant="ghost"
-                  disabled={busy}
-                  colors={colors}
-                  palette={palette}
-                  onPress={async () => {
-                    if (await onPatchGoal({ id: goal.id, dueAt: null }) !== false) {
-                      setCustomDue("");
-                      setActivePanel("none");
-                    }
-                  }}
-                />
-              ) : null}
-            </View>
-            <View style={{ flexDirection: "row", gap: 6 }}>
-              <TextInput
-                value={customDue}
-                onChangeText={setCustomDue}
-                placeholder="YYYY-MM-DD HH:mm"
-                accessibilityLabel="目标截止时间"
-                placeholderTextColor={colors.foregroundMuted}
-                style={{
-                  flex: 1,
-                  fontSize: 11.5,
-                  fontFamily: MONO_FONT,
-                  color: colors.foreground,
-                  backgroundColor: palette.subtle,
-                  borderWidth: hairline(),
-                  borderColor: palette.borderStrong,
-                  borderRadius: 6,
-                  paddingVertical: 4,
-                  paddingHorizontal: 7,
-                }}
-              />
-              <ActionBtn
-                label="应用"
-                size="xs"
-                variant="primary"
-                disabled={busy}
-                colors={colors}
-                palette={palette}
-                onPress={async () => {
-                  try {
-                    const dueAt = customDue === formatDeadlineInput(goal.dueAt) ? goal.dueAt : parseDeadlineInput(customDue);
-                    if (await onPatchGoal({ id: goal.id, dueAt }) !== false) setActivePanel("none");
-                  } catch (error) {
-                    toast.error(error instanceof Error ? error.message : String(error));
-                  }
-                }}
-              />
-            </View>
-          </View>
-        ) : null}
+        {activePanel === "due" ? renderDuePicker() : null}
       </View>
+
+      <View style={{ height: hairline(), backgroundColor: palette.border }} />
 
       {/* Labels */}
       <View style={{ gap: 6 }}>
-        <Text style={{ fontSize: 12, fontWeight: "500", color: colors.foregroundMuted, marginBottom: 2 }}>Labels</Text>
+        <Text style={{ fontSize: 11.5, fontWeight: "600", color: colors.foregroundMuted, marginBottom: 2 }}>标签</Text>
         {(goal.labels ?? []).length > 0 ? (
           <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
             {(goal.labels ?? []).map((label) => (
@@ -622,8 +793,8 @@ export function GoalDetail({
                 disabled={busy || Boolean(goal.archivedAt)}
                 onPress={() => void toggleLabel(label)}
                 style={{
-                  height: 22,
-                  paddingHorizontal: 8,
+                  minHeight: compact ? 28 : 22,
+                  paddingHorizontal: compact ? 10 : 8,
                   borderRadius: 999,
                   backgroundColor: palette.surface,
                   borderWidth: hairline(),
@@ -634,8 +805,8 @@ export function GoalDetail({
                 }}
               >
                 <LiveDot color={labelDotColor(label, colors)} size={6} />
-                <Text style={{ fontSize: 11.5, color: colors.foreground }}>{label}</Text>
-                {!goal.archivedAt ? <Text style={{ fontSize: 11, color: colors.foregroundMuted }}>×</Text> : null}
+                <Text style={{ fontSize: compact ? 12 : 11.5, color: colors.foreground }}>{label}</Text>
+                {!goal.archivedAt ? <Text style={{ fontSize: compact ? 12 : 11, color: colors.foregroundMuted }}>×</Text> : null}
               </Pressable>
             ))}
           </View>
@@ -648,18 +819,18 @@ export function GoalDetail({
             disabled={busy}
             onPress={() => togglePanel("labels")}
             style={({ pressed }) => ({
-              minHeight: compact ? 36 : 30,
-              paddingHorizontal: compact ? 10 : 8,
+              minHeight: compact ? 38 : 30,
+              paddingHorizontal: compact ? 8 : 8,
               marginHorizontal: compact ? 0 : -8,
               borderRadius: 6,
               flexDirection: "row",
               alignItems: "center",
-              gap: 9,
+              gap: 8,
               backgroundColor: activePanel === "labels" ? palette.elevated : pressed ? palette.hover : "transparent",
             })}
           >
             <Icon name="Tag" size={13} color={colors.foregroundMuted} />
-            <Text style={{ fontSize: 13, color: colors.foregroundMuted }}>Add label</Text>
+            <Text style={{ fontSize: 13, color: colors.foregroundMuted }}>添加标签</Text>
           </Pressable>
         ) : null}
 
@@ -675,7 +846,7 @@ export function GoalDetail({
                 placeholderTextColor={colors.foregroundMuted}
                 style={{
                   flex: 1,
-                  height: 28,
+                  height: compact ? 34 : 28,
                   fontSize: 12,
                   color: colors.foreground,
                   backgroundColor: palette.subtle,
@@ -697,7 +868,7 @@ export function GoalDetail({
                   disabled={busy}
                   onPress={() => void toggleLabel(label)}
                   style={{
-                    height: compact ? 31 : 27,
+                    minHeight: compact ? 34 : 27,
                     paddingHorizontal: 8,
                     borderRadius: 5,
                     flexDirection: "row",
@@ -718,10 +889,12 @@ export function GoalDetail({
         ) : null}
       </View>
 
+      <View style={{ height: hairline(), backgroundColor: palette.border }} />
+
       {/* Sessions */}
       <View style={{ gap: 6 }}>
-        <Text style={{ fontSize: 12, fontWeight: "500", color: colors.foregroundMuted, marginBottom: 2 }}>
-          Sessions{resolvedSessions.length > 0 ? ` · ${resolvedSessions.length} 已绑定` : ""}
+        <Text style={{ fontSize: 11.5, fontWeight: "600", color: colors.foregroundMuted, marginBottom: 2 }}>
+          会话{resolvedSessions.length > 0 ? ` · ${resolvedSessions.length} 已绑定` : ""}
         </Text>
         {resolvedSessions.map((item) => {
           const s = item.bound;
@@ -782,11 +955,11 @@ export function GoalDetail({
                     <Pressable
                       accessibilityRole="button"
                       accessibilityLabel={`解绑会话 ${item.title}`}
-                      hitSlop={4}
+                      hitSlop={compact ? 8 : 4}
                       onPress={() => void onUnbindSession(goal.id, s.agentId, s.serverId)}
-                      style={{ width: 18, height: 18, alignItems: "center", justifyContent: "center" }}
+                      style={{ width: compact ? 28 : 18, height: compact ? 28 : 18, alignItems: "center", justifyContent: "center" }}
                     >
-                      <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>×</Text>
+                      <Text style={{ fontSize: compact ? 15 : 12, color: colors.foregroundMuted }}>×</Text>
                     </Pressable>
                   ) : null}
                 </View>
@@ -817,203 +990,70 @@ export function GoalDetail({
         {!goal.archivedAt ? (
           <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
             <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="绑定或派发会话"
               disabled={busy}
               onPress={() => {
                 if (activePanel === "dispatch" || activePanel === "session") {
                   setActivePanel("none");
                 } else {
-                  setActivePanel("dispatch");
-                  void onRefreshSessions?.();
+                  togglePanel("dispatch");
                 }
               }}
               style={({ pressed }) => ({
                 flex: 1,
-                minHeight: compact ? 36 : 30,
-                paddingHorizontal: compact ? 10 : 8,
+                minHeight: compact ? 38 : 30,
+                paddingHorizontal: compact ? 8 : 8,
                 marginHorizontal: compact ? 0 : -8,
                 borderRadius: 6,
                 flexDirection: "row",
                 alignItems: "center",
-                gap: 9,
+                gap: 8,
                 backgroundColor: activePanel === "dispatch" || activePanel === "session" ? palette.elevated : pressed ? palette.hover : "transparent",
               })}
             >
               <Icon name="Terminal" size={13} color={colors.foregroundMuted} />
               <Text style={{ fontSize: 13, color: colors.foregroundMuted }}>
-                {resolvedSessions.length > 0 ? "派发新会话 / 绑定" : "Assign session"}
+                {resolvedSessions.length > 0 ? "派发新会话 / 绑定" : "绑定 / 派发会话"}
               </Text>
             </Pressable>
           </View>
         ) : null}
 
-        {activePanel === "dispatch" && !goal.archivedAt ? (
-          <View style={{ padding: 9, borderRadius: 8, backgroundColor: palette.surface, borderWidth: hairline(), borderColor: palette.borderStrong, gap: 6 }}>
-            <Text style={{ fontSize: 11, fontWeight: "600", color: colors.foregroundMuted }}>派发新会话</Text>
-            {onlineHosts.length > 0 ? onlineHosts.map((h) => (
-              <Pressable
-                key={h.serverId}
-                disabled={busy}
-                onPress={async () => {
-                  setActivePanel("none");
-                  await onDispatchSession(goal.id, h.serverId);
-                }}
-                style={{
-                  height: 28,
-                  paddingHorizontal: 8,
-                  borderRadius: 5,
-                  flexDirection: "row",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  backgroundColor: palette.canvas,
-                }}
-              >
-                <Text style={{ fontSize: 12, color: colors.foreground }}>@{h.label}{h.self ? "（本机）" : ""}</Text>
-                <Text style={{ fontSize: 11, color: colors.accent }}>新开</Text>
-              </Pressable>
-            )) : (
-              <ActionBtn
-                label="立即派发新会话"
-                size="xs"
-                variant="primary"
-                disabled={busy}
-                colors={colors}
-                palette={palette}
-                onPress={async () => {
-                  setActivePanel("none");
-                  await onDispatchSession(goal.id);
-                }}
-              />
-            )}
-
-            <View style={{ height: hairline(), backgroundColor: palette.border, marginVertical: 2 }} />
-            <Text style={{ fontSize: 11, fontWeight: "600", color: colors.foregroundMuted }}>绑定已有会话</Text>
-            <TextInput
-              value={sessionSearch}
-              onChangeText={setSessionSearch}
-              placeholder="搜索标题、分支、主机或最新消息…"
-              placeholderTextColor={palette.textMuted}
-              style={[
-                {
-                  height: 28,
-                  fontSize: 12,
-                  color: colors.foreground,
-                  backgroundColor: palette.subtle,
-                  borderWidth: hairline(),
-                  borderColor: palette.borderStrong,
-                  borderRadius: 5,
-                  paddingHorizontal: 8,
-                },
-                borderlessInputStyle(),
-              ]}
-            />
-            {availableSessions.length === 0 ? (
-              <Text style={{ fontSize: 11.5, color: colors.foregroundMuted, paddingVertical: 2 }}>暂无可绑定的会话</Text>
-            ) : availableSessions.slice(0, 8).map((s) => {
-              const vis = sessionVisual(s, colors);
-              return (
-                <Pressable
-                  key={s.key}
-                  disabled={busy}
-                  accessibilityRole="button"
-                  accessibilityLabel={`绑定会话 ${s.title}`}
-                  onPress={async () => {
-                    await onBindSession({
-                      goalId: goal.id,
-                      serverId: s.serverId,
-                      hostLabel: s.hostLabel,
-                      agentId: s.agentId,
-                      workspaceId: s.workspaceId,
-                      workspaceName: s.workspaceName,
-                      title: s.title,
-                      provider: s.provider,
-                    });
-                    setActivePanel("none");
-                  }}
-                  style={({ pressed }) => ({
-                    paddingVertical: 6,
-                    paddingHorizontal: 7,
-                    borderRadius: 6,
-                    backgroundColor: pressed ? palette.hover : "transparent",
-                    gap: 3,
-                  })}
-                >
-                  {/* Row 1: Session Title (primary) + Bind CTA */}
-                  <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                    <Text
-                      numberOfLines={1}
-                      style={{ flex: 1, minWidth: 0, fontSize: 12.5, fontWeight: "500", color: colors.foreground }}
-                    >
-                      {s.title}
-                    </Text>
-                    <Text style={{ fontSize: 11, fontWeight: "500", color: colors.accent, flexShrink: 0 }}>绑定</Text>
-                  </View>
-
-                  {/* Row 2: Branch -> Host -> Status */}
-                  <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
-                    {s.branch ? (
-                      <View style={{ flexDirection: "row", alignItems: "center", gap: 3, maxWidth: "60%" }}>
-                        <Icon name="GitBranch" size={10.5} color={colors.foregroundMuted} />
-                        <Text
-                          numberOfLines={1}
-                          style={{ fontSize: 11, fontFamily: MONO_FONT, color: colors.foregroundMuted, flexShrink: 1 }}
-                        >
-                          {s.branch}
-                        </Text>
-                      </View>
-                    ) : null}
-                    <Text numberOfLines={1} style={{ fontSize: 11, color: colors.foregroundMuted }}>
-                      @{s.hostLabel}
-                    </Text>
-                    <Text numberOfLines={1} style={{ fontSize: 10.5, color: vis.color }}>
-                      · {vis.label}
-                    </Text>
-                  </View>
-
-                  {/* Row 3: Latest User Message */}
-                  {s.lastUserMessage ? (
-                    <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
-                      <Icon name="MessageSquare" size={10} color={palette.textMuted} />
-                      <Text
-                        numberOfLines={1}
-                        style={{ flex: 1, minWidth: 0, fontSize: 11, color: palette.textMuted }}
-                      >
-                        {s.lastUserMessage}
-                      </Text>
-                    </View>
-                  ) : null}
-                </Pressable>
-              );
-            })}
-          </View>
-        ) : null}
+        {activePanel === "dispatch" && !goal.archivedAt ? renderDispatchPicker() : null}
       </View>
 
       {/* Background Job (shown only when registered) */}
       {goal.tasks.length > 0 ? (
-        <View style={{ gap: 6 }}>
-          <Text style={{ fontSize: 12, fontWeight: "500", color: colors.foregroundMuted }}>Background Job</Text>
-          <ComputationTasks
-            goal={goal}
-            liveSessions={liveSessions}
-            nowMs={nowMs}
-            busy={busy}
-            colors={colors}
-            palette={palette}
-            onSetAutoNudge={(enabled) => void onPatchGoal({ id: goal.id, taskAutoNudge: enabled })}
-            onRemove={(id) => void onPatchGoal({ id: goal.id, removeTaskId: id })}
-            onFollowup={(sid, aid, prompt) => void onResumeSession(goal.id, sid, aid, prompt)}
-          />
-        </View>
+        <>
+          <View style={{ height: hairline(), backgroundColor: palette.border }} />
+          <View style={{ gap: 6 }}>
+            <Text style={{ fontSize: 11.5, fontWeight: "600", color: colors.foregroundMuted }}>后台任务</Text>
+            <ComputationTasks
+              goal={goal}
+              liveSessions={liveSessions}
+              nowMs={nowMs}
+              busy={busy}
+              colors={colors}
+              palette={palette}
+              onSetAutoNudge={(enabled) => void onPatchGoal({ id: goal.id, taskAutoNudge: enabled })}
+              onRemove={(id) => void onPatchGoal({ id: goal.id, removeTaskId: id })}
+              onFollowup={(sid, aid, prompt) => void onResumeSession(goal.id, sid, aid, prompt)}
+            />
+          </View>
+        </>
       ) : null}
+
+      <View style={{ height: hairline(), backgroundColor: palette.border }} />
 
       {/* More collapsible: KRs, Dependencies, Hierarchy, Recovery */}
       <View style={{ gap: 8 }}>
         <Pressable
           onPress={() => setMoreExpanded((v) => !v)}
-          style={{ flexDirection: "row", alignItems: "center", gap: 5 }}
+          style={{ minHeight: compact ? 32 : undefined, flexDirection: "row", alignItems: "center", gap: 5 }}
         >
           <Icon name={moreExpanded ? "ChevronDown" : "ChevronRight"} size={12} color={colors.foregroundMuted} />
-          <Text style={{ fontSize: 12, fontWeight: "500", color: colors.foregroundMuted }}>更多 · 验收项与策略</Text>
+          <Text style={{ fontSize: 11.5, fontWeight: "600", color: colors.foregroundMuted }}>更多 · 验收项与策略</Text>
         </Pressable>
 
         {moreExpanded ? (
@@ -1237,35 +1277,61 @@ export function GoalDetail({
         </View>
       ) : null}
 
-      {/* Borderless Inline Editable Title */}
+      {/* Borderless Inline Editable Title (tap-to-edit on compact mobile to avoid accidental keyboard) */}
       <View style={{ gap: 4 }}>
-        <TextInput
-          value={titleDraft}
-          editable={!goal.archivedAt}
-          onChangeText={(txt) => {
-            setTitleDraft(txt);
-            setTitleDirty(txt.trim() !== goal.title);
-          }}
-          onBlur={() => void commitTitle()}
-          onSubmitEditing={() => void commitTitle()}
-          placeholder="Issue title"
-          placeholderTextColor={colors.foregroundMuted}
-          style={[
-            {
-              fontSize: compact ? 19 : 22,
-              fontWeight: "600",
-              color: colors.foreground,
-              letterSpacing: -0.3,
+        {compact && !editingTitle && !goal.archivedAt ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="点击编辑标题"
+            onPress={() => setEditingTitle(true)}
+            style={({ pressed }) => ({
               paddingVertical: 2,
-              backgroundColor: "transparent",
-            },
-            borderlessInputStyle(),
-          ]}
-        />
+              borderRadius: 6,
+              backgroundColor: pressed ? palette.hover : "transparent",
+            })}
+          >
+            <Text
+              style={{
+                fontSize: 19,
+                fontWeight: "600",
+                lineHeight: 26,
+                color: titleDraft ? colors.foreground : colors.foregroundMuted,
+                letterSpacing: -0.3,
+              }}
+            >
+              {titleDraft || "输入问题标题…"}
+            </Text>
+          </Pressable>
+        ) : (
+          <TextInput
+            value={titleDraft}
+            editable={!goal.archivedAt}
+            autoFocus={compact && editingTitle}
+            onChangeText={(txt) => {
+              setTitleDraft(txt);
+              setTitleDirty(txt.trim() !== goal.title);
+            }}
+            onBlur={() => void commitTitle()}
+            onSubmitEditing={() => void commitTitle()}
+            placeholder="输入问题标题…"
+            placeholderTextColor={colors.foregroundMuted}
+            style={[
+              {
+                fontSize: compact ? 19 : 22,
+                fontWeight: "600",
+                color: colors.foreground,
+                letterSpacing: -0.3,
+                paddingVertical: 2,
+                backgroundColor: "transparent",
+              },
+              borderlessInputStyle(),
+            ]}
+          />
+        )}
         {titleDirty ? (
           <View style={{ flexDirection: "row", gap: 6 }}>
             <ActionBtn label="保存标题" size="xs" variant="primary" colors={colors} palette={palette} onPress={() => void commitTitle()} />
-            <ActionBtn label="取消" size="xs" variant="ghost" colors={colors} palette={palette} onPress={() => { setTitleDraft(goal.title); setTitleDirty(false); }} />
+            <ActionBtn label="取消" size="xs" variant="ghost" colors={colors} palette={palette} onPress={() => { setTitleDraft(goal.title); setTitleDirty(false); setEditingTitle(false); }} />
           </View>
         ) : null}
       </View>
@@ -1273,7 +1339,7 @@ export function GoalDetail({
       {/* Parent Issue Link */}
       {parentGoal ? (
         <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 7, marginTop: compact ? 0 : -8 }}>
-          <Text style={{ fontSize: 12.5, color: colors.foregroundMuted }}>Sub-issue of</Text>
+          <Text style={{ fontSize: 12.5, color: colors.foregroundMuted }}>所属父问题</Text>
           <Pressable
             onPress={() => onSelectGoal(parentGoal.id)}
             style={({ pressed }) => ({
@@ -1298,17 +1364,21 @@ export function GoalDetail({
         </View>
       ) : null}
 
-      {/* Mobile Quick Properties Pill Bar + Collapsible Properties Card */}
+      {/* Mobile Quick Properties Single-Row Pill Bar + Focused Single Picker / Full Properties Card */}
       {compact ? (
         <View style={{ gap: 10 }}>
-          <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
+          <ScrollView
+            horizontal
+            showsHorizontalScrollIndicator={false}
+            contentContainerStyle={{ flexDirection: "row", alignItems: "center", gap: 6, paddingVertical: 2 }}
+          >
             <Pressable
               disabled={busy || Boolean(goal.archivedAt)}
               onPress={() => togglePanel("status")}
               style={{
-                height: 30,
-                paddingHorizontal: 9,
-                borderRadius: 7,
+                height: 34,
+                paddingHorizontal: 10,
+                borderRadius: 8,
                 backgroundColor: activePanel === "status" ? palette.accentSoft : palette.canvas,
                 borderWidth: hairline(),
                 borderColor: activePanel === "status" ? palette.accentBorder : palette.borderStrong,
@@ -1318,7 +1388,7 @@ export function GoalDetail({
               }}
             >
               <StatusRing status={goal.status} size={13} colors={colors} />
-              <Text style={{ fontSize: 12, fontWeight: "500", color: colors.foreground }}>{STATUS_META[goal.status].label}</Text>
+              <Text style={{ fontSize: 12.5, fontWeight: "500", color: colors.foreground }}>{STATUS_META[goal.status].label}</Text>
               <Icon name="ChevronDown" size={11} color={colors.foregroundMuted} />
             </Pressable>
 
@@ -1327,19 +1397,19 @@ export function GoalDetail({
               accessibilityLabel="快捷设置优先级"
               disabled={busy || Boolean(goal.archivedAt)}
               onPress={() => togglePanel("priority")}
-              style={{ height: 30, paddingHorizontal: 9, borderRadius: 7, backgroundColor: activePanel === "priority" ? palette.accentSoft : palette.canvas, borderWidth: hairline(), borderColor: activePanel === "priority" ? palette.accentBorder : palette.borderStrong, flexDirection: "row", alignItems: "center", gap: 6 }}
+              style={{ height: 34, paddingHorizontal: 10, borderRadius: 8, backgroundColor: activePanel === "priority" ? palette.accentSoft : palette.canvas, borderWidth: hairline(), borderColor: activePanel === "priority" ? palette.accentBorder : palette.borderStrong, flexDirection: "row", alignItems: "center", gap: 6 }}
             >
               <Icon icon={priority.icon} size={13} color={colors.foregroundMuted} />
-              <Text style={{ fontSize: 12, color: colors.foreground }}>{priority.value ? priority.label : "优先级"}</Text>
+              <Text style={{ fontSize: 12.5, color: colors.foreground }}>{priority.value ? priority.label : "优先级"}</Text>
             </Pressable>
 
             <Pressable
               disabled={busy || Boolean(goal.archivedAt)}
               onPress={() => togglePanel("due")}
               style={{
-                height: 30,
-                paddingHorizontal: 9,
-                borderRadius: 7,
+                height: 34,
+                paddingHorizontal: 10,
+                borderRadius: 8,
                 backgroundColor: activePanel === "due" ? palette.accentSoft : palette.canvas,
                 borderWidth: hairline(),
                 borderColor: activePanel === "due" ? palette.accentBorder : palette.borderStrong,
@@ -1351,7 +1421,7 @@ export function GoalDetail({
               <Icon name="Calendar" size={12} color={info?.overdue ? colors.statusDanger : colors.foregroundMuted} />
               <Text
                 style={{
-                  fontSize: 12,
+                  fontSize: 12.5,
                   color: info?.overdue ? colors.statusDanger : goal.dueAt ? colors.foreground : colors.foregroundMuted,
                 }}
               >
@@ -1360,22 +1430,44 @@ export function GoalDetail({
             </Pressable>
 
             {resolvedSessions.length > 0 ? (
-              <WorkingCapsule
-                goal={goal}
-                liveSessions={liveSessions}
-                compact
-                colors={colors}
-                palette={palette}
-                onPress={onOpenSession ? () => onOpenSession(resolvedSessions[0].bound.serverId, resolvedSessions[0].bound.agentId) : undefined}
-              />
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+                <WorkingCapsule
+                  goal={goal}
+                  liveSessions={liveSessions}
+                  compact
+                  colors={colors}
+                  palette={palette}
+                  onPress={onOpenSession ? () => onOpenSession(resolvedSessions[0].bound.serverId, resolvedSessions[0].bound.agentId) : undefined}
+                />
+                {resolvedSessions.length > 1 ? (
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={`查看全部 ${resolvedSessions.length} 个会话`}
+                    onPress={handleToggleMobileProps}
+                    style={{
+                      height: 28,
+                      paddingHorizontal: 7,
+                      borderRadius: 999,
+                      backgroundColor: palette.elevated,
+                      borderWidth: hairline(),
+                      borderColor: palette.borderStrong,
+                      justifyContent: "center",
+                    }}
+                  >
+                    <Text style={{ fontSize: 11, fontFamily: MONO_FONT, fontWeight: "600", color: colors.foregroundMuted }}>
+                      +{resolvedSessions.length - 1}
+                    </Text>
+                  </Pressable>
+                ) : null}
+              </View>
             ) : !goal.archivedAt ? (
               <Pressable
                 disabled={busy}
                 onPress={() => togglePanel("dispatch")}
                 style={{
-                  height: 30,
-                  paddingHorizontal: 9,
-                  borderRadius: 7,
+                  height: 34,
+                  paddingHorizontal: 10,
+                  borderRadius: 8,
                   backgroundColor: activePanel === "dispatch" ? palette.accentSoft : palette.canvas,
                   borderWidth: hairline(),
                   borderColor: activePanel === "dispatch" ? palette.accentBorder : palette.borderStrong,
@@ -1385,7 +1477,7 @@ export function GoalDetail({
                 }}
               >
                 <Icon name="Terminal" size={12} color={colors.foregroundMuted} />
-                <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>+ 派发会话</Text>
+                <Text style={{ fontSize: 12.5, color: colors.foregroundMuted }}>+ 会话</Text>
               </Pressable>
             ) : null}
 
@@ -1394,9 +1486,9 @@ export function GoalDetail({
               accessibilityRole="button"
               accessibilityLabel="切换属性详情"
               style={{
-                height: 30,
-                paddingHorizontal: 9,
-                borderRadius: 7,
+                height: 34,
+                paddingHorizontal: 10,
+                borderRadius: 8,
                 backgroundColor: showCompactPropsCard ? palette.accentSoft : palette.canvas,
                 borderWidth: hairline(),
                 borderColor: showCompactPropsCard ? palette.accentBorder : palette.borderStrong,
@@ -1406,10 +1498,19 @@ export function GoalDetail({
               }}
             >
               <Icon name="SlidersHorizontal" size={12} color={showCompactPropsCard ? colors.accent : colors.foregroundMuted} />
-              <Text style={{ fontSize: 12, fontWeight: "500", color: showCompactPropsCard ? colors.accent : colors.foreground }}>属性</Text>
+              <Text style={{ fontSize: 12.5, fontWeight: "500", color: showCompactPropsCard ? colors.accent : colors.foreground }}>属性</Text>
               <Icon name={showCompactPropsCard ? "ChevronUp" : "ChevronDown"} size={11} color={showCompactPropsCard ? colors.accent : colors.foregroundMuted} />
             </Pressable>
-          </View>
+          </ScrollView>
+
+          {showCompactQuickPicker ? (
+            <View style={{ gap: 6 }}>
+              {activePanel === "status" ? renderStatusPicker() : null}
+              {activePanel === "priority" ? renderPriorityPicker() : null}
+              {activePanel === "due" ? renderDuePicker() : null}
+              {activePanel === "dispatch" && !goal.archivedAt ? renderDispatchPicker() : null}
+            </View>
+          ) : null}
 
           {showCompactPropsCard ? (
             <View
@@ -1440,7 +1541,7 @@ export function GoalDetail({
             onBlur={() => void commitDesc()}
             multiline
             accessibilityLabel="目标说明（Markdown）"
-            placeholder="Add description..."
+            placeholder="添加说明…"
             placeholderTextColor={palette.textMuted}
             style={[
               {
@@ -1458,43 +1559,52 @@ export function GoalDetail({
               borderlessInputStyle(),
             ]}
           />
-          {descDirty ? (
-            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 6 }}>
-              <Text style={{ fontSize: 11, color: palette.textMuted }}>支持标准 Markdown</Text>
-              <View style={{ flexDirection: "row", gap: 6 }}>
-                <ActionBtn
-                  label="取消"
-                  size="xs"
-                  variant="ghost"
-                  colors={colors}
-                  palette={palette}
-                  onPress={() => {
+          <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 6 }}>
+            <Text style={{ fontSize: 11, color: palette.textMuted }}>支持标准 Markdown</Text>
+            <View style={{ flexDirection: "row", gap: 6 }}>
+              <ActionBtn
+                label="取消"
+                size="xs"
+                variant="ghost"
+                colors={colors}
+                palette={palette}
+                onPress={() => {
+                  if (descDirty) {
                     setDescDraft(goal.description);
                     setDescDirty(false);
-                  }}
-                />
-                <ActionBtn label="保存内容" size="xs" variant="primary" colors={colors} palette={palette} onPress={() => void commitDesc()} />
-              </View>
+                  } else {
+                    setEditingDesc(false);
+                  }
+                }}
+              />
+              <ActionBtn
+                label="保存内容"
+                size="xs"
+                variant="primary"
+                disabled={busy || !descDirty}
+                colors={colors}
+                palette={palette}
+                onPress={() => void commitDesc()}
+              />
             </View>
-          ) : null}
+          </View>
         </View>
       ) : descDraft.trim() ? (
         <View style={{ width: "100%", minWidth: 0, gap: 6 }}>
-          <View style={{ width: "100%", minWidth: 0 }}>
-            <Markdown>{descDraft}</Markdown>
-          </View>
           {!goal.archivedAt ? (
-            <View style={{ flexDirection: "row", justifyContent: "flex-end" }}>
+            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
+              <Text style={{ fontSize: 12, fontWeight: "500", color: colors.foregroundMuted }}>说明</Text>
               <Pressable
                 accessibilityRole="button"
                 accessibilityLabel="点击编辑目标说明"
+                hitSlop={compact ? 8 : 4}
                 onPress={() => setEditingDesc(true)}
                 style={({ pressed }) => ({
                   flexDirection: "row",
                   alignItems: "center",
                   gap: 4,
                   paddingHorizontal: 7,
-                  paddingVertical: 3,
+                  paddingVertical: compact ? 5 : 3,
                   borderRadius: 5,
                   backgroundColor: pressed ? palette.hover : "transparent",
                 })}
@@ -1504,6 +1614,9 @@ export function GoalDetail({
               </Pressable>
             </View>
           ) : null}
+          <View style={{ width: "100%", minWidth: 0 }}>
+            <Markdown>{descDraft}</Markdown>
+          </View>
         </View>
       ) : (
         <Pressable
@@ -1520,7 +1633,7 @@ export function GoalDetail({
             justifyContent: "center",
           })}
         >
-          <Text style={{ fontSize: 14, lineHeight: 22, color: palette.textMuted }}>Add description...</Text>
+          <Text style={{ fontSize: 14, lineHeight: 22, color: palette.textMuted }}>添加说明…</Text>
         </Pressable>
       )}
 
@@ -1529,7 +1642,7 @@ export function GoalDetail({
         <View style={{ gap: 4 }}>
           <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
             <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-              <Text style={{ fontSize: 12.5, fontWeight: "500", color: colors.foregroundMuted }}>Sub-issues</Text>
+              <Text style={{ fontSize: 12.5, fontWeight: "500", color: colors.foregroundMuted }}>子问题</Text>
               <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
                 <StatusRing status={childDone === children.length && children.length > 0 ? "done" : "todo"} size={12} colors={colors} />
                 <Text style={{ fontSize: 12, fontFamily: MONO_FONT, color: palette.textMuted }}>{childDone}/{children.length}</Text>
@@ -1661,7 +1774,7 @@ export function GoalDetail({
         </View>
       ) : !goal.archivedAt ? (
         <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
-          <ActionBtn label="Add sub-issues" icon="Plus" size="xs" variant="ghost" colors={colors} palette={palette} onPress={() => setAddingSub(true)} />
+          <ActionBtn label="新建子问题" icon="Plus" size="xs" variant="ghost" colors={colors} palette={palette} onPress={() => setAddingSub(true)} />
           <ActionBtn label="绑定已有问题" icon="Link" size="xs" variant="ghost" disabled={busy || subBindingBusy} colors={colors} palette={palette} onPress={() => { setBindingSub(true); setSubBindingError(null); }} />
         </View>
       ) : null}
@@ -1726,43 +1839,30 @@ export function GoalDetail({
             zIndex: 20,
           }}
         >
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flex: 1, minWidth: 0 }}>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: compact ? 4 : 6, flex: 1, minWidth: 0 }}>
             {backHandler ? (
               <Pressable
                 onPress={backHandler}
+                hitSlop={compact ? 6 : 2}
                 style={({ pressed }) => ({
-                  minHeight: compact ? 34 : undefined,
+                  minHeight: compact ? 36 : undefined,
                   flexDirection: "row",
                   alignItems: "center",
-                  gap: 4,
+                  gap: 3,
                   paddingVertical: 4,
-                  paddingHorizontal: 7,
+                  paddingHorizontal: compact ? 4 : 7,
                   borderRadius: 6,
                   backgroundColor: pressed ? palette.hover : "transparent",
                 })}
               >
-                <Icon name="ChevronLeft" size={14} color={colors.foregroundMuted} />
+                <Icon name="ChevronLeft" size={compact ? 16 : 14} color={colors.foregroundMuted} />
                 <Text style={{ fontSize: 13, fontWeight: "500", color: colors.foregroundMuted }}>{backLabel}</Text>
               </Pressable>
             ) : null}
-            <Text style={{ fontSize: 12, color: palette.textMuted }}>›</Text>
+            {!compact ? <Text style={{ fontSize: 12, color: palette.textMuted }}>›</Text> : null}
             <Text numberOfLines={1} style={{ fontSize: 13, fontWeight: "600", color: colors.foreground, flexShrink: 1 }}>
               {goal.title}
             </Text>
-            <Pressable
-              onPress={() => togglePanel("more")}
-              accessibilityLabel="更多操作"
-              style={({ pressed }) => ({
-                width: 28,
-                height: 28,
-                borderRadius: 6,
-                alignItems: "center",
-                justifyContent: "center",
-                backgroundColor: activePanel === "more" ? palette.active : pressed ? palette.hover : "transparent",
-              })}
-            >
-              <Icon name="MoreHorizontal" size={14} color={activePanel === "more" ? colors.foreground : colors.foregroundMuted} />
-            </Pressable>
           </View>
 
           <View style={{ flexDirection: "row", alignItems: "center", gap: compact ? 4 : 6, flexShrink: 0 }}>
@@ -1805,15 +1905,15 @@ export function GoalDetail({
               </>
             ) : null}
             {prevNext ? (
-              <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
-                <Text style={{ fontSize: 12, fontFamily: MONO_FONT, color: palette.textMuted, marginHorizontal: 4 }}>
-                  {prevNext.index + 1} / {prevNext.total}
+              <View style={{ flexDirection: "row", alignItems: "center", gap: compact ? 2 : 4 }}>
+                <Text style={{ fontSize: compact ? 11 : 12, fontFamily: MONO_FONT, color: palette.textMuted, marginHorizontal: compact ? 2 : 4 }}>
+                  {prevNext.index + 1}/{prevNext.total}
                 </Text>
                 <ActionBtn icon="ArrowDown" size="xs" variant="ghost" disabled={!prevNext.onNext} colors={colors} palette={palette} onPress={() => prevNext.onNext?.()} />
                 <ActionBtn icon="ArrowUp" size="xs" variant="ghost" disabled={!prevNext.onPrev} colors={colors} palette={palette} onPress={() => prevNext.onPrev?.()} />
               </View>
             ) : null}
-            {togglePropsVisibility ? (
+            {!compact && togglePropsVisibility ? (
               <Pressable
                 onPress={togglePropsVisibility}
                 accessibilityLabel="显示或隐藏属性栏"
@@ -1829,17 +1929,33 @@ export function GoalDetail({
                 <Icon name="PanelRight" size={14} color={effectiveShowProps ? colors.foreground : colors.foregroundMuted} />
               </Pressable>
             ) : null}
+            <Pressable
+              onPress={() => togglePanel("more")}
+              accessibilityRole="button"
+              accessibilityLabel="更多操作"
+              hitSlop={compact ? 6 : 2}
+              style={({ pressed }) => ({
+                width: compact ? 34 : 28,
+                height: compact ? 34 : 28,
+                borderRadius: 6,
+                alignItems: "center",
+                justifyContent: "center",
+                backgroundColor: activePanel === "more" ? palette.active : pressed ? palette.hover : "transparent",
+              })}
+            >
+              <Icon name="MoreHorizontal" size={compact ? 16 : 14} color={activePanel === "more" ? colors.foreground : colors.foregroundMuted} />
+            </Pressable>
           </View>
         </View>
       ) : null}
 
-      {/* Floating Standalone "More" Popover Menu (HTML .popover.left) */}
+      {/* Floating Standalone "More" Popover Menu (right-aligned under trigger) */}
       {!embeddedInInbox && activePanel === "more" ? (
         <View
           style={{
             position: "absolute",
             top: compact ? 48 : 44,
-            left: compact ? 10 : 18,
+            right: compact ? 10 : 18,
             zIndex: 100,
             minWidth: 188,
             padding: 8,

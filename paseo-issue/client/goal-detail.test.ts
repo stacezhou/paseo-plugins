@@ -206,12 +206,9 @@ describe("goal description Markdown editing", () => {
       onRefreshSessions: () => { refreshCount++; },
     });
 
-    // Open the Assign session panel
-    const assignTrigger = view.nodes().find((node) =>
-      node.type === "Pressable" && JSON.stringify(node.props.children).includes("Assign session"),
-    );
-    assert.ok(assignTrigger, "Expected Assign session trigger button");
-    assignTrigger.props.onPress();
+    // Open the session bind/dispatch panel
+    const assignTrigger = view.find("accessibilityLabel", "绑定或派发会话");
+    assignTrigger.onPress();
     view.render();
     assert.equal(refreshCount, 1);
 
@@ -248,7 +245,7 @@ describe("binding existing sub-issues in details", () => {
 
   it("preserves creating a new child alongside existing-issue binding", () => {
     const view = mountDetail("正文", { autoOpenEdit: false });
-    view.find("label", "Add sub-issues").onPress();
+    view.find("label", "新建子问题").onPress();
     view.render();
     view.find("placeholder", "输入子问题标题，回车添加…").onChangeText("New child");
     view.render();
@@ -318,12 +315,23 @@ describe("issue priority in details", () => {
     assert.equal(view.nodes().some((node) => node.props.accessibilityLabel === "优先级：高"), false);
   });
 
-  it("opens the same picker from the compact quick properties pill", () => {
+  it("opens only the priority picker from the compact quick properties pill without expanding the full sidebar", () => {
     const view = mountDetail("正文", { autoOpenEdit: false, compact: true });
     view.find("accessibilityLabel", "快捷设置优先级").onPress();
     view.render();
     view.find("accessibilityLabel", "优先级：紧急");
     view.find("accessibilityLabel", "优先级：未设置");
+    assert.equal(view.nodes().some((node) => node.props.accessibilityLabel === "管理标签"), false);
+  });
+
+  it("uses tap-to-edit title and omits duplicate sidebar toggle in compact topbar", () => {
+    const view = mountDetail("正文", { autoOpenEdit: false, compact: true });
+    assert.equal(view.nodes().some((node) => node.props.accessibilityLabel === "显示或隐藏属性栏"), false);
+    const titleBtn = view.find("accessibilityLabel", "点击编辑标题");
+    titleBtn.onPress();
+    view.render();
+    const titleInput = view.find("placeholder", "输入问题标题…");
+    assert.equal(titleInput.value, "Goal");
   });
 });
 

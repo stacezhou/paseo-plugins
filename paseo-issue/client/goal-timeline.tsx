@@ -136,19 +136,21 @@ export function GoalTimeline({
   const [entries, setEntries] = useState<GoalTimelineEntry[]>([]);
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [mode, setMode] = useState<"all" | "comment">("all");
+  const [mode, setMode] = useState<"all" | "comment">("comment");
   const [draft, setDraft] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [refreshTick, setRefreshTick] = useState(0);
   const [replyingKey, setReplyingKey] = useState<string | null>(null);
   const [replyMode, setReplyMode] = useState<ReplyMode>("question_send");
   const [replyDraft, setReplyDraft] = useState("");
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
   useEffect(() => {
     setDraft("");
     setLoadError(null);
     setReplyingKey(null);
     setReplyDraft("");
+    setConfirmDeleteId(null);
   }, [goal.id]);
 
   useEffect(() => {
@@ -249,6 +251,7 @@ export function GoalTimeline({
 
   const removeComment = async (entryId: string) => {
     if (!onDeleteComment || busy) return;
+    setConfirmDeleteId(null);
     const result = await onDeleteComment(goal.id, entryId);
     if (result !== false) setRefreshTick((n) => n + 1);
   };
@@ -359,7 +362,7 @@ export function GoalTimeline({
   return (
     <View style={{ gap: 12 }}>
       <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-        <Text style={{ fontSize: 14, fontWeight: "600", color: colors.foreground }}>Activity</Text>
+        <Text style={{ fontSize: 14, fontWeight: "600", color: colors.foreground }}>动态与评论</Text>
         <View
           style={{
             flexDirection: "row",
@@ -373,8 +376,8 @@ export function GoalTimeline({
         >
           {(
             [
-              { id: "all", label: `全部 ${entries.length}` },
               { id: "comment", label: `仅评论 ${commentCount}` },
+              { id: "all", label: `全部 ${entries.length}` },
             ] as const
           ).map((tab) => {
             const active = mode === tab.id;
@@ -383,15 +386,18 @@ export function GoalTimeline({
                 key={tab.id}
                 accessibilityRole="tab"
                 accessibilityState={{ selected: active }}
+                hitSlop={compact ? 6 : 2}
                 onPress={() => setMode(tab.id)}
                 style={{
-                  paddingVertical: 2,
-                  paddingHorizontal: 8,
+                  minHeight: compact ? 30 : undefined,
+                  paddingVertical: compact ? 5 : 2,
+                  paddingHorizontal: compact ? 10 : 8,
                   borderRadius: 4,
+                  justifyContent: "center",
                   backgroundColor: active ? palette.surface : "transparent",
                 }}
               >
-                <Text style={{ fontSize: 11.5, fontWeight: active ? "600" : "500", color: active ? colors.foreground : colors.foregroundMuted }}>
+                <Text style={{ fontSize: compact ? 12 : 11.5, fontWeight: active ? "600" : "500", color: active ? colors.foreground : colors.foregroundMuted }}>
                   {tab.label}
                 </Text>
               </Pressable>
@@ -514,16 +520,66 @@ export function GoalTimeline({
                         <Text style={{ fontSize: 11, fontWeight: "500", color: colors.foregroundMuted }}>{attn.resolution}</Text>
                       </View>
                     ) : null}
-                    {onDeleteComment && !goal.archivedAt && !isOpenAttn ? (
+                    {onAddComment && !goal.archivedAt && !isOpenAttn ? (
                       <Pressable
                         disabled={busy}
                         accessibilityRole="button"
-                        accessibilityLabel="删除评论"
-                        onPress={() => void removeComment(entry.id)}
-                        style={{ paddingHorizontal: 4, paddingVertical: 2 }}
+                        accessibilityLabel="回复评论"
+                        hitSlop={compact ? 8 : 4}
+                        onPress={() => {
+                          setConfirmDeleteId(null);
+                          if (isReplying) {
+                            setReplyingKey(null);
+                            setReplyDraft("");
+                          } else {
+                            setReplyingKey(entry.id);
+                            setReplyMode("question_note");
+                            setReplyDraft("");
+                          }
+                        }}
+                        style={{ paddingHorizontal: compact ? 6 : 4, paddingVertical: compact ? 4 : 2 }}
                       >
-                        <Text style={{ fontSize: 11, color: colors.foregroundMuted }}>删除</Text>
+                        <Text style={{ fontSize: compact ? 12 : 11, color: isReplying ? colors.accent : colors.foregroundMuted }}>
+                          {isReplying ? "收起" : "回复"}
+                        </Text>
                       </Pressable>
+                    ) : null}
+                    {onDeleteComment && !goal.archivedAt && !isOpenAttn ? (
+                      confirmDeleteId === entry.id ? (
+                        <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+                          <Pressable
+                            disabled={busy}
+                            accessibilityRole="button"
+                            accessibilityLabel="确认删除评论"
+                            hitSlop={compact ? 8 : 4}
+                            onPress={() => void removeComment(entry.id)}
+                            style={{ paddingHorizontal: 6, paddingVertical: compact ? 4 : 2, borderRadius: 4, backgroundColor: palette.dangerSoft }}
+                          >
+                            <Text style={{ fontSize: compact ? 12 : 11, fontWeight: "600", color: colors.statusDanger }}>确认删除</Text>
+                          </Pressable>
+                          <Pressable
+                            disabled={busy}
+                            accessibilityRole="button"
+                            accessibilityLabel="取消删除评论"
+                            hitSlop={compact ? 8 : 4}
+                            onPress={() => setConfirmDeleteId(null)}
+                            style={{ paddingHorizontal: 4, paddingVertical: compact ? 4 : 2 }}
+                          >
+                            <Text style={{ fontSize: compact ? 12 : 11, color: colors.foregroundMuted }}>取消</Text>
+                          </Pressable>
+                        </View>
+                      ) : (
+                        <Pressable
+                          disabled={busy}
+                          accessibilityRole="button"
+                          accessibilityLabel="删除评论"
+                          hitSlop={compact ? 8 : 4}
+                          onPress={() => setConfirmDeleteId(entry.id)}
+                          style={{ paddingHorizontal: compact ? 6 : 4, paddingVertical: compact ? 4 : 2 }}
+                        >
+                          <Text style={{ fontSize: compact ? 12 : 11, color: colors.foregroundMuted }}>删除</Text>
+                        </Pressable>
+                      )
                     ) : null}
                   </View>
                 </View>
@@ -675,7 +731,7 @@ export function GoalTimeline({
                   </View>
                 ) : null}
 
-                {isOpenAttn && isReplying ? renderInlineReplyBox({ key: entry.id, replyToCommentId: entry.id, resolveAttentionId: entry.id }) : null}
+                {isReplying ? renderInlineReplyBox({ key: entry.id, replyToCommentId: entry.id, resolveAttentionId: isOpenAttn ? entry.id : undefined }) : null}
               </View>
             );
           })}
@@ -858,7 +914,7 @@ export function GoalTimeline({
             onChangeText={setDraft}
             multiline
             accessibilityLabel="发表评论（Markdown）"
-            placeholder="Leave a comment..."
+            placeholder="写下评论…"
             placeholderTextColor={palette.textMuted}
             style={[
               {
@@ -873,14 +929,14 @@ export function GoalTimeline({
             ]}
           />
           <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
-            <Text style={{ fontSize: 11.5, color: palette.textMuted }}>
-              默认仅记录备注，不唤醒空闲 Agent · 支持标准 Markdown
+            <Text style={{ fontSize: 11.5, color: palette.textMuted, flexShrink: 1 }}>
+              {compact ? "仅备注 · 支持 Markdown" : "默认仅记录备注，不唤醒空闲 Agent · 支持标准 Markdown"}
             </Text>
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+            <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6, marginLeft: "auto" }}>
               {goal.status === "in_review" ? (
                 <>
                   <ActionBtn
-                    label="评论并打回"
+                    label={compact ? "打回" : "评论并打回"}
                     size="xs"
                     variant="outline"
                     disabled={busy || submitting || !draft.trim()}
@@ -889,7 +945,7 @@ export function GoalTimeline({
                     onPress={() => void submitComment("in_progress")}
                   />
                   <ActionBtn
-                    label="评论并通过"
+                    label={compact ? "通过" : "评论并通过"}
                     size="xs"
                     variant="success"
                     disabled={busy || submitting || !draft.trim()}
@@ -905,16 +961,16 @@ export function GoalTimeline({
                 disabled={busy || submitting || !draft.trim()}
                 onPress={() => void submitComment()}
                 style={{
-                  width: compact ? 32 : 26,
-                  height: compact ? 32 : 26,
-                  borderRadius: compact ? 16 : 13,
+                  width: compact ? 36 : 26,
+                  height: compact ? 36 : 26,
+                  borderRadius: compact ? 18 : 13,
                   backgroundColor: draft.trim() ? colors.foreground : palette.active,
                   alignItems: "center",
                   justifyContent: "center",
                   opacity: draft.trim() ? 1 : 0.6,
                 }}
               >
-                <Icon name="ArrowUp" size={compact ? 15 : 13} color={draft.trim() ? colors.surface0 : colors.foregroundMuted} />
+                <Icon name="ArrowUp" size={compact ? 16 : 13} color={draft.trim() ? colors.surface0 : colors.foregroundMuted} />
               </Pressable>
             </View>
           </View>

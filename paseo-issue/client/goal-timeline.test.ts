@@ -4,7 +4,7 @@ import { createRequire } from "node:module";
 import { describe, it } from "node:test";
 import { runInNewContext } from "node:vm";
 import ts from "typescript";
-import type { Goal, GoalCommentEntry, GoalTimelineListOutput } from "../shared/contracts.ts";
+import type { Goal, GoalActivityEntry, GoalCommentEntry, GoalTimelineListOutput } from "../shared/contracts.ts";
 import { goalSchema } from "../shared/contracts.ts";
 import * as deadline from "../shared/deadline.ts";
 import * as computation from "../shared/computation.ts";
@@ -17,6 +17,7 @@ async function mountTimeline(options?: {
   entries?: GoalTimelineListOutput["entries"];
   liveAttentions?: LiveInboxItem[];
   onPatchGoal?: (patch: unknown) => Promise<unknown>;
+  onDeleteComment?: (goalId: string, entryId: string) => Promise<unknown>;
 }) {
   const require = createRequire(import.meta.url);
   const slots: any[] = [];
@@ -122,6 +123,7 @@ async function mountTimeline(options?: {
         onResolveAttention: async () => ({}),
         onResumeSession: async () => ({}),
         onPatchGoal: options?.onPatchGoal,
+        onDeleteComment: options?.onDeleteComment,
       });
       nodes = [];
       function visit(node: any) {
@@ -298,5 +300,110 @@ describe("goal timeline Markdown and inline reply", () => {
         },
       ],
     );
+  });
+
+  it("defaults to comments-only mode and reveals activity entries after switching to all", async () => {
+    const goal = goalSchema.parse({
+      id: "goal_default_comment_mode",
+      title: "测试默认仅评论",
+      createdAt: "2026-12-07T00:00:00Z",
+      updatedAt: "2026-12-07T00:00:00Z",
+    });
+    const activityEntry: GoalActivityEntry = {
+      kind: "activity",
+      id: "act_1",
+      goalId: goal.id,
+      createdAt: "2026-12-07T00:00:30Z",
+      actor: { kind: "human", label: "Alice" },
+      event: { type: "created", origin: "manual" },
+    };
+    const commentEntry: GoalCommentEntry = {
+      kind: "comment",
+      id: "cmt_only_1",
+      goalId: goal.id,
+      createdAt: "2026-12-07T00:01:00Z",
+      updatedAt: null,
+      body: "这是一条评论",
+      author: { kind: "human", label: "Alice" },
+    };
+
+    const view = await mountTimeline({
+      goal,
+      entries: [activityEntry, commentEntry],
+    });
+
+    const tabs = view.findAll("accessibilityRole", "tab");
+    assert.equal(tabs.length, 2);
+    assert.equal(tabs[0].accessibilityState?.selected, true);
+    assert.equal(tabs[1].accessibilityState?.selected, false);
+
+    const initialTexts = view
+      .nodes()
+      .filter((n) => n.type === "Text")
+      .map((n) => (Array.isArray(n.props.children) ? n.props.children.join("") : String(n.props.children ?? "")));
+    assert.ok(!initialTexts.some((t) => t.includes("创建了该目标")), "Activity entry should be hidden by default");
+    const markdownNodes = view.nodes().filter((n) => n.type === "Markdown").map((n) => n.props.children);
+    assert.ok(markdownNodes.includes("这是一条评论"), "Comment entry should be visible by default");
+
+    tabs[1].onPress();
+    view.renderOnce();
+
+    const updatedTabs = view.findAll("accessibilityRole", "tab");
+    assert.equal(updatedTabs[0].accessibilityState?.selected, false);
+    assert.equal(updatedTabs[1].accessibilityState?.selected, true);
+
+    const allTexts = view
+      .nodes()
+      .filter((n) => n.type === "Text")
+      .map((n) => (Array.isArray(n.props.children) ? n.props.children.join("") : String(n.props.children ?? "")));
+    assert.ok(allTexts.some((t) => t.includes("创建了该目标")), "Activity entry should appear after switching to all");
+  });
+
+  it("supports inline reply and two-step delete confirmation on normal comments", async () => {
+    const goal = goalSchema.parse({
+      id: "goal_normal_comment_actions",
+      title: "测试普通评论回复与删除确认",
+      createdAt: "2026-12-07T00:00:00Z",
+      updatedAt: "2026-12-07T00:00:00Z",
+    });
+    const commentEntry: GoalCommentEntry = {
+      kind: "comment",
+      id: "cmt_normal_1",
+      goalId: goal.id,
+      createdAt: "2026-12-07T00:01:00Z",
+      updatedAt: null,
+      body: "普通进展评论",
+      author: { kind: "human", label: "Alice" },
+    };
+    const deleted: Array<{ goalId: string; entryId: string }> = [];
+
+    const view = await mountTimeline({
+      goal,
+      entries: [commentEntry],
+      onDeleteComment: async (goalId, entryId) => {
+        deleted.push({ goalId, entryId });
+        return {};
+      },
+    });
+
+    // Inline reply on normal comment
+    view.find("accessibilityLabel", "回复评论").onPress();
+    view.renderOnce();
+    view.find("placeholder", "仅作为时间线备注记录（不会唤醒空闲 Agent）…").onChangeText("收到，已跟进");
+    view.renderOnce();
+    await view.find("label", "仅留备注").onPress();
+    await view.flush();
+
+    assert.equal(view.addedComments.length, 1);
+    assert.equal(view.addedComments[0].replyToId, "cmt_normal_1");
+    assert.equal(view.addedComments[0].notifyAgent, false);
+
+    // Two-step delete confirmation
+    view.find("accessibilityLabel", "删除评论").onPress();
+    view.renderOnce();
+    assert.equal(deleted.length, 0);
+    await view.find("accessibilityLabel", "确认删除评论").onPress();
+    await view.flush();
+    assert.deepEqual(deleted, [{ goalId: goal.id, entryId: "cmt_normal_1" }]);
   });
 });

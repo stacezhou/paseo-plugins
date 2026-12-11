@@ -92,7 +92,7 @@ For example, a confirmed successful outcome can end with:
 {"taskId":"train-run-1","status":"completed","progress":100,"message":"Authoritative completion confirmed; results ready for Agent review"}
 ```
 
-In goal details, **后台计算** shows status, progress, recent heartbeat, and follow-up actions. **授权此目标自动催促 Agent** separately authorizes a nudge when an event remains unhandled after a one-minute grace period and the session is online and idle. Existing session recovery policies do not grant that authorization. Event delivery markers persist across restarts. Task completion never marks the whole goal complete. **停止监控** removes plugin tracking without terminating the business process; the Agent manages its independently created observer's lifecycle.
+In goal details, **后台任务** shows status, progress, recent heartbeat, and follow-up actions. **授权此目标自动催促 Agent** separately authorizes a nudge when an event remains unhandled after a one-minute grace period and the session is online and idle. Existing session recovery policies do not grant that authorization. Event delivery markers persist across restarts. Task completion never marks the whole goal complete. **停止监控** removes plugin tracking without terminating the business process; the Agent manages its independently created observer's lifecycle.
 
 ### Native Paseo session heartbeats
 

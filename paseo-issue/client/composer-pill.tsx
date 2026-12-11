@@ -51,7 +51,7 @@ export function resolveComposerPillSummary(
   const count = runningCount || tasks.length;
   return {
     icon: task.status === "running" ? "Cpu" : task.status === "completed" ? "CheckCircle2" : "AlertTriangle",
-    label: `后台计算 · ${tag}${progress}${count > 1 ? ` · ${count}项` : ""}`,
+    label: `后台任务 · ${tag}${progress}${count > 1 ? ` · ${count}项` : ""}`,
     title: `${task.title}：${tag}${progress}`,
   };
 }
@@ -112,7 +112,7 @@ export function IssueComputationPopover({ agentId, host, theme, close }: PluginC
         <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flex: 1, minWidth: 0 }}>
           <Icon name="Cpu" size={14} color={colors.accent} />
           <Text numberOfLines={1} style={{ fontSize: 13, fontWeight: "700", color: colors.foreground }}>
-            后台计算 ({taskCount})
+            后台任务 ({taskCount})
           </Text>
         </View>
         <Pressable onPress={close} accessibilityRole="button" accessibilityLabel="关闭">
@@ -122,7 +122,7 @@ export function IssueComputationPopover({ agentId, host, theme, close }: PluginC
 
       <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: 12, gap: 10 }}>
         {boundGoals.length === 0 ? (
-          <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>当前会话暂无后台计算。</Text>
+          <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>当前会话暂无后台任务。</Text>
         ) : (
           boundGoals.map((goal) => {
             const tasks = findSessionTasks(goal, myKey);
@@ -156,7 +156,7 @@ export function IssueComputationPopover({ agentId, host, theme, close }: PluginC
                 {tasks.length > 0 ? (
                   <View style={{ gap: 6, paddingTop: 4, borderTopWidth: hairline(), borderTopColor: palette.border }}>
                     <Text style={{ fontSize: 10.5, fontWeight: "700", color: colors.foregroundMuted }}>
-                      后台计算 ({tasks.length})
+                      后台任务 ({tasks.length})
                     </Text>
                     {tasks.map((task) => {
                       const statusLabel = getComputationStatusLabel(task);

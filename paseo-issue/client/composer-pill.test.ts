@@ -102,24 +102,24 @@ describe("background computation pill summary", () => {
     ] });
     const pill = resolveComposerPillSummary([goal], "srv-a:ag-1");
     assert.equal(pill?.icon, "AlertTriangle");
-    assert.equal(pill?.label, "后台计算 · 疑似假活");
+    assert.equal(pill?.label, "后台任务 · 疑似假活");
   });
 
   it("shows computation progress without repeating issue identity", () => {
     const pill = resolveComposerPillSummary([makeGoal({ tasks: [makeTask({ progress: 68 })] })], "srv-a:ag-1");
     assert.equal(pill?.icon, "Cpu");
-    assert.equal(pill?.label, "后台计算 · 计算中 68%");
+    assert.equal(pill?.label, "后台任务 · 计算中 68%");
     assert.equal(pill?.title, "SFT Training：计算中 68%");
   });
 
   it("shows completed computations awaiting follow-up", () => {
     const goal = makeGoal({ tasks: [makeTask({ status: "completed", progress: 100, attentionAt: nowIso })] });
-    assert.equal(resolveComposerPillSummary([goal], "srv-a:ag-1")?.label, "后台计算 · 计算完成");
+    assert.equal(resolveComposerPillSummary([goal], "srv-a:ag-1")?.label, "后台任务 · 计算完成");
   });
 
   it("keeps acknowledged terminal tasks accessible as computations", () => {
     const goal = makeGoal({ tasks: [makeTask({ status: "failed", attentionAt: nowIso, acknowledgedAt: nowIso })] });
-    assert.equal(resolveComposerPillSummary([goal], "srv-a:ag-1")?.label, "后台计算 · 计算失败");
+    assert.equal(resolveComposerPillSummary([goal], "srv-a:ag-1")?.label, "后台任务 · 计算失败");
   });
 
   it("prefers this session's tasks and counts running computations", () => {
@@ -130,12 +130,12 @@ describe("background computation pill summary", () => {
     ] });
     const pill = resolveComposerPillSummary([goal], "srv-a:ag-1");
     assert.equal(pill?.icon, "Cpu");
-    assert.equal(pill?.label, "后台计算 · 计算中 42% · 2项");
+    assert.equal(pill?.label, "后台任务 · 计算中 42% · 2项");
   });
 
   it("retains shared issue computations when no tasks belong to this session", () => {
     const goal = makeGoal({ tasks: [makeTask({ agentId: "ag-2" })] });
-    assert.equal(resolveComposerPillSummary([goal], "srv-a:ag-1")?.label, "后台计算 · 计算中 42%");
+    assert.equal(resolveComposerPillSummary([goal], "srv-a:ag-1")?.label, "后台任务 · 计算中 42%");
   });
 });
 
@@ -150,7 +150,7 @@ describe("background computation popover", () => {
     snapshot = { goals: [makeGoal({ id: "no-task", title: "Issue without computation" }), makeGoal({ tasks: [makeTask()] })], liveSessions: {} };
     const render = mod.exports.IssueComputationPopover as (props: any) => unknown;
     const text = collectText(render({ agentId: "ag-1", host: { id: "srv-a" }, theme: { colors: {} }, close: () => {} }));
-    assert.ok(text.includes("后台计算 (1)"));
+    assert.ok(text.includes("后台任务 (1)"));
     assert.ok(text.includes("SFT Training"));
     assert.ok(!text.includes("Issue without computation"));
     assert.ok(!text.includes("关联 Issue"));
@@ -163,6 +163,6 @@ describe("background computation popover", () => {
     snapshot = { goals: [makeGoal()], liveSessions: {} };
     const render = mod.exports.IssueComputationPopover as (props: any) => unknown;
     const text = collectText(render({ agentId: "ag-1", host: { id: "srv-a" }, theme: { colors: {} }, close: () => {} }));
-    assert.ok(text.includes("当前会话暂无后台计算。"));
+    assert.ok(text.includes("当前会话暂无后台任务。"));
   });
 });

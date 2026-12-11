@@ -24,9 +24,9 @@ export function ComputationTasks({ goal, liveSessions, nowMs, busy, colors, pale
 }) {
   return (
     <View style={{ gap: 8 }}>
-      <SectionHeader title={`后台计算 (${goal.tasks.length})`} colors={colors} />
+      <SectionHeader title={`后台任务 (${goal.tasks.length})`} colors={colors} />
       <Text style={{ fontSize: 11.5, color: colors.foregroundMuted, lineHeight: 17 }}>
-        {goal.tasks.length ? "计算完成后，由 Agent 检查结果并继续推进目标。停止监控不会终止计算。" : "可让关联 Agent 登记后台计算任务，持续追踪进度和心跳。"}
+        {goal.tasks.length ? "任务完成后，由 Agent 检查结果并继续推进目标。停止监控不会终止任务。" : "可让关联 Agent 登记后台任务，持续追踪进度和心跳。"}
       </Text>
       <View style={{ padding: 10, gap: 7, borderRadius: 9, backgroundColor: palette.elevated, borderWidth: hairline(), borderColor: palette.border }}>
         <Text style={{ fontSize: 11.5, color: colors.foreground, lineHeight: 17 }}>

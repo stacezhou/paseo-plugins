@@ -26,37 +26,25 @@ export const notificationSettings = defineSettings({
   schema: notificationSettingsSchema,
 });
 
-export const issueHubSettingsSchema = z.object({
-  hubUrl: z.string().trim().default(""),
-  password: z.string().default(""),
-});
-
-export type IssueHubSettings = z.output<typeof issueHubSettingsSchema>;
-
-export const issueHubHostModeSchema = z.enum(["local", "hub", "federated_hub"]);
+export const issueHubHostModeSchema = z.enum(["local", "federated_hub"]);
 export type IssueHubHostMode = z.output<typeof issueHubHostModeSchema>;
 
-export const issueHubHostSettingsSchema = issueHubSettingsSchema.extend({
-  mode: issueHubHostModeSchema.optional(),
-  allowRemoteControl: z.boolean().default(false),
-  relayConnectedHosts: z.boolean().default(false),
+// Gracefully downgrade any legacy persisted `"hub"` mode to `"federated_hub"`.
+const persistedHostModeSchema = z.preprocess(
+  (raw) => (raw === "hub" ? "federated_hub" : raw),
+  issueHubHostModeSchema.optional(),
+);
+
+export const issueHubHostSettingsSchema = z.object({
+  mode: persistedHostModeSchema,
 });
 
 export type IssueHubHostSettings = z.output<typeof issueHubHostSettingsSchema>;
 
 export function resolveIssueHubHostMode(settings: Partial<IssueHubHostSettings> | null | undefined): IssueHubHostMode {
-  if (!settings) return "federated_hub";
-  if (settings.mode) return settings.mode;
-  const hasHubCreds = Boolean(settings.hubUrl?.trim() && settings.password);
-  return hasHubCreds ? "hub" : "federated_hub";
+  if (!settings?.mode) return "federated_hub";
+  return settings.mode === "local" ? "local" : "federated_hub";
 }
-
-export const issueHubDeviceSettings = defineSettings({
-  id: "issue-hub",
-  scope: "device",
-  version: 1,
-  schema: issueHubSettingsSchema,
-});
 
 export const issueHubHostSettings = defineSettings({
   id: "issue-hub-host",

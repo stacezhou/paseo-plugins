@@ -15,15 +15,9 @@ import {
   goalInputSchema,
   goalStatusSchema,
   type Goal,
-  type GoalCommentEntry,
-  type GoalTimelineListOutput,
-  type TrackerSnapshot,
 } from "../shared/contracts.ts";
-import type { HubConnectionConfig } from "../shared/hub-protocol.ts";
-import { getEffectiveBoundSessions, makeSessionKey } from "../shared/health.ts";
 import { isAllowlistedGoalToolPermission } from "./allowlist.ts";
 import { extractParentSessionKey, type FleetBridge, type PaseoApi } from "./fleet.ts";
-import type { HubDaemonAgent, HubRpcClient } from "./hub-client.ts";
 import {
   computeResourceCapacityView,
   leaseBudgetCapSchema,
@@ -35,35 +29,11 @@ import {
 import type { ResourceManagerEngine } from "./resource-engine.ts";
 import { formatKeyResults, type GoalTrackerEngine } from "./tracker.ts";
 
-export interface HubRuntime {
-  config: HubConnectionConfig;
-  rpc: HubRpcClient;
-  agent: HubDaemonAgent;
-}
-
-function formatSnapshotIssuesReport(snapshot: TrackerSnapshot): string {
-  const active = snapshot.goals.filter((g) => !g.archivedAt);
-  if (active.length === 0) return "No active issues in Issue Hub.";
-  const lines = active.map((g) => {
-    const idPart = g.identifier ? `${g.identifier} (${g.id})` : g.id;
-    const prog = typeof g.progress === "number" ? ` ${g.progress}%` : "";
-    const labels = g.labels.length ? ` [${g.labels.map((l) => `#${l}`).join(" ")}]` : "";
-    const due = g.dueAt ? ` · due ${g.dueAt}` : "";
-    const sessions = g.sessions.length ? ` · ${g.sessions.length} session(s)` : "";
-    const krs = g.keyResults.length
-      ? `\n${formatKeyResults(g).map((line) => `  ${line}`).join("\n")}`
-      : "";
-    return `- [${g.status}${prog}] ${idPart}: ${g.title}${labels}${due}${sessions}${krs}`;
-  });
-  return `Issue Hub (${active.length} active issues, ${snapshot.hosts.filter((h) => h.status === "online").length}/${snapshot.hosts.length} hosts online):\n${lines.join("\n")}`;
-}
-
 export function registerTrackerHooks(
   server: PluginServerContext,
   options: {
     getTracker: () => Promise<GoalTrackerEngine | null>;
     getResourceManager?: () => Promise<ResourceManagerEngine | null>;
-    getHubRuntime?: () => HubRuntime | null;
     fleet: FleetBridge;
     onPaseo?: (paseo: PaseoApi) => void;
   },
@@ -181,94 +151,44 @@ export function registerTrackerHooks(
   cleanups.push(
     server.addHook("agent.open.before", async ({ request }, context) => {
       options.onPaseo?.(context.paseo);
-      const hub = options.getHubRuntime?.() ?? null;
-      const tracker = hub ? null : await options.getTracker();
-      if (!hub && !tracker) return;
+      const tracker = await options.getTracker();
+      if (!tracker) return;
 
-      const identity = hub
-        ? await hub.agent.ensureIdentity(context.paseo)
-        : { serverId: await tracker!.ensureSelfHost(context.paseo), hostLabel: tracker!.getSelfHostLabel() };
-      const selfId = identity.serverId;
+      const selfId = await tracker.ensureSelfHost(context.paseo);
       const openParentKey = extractParentSessionKey(selfId, null, request.labels as Record<string, string>);
       if (openParentKey && !request.background) {
-        if (hub) {
-          hub.agent.sendEvent({
-            kind: "subagent_discovered",
-            agentId: request.agentId,
-            workspaceId: request.workspaceId,
-            title: request.title,
-            provider: request.provider,
-            parentSessionKey: openParentKey,
-            background: request.background,
-          });
-        } else {
-          await tracker!.handleSubagentDiscovered({
-            serverId: selfId,
-            hostLabel: tracker!.getSelfHostLabel(),
-            agentId: request.agentId,
-            workspaceId: request.workspaceId,
-            title: request.title,
-            provider: request.provider,
-            parentSessionKey: openParentKey,
-            background: request.background,
-            status: request.purpose === "history" ? "idle" : "initializing",
-          });
-        }
+        await tracker.handleSubagentDiscovered({
+          serverId: selfId,
+          hostLabel: tracker.getSelfHostLabel(),
+          agentId: request.agentId,
+          workspaceId: request.workspaceId,
+          title: request.title,
+          provider: request.provider,
+          parentSessionKey: openParentKey,
+          background: request.background,
+          status: request.purpose === "history" ? "idle" : "initializing",
+        });
       }
       if (!request.background && request.purpose === "interactive" && request.reason === "create") {
-        if (hub) {
-          const agentBinding = parseAgentGoalBinding(request.metadata);
-          let binding: GoalBindingSelection | null = agentBinding?.pendingBind ? agentBinding : null;
-          if (!binding && !openParentKey && request.workspaceId) {
-            binding = await consumePendingWorkspaceBinding(request.workspaceId, context.paseo);
-          }
-          if (binding) {
-            const dedupeKey = `${request.agentId}:${binding.goalId}`;
-            if (!consumedAgentCreates.has(dedupeKey)) {
-              rememberBounded(consumedAgentCreates, dedupeKey);
-              await hub.rpc.call("bindSession", {
-                goalId: binding.goalId,
-                serverId: selfId,
-                hostLabel: identity.hostLabel,
-                agentId: request.agentId,
-                workspaceId: request.workspaceId,
-                title: request.title ?? undefined,
-                provider: request.provider,
-              }).catch(() => undefined);
-            }
-          }
-        } else {
-          await applyCreationGoalBinding({
-            tracker: tracker!,
-            paseo: context.paseo,
-            selfId,
-            agentId: request.agentId,
-            workspaceId: request.workspaceId,
-            title: request.title,
-            provider: request.provider,
-            metadata: request.metadata,
-            allowWorkspaceFallback: !openParentKey,
-          });
-        }
+        await applyCreationGoalBinding({
+          tracker,
+          paseo: context.paseo,
+          selfId,
+          agentId: request.agentId,
+          workspaceId: request.workspaceId,
+          title: request.title,
+          provider: request.provider,
+          metadata: request.metadata,
+          allowWorkspaceFallback: !openParentKey,
+        });
       }
 
-      let boundGoals: Goal[] = [];
+      const boundGoals: Goal[] = tracker.findGoalsForSession(selfId, request.agentId);
       let remoteBinding: { goalId: string; hubServerId: string; label: string | null } | null = null;
-      if (hub) {
-        const snap = (await hub.rpc.call("getSnapshot", {}).catch(() => null)) as TrackerSnapshot | null;
-        if (snap) {
-          const targetKey = makeSessionKey(selfId, request.agentId);
-          boundGoals = snap.goals.filter(
-            (g) => !g.archivedAt && getEffectiveBoundSessions(g, snap.liveSessions).some((s) => makeSessionKey(s.serverId, s.agentId) === targetKey),
-          );
-        }
-      } else {
-        boundGoals = tracker!.findGoalsForSession(selfId, request.agentId);
-        const parsed = parseAgentGoalBinding(request.metadata);
-        if (parsed && parsed.hubServerId && !isBindingForHost(parsed.hubServerId, selfId)) {
-          remoteBinding = { goalId: parsed.goalId, hubServerId: parsed.hubServerId, label: parsed.label };
-          remoteAgentIssueBindings.set(request.agentId, remoteBinding);
-        }
+      const parsed = parseAgentGoalBinding(request.metadata);
+      if (parsed && parsed.hubServerId && !isBindingForHost(parsed.hubServerId, selfId)) {
+        remoteBinding = { goalId: parsed.goalId, hubServerId: parsed.hubServerId, label: parsed.label };
+        remoteAgentIssueBindings.set(request.agentId, remoteBinding);
       }
 
       const sessionActor = {
@@ -283,15 +203,7 @@ export function registerTrackerHooks(
         const goalLines = boundGoals.length > 0
           ? await Promise.all(
               boundGoals.map(async (g) => {
-                let recentComments: GoalCommentEntry[] = [];
-                if (hub) {
-                  const tl = (await hub.rpc
-                    .call("listGoalTimeline", { goalId: g.id, kind: "comment", limit: 5 })
-                    .catch(() => null)) as GoalTimelineListOutput | null;
-                  recentComments = (tl?.entries ?? []).filter((e): e is GoalCommentEntry => e.kind === "comment");
-                } else {
-                  recentComments = await tracker!.getRecentComments(g.id, 5);
-                }
+                const recentComments = await tracker.getRecentComments(g.id, 5);
                 const idPart = g.identifier ? `${g.identifier} · id: ${g.id}` : `id: ${g.id}`;
                 const labelPart = g.labels.length > 0 ? `, labels: ${g.labels.map((l) => `#${l}`).join(" ")}` : "";
                 const duePart = g.dueAt ? `, due: ${g.dueAt}` : "";
@@ -340,11 +252,6 @@ The tracker consumes reports while this session is idle. Task completion does no
             "Inspect the nested issue tree including progress, key results and their IDs/measurements/verification/deadlines, health status, dependencies, due dates, durations, background computations, and bound cross-host Paseo sessions.",
           input: z.object({}),
           async execute() {
-            const activeHub = options.getHubRuntime?.() ?? null;
-            if (activeHub) {
-              const snap = (await activeHub.rpc.call("getSnapshot", {})) as TrackerSnapshot;
-              return { text: formatSnapshotIssuesReport(snap) };
-            }
             const t = await options.getTracker();
             return t ? { text: t.formatGoalsReport() } : { isError: true, text: "Issue tracker not ready." };
           },
@@ -356,14 +263,9 @@ The tracker consumes reports while this session is idle. Task completion does no
             "Create a nested issue/sub-issue or update an existing issue by id or short identifier like G-1 (parentId, dependencies, labels, progress 0-100, startAt, dueAt, status todo|in_progress|in_review|done, recoveryMode). Omit labels to preserve existing labels, or pass [] to clear. dueAt accepts ISO timestamps with explicit timezone for hourly deadlines (e.g. 2026-12-07T18:00:00+08:00); legacy YYYY-MM-DD means end of that day. keyResults replaces the entire KR list (preserve other entries and IDs, omit to preserve, [] to clear). Prefer issue_comment for progress notes instead of rewriting description.",
           input: goalInputSchema,
           async execute(input) {
-            const activeHub = options.getHubRuntime?.() ?? null;
-            const snap = activeHub
-              ? ((await activeHub.rpc.call("saveGoal", input)) as TrackerSnapshot)
-              : await (async () => {
-                  const t = await options.getTracker();
-                  if (!t) throw new Error("Issue tracker not ready.");
-                  return await t.saveGoal(input, { kind: "agent_tool" }, sessionActor);
-                })();
+            const t = await options.getTracker();
+            if (!t) throw new Error("Issue tracker not ready.");
+            const snap = await t.saveGoal(input, { kind: "agent_tool" }, sessionActor);
             const saved = input.id
               ? snap.goals.find((g) => g.id === input.id || g.identifier.toUpperCase() === input.id!.trim().toUpperCase())
               : snap.goals[snap.goals.length - 1];
@@ -387,28 +289,16 @@ The tracker consumes reports while this session is idle. Task completion does no
             attentionKind: commentAttentionKindSchema.optional(),
           }),
           async execute(input) {
-            const activeHub = options.getHubRuntime?.() ?? null;
-            const { snapshot, entry } = activeHub
-              ? ((await activeHub.rpc.call("addGoalComment", {
-                  goalId: input.issueId,
-                  body: input.body,
-                  nextStatus: input.nextStatus,
-                  needsHuman: input.needsHuman,
-                  attentionKind: input.attentionKind,
-                  actor: sessionActor,
-                })) as { snapshot: TrackerSnapshot; entry: GoalCommentEntry })
-              : await (async () => {
-                  const t = await options.getTracker();
-                  if (!t) throw new Error("Issue tracker not ready.");
-                  return await t.addComment({
-                    goalId: input.issueId,
-                    body: input.body,
-                    nextStatus: input.nextStatus,
-                    needsHuman: input.needsHuman,
-                    attentionKind: input.attentionKind,
-                    actor: sessionActor,
-                  });
-                })();
+            const t = await options.getTracker();
+            if (!t) throw new Error("Issue tracker not ready.");
+            const { snapshot, entry } = await t.addComment({
+              goalId: input.issueId,
+              body: input.body,
+              nextStatus: input.nextStatus,
+              needsHuman: input.needsHuman,
+              attentionKind: input.attentionKind,
+              actor: sessionActor,
+            });
             const goal = snapshot.goals.find((g) => g.id === entry.goalId);
             return {
               text: `Posted comment ${entry.id} on ${goal?.identifier ? `${goal.identifier} ` : ""}"${goal?.title ?? input.issueId}" (status: ${goal?.status ?? "unknown"}, comments: ${goal?.commentCount ?? 1}).`,
@@ -426,21 +316,12 @@ The tracker consumes reports while this session is idle. Task completion does no
             limit: z.number().int().min(1).max(200).optional(),
           }),
           async execute(input) {
-            const activeHub = options.getHubRuntime?.() ?? null;
-            const { entries, total } = activeHub
-              ? ((await activeHub.rpc.call("listGoalTimeline", {
-                  goalId: input.issueId,
-                  kind: input.kind ?? "all",
-                  limit: input.limit ?? 50,
-                })) as GoalTimelineListOutput)
-              : await (async () => {
-                  const t = await options.getTracker();
-                  if (!t) throw new Error("Issue tracker not ready.");
-                  return await t.listTimeline(input.issueId, {
-                    kind: input.kind ?? "all",
-                    limit: input.limit ?? 50,
-                  });
-                })();
+            const t = await options.getTracker();
+            if (!t) throw new Error("Issue tracker not ready.");
+            const { entries, total } = await t.listTimeline(input.issueId, {
+              kind: input.kind ?? "all",
+              limit: input.limit ?? 50,
+            });
             if (entries.length === 0) return { text: `No timeline entries yet for ${input.issueId}.` };
             const lines = entries.map((entry) => {
               if (entry.kind === "comment") {
@@ -463,29 +344,7 @@ The tracker consumes reports while this session is idle. Task completion does no
             serverId: z.string().trim().min(1).optional(),
           }),
           async execute(input) {
-            const activeHub = options.getHubRuntime?.() ?? null;
             const targetAgentId = input.agentId ?? request.agentId;
-            if (activeHub) {
-              const targetServerId = input.serverId ?? selfId;
-              if (input.action === "unbind") {
-                await activeHub.rpc.call("unbindSession", {
-                  goalId: input.issueId,
-                  serverId: targetServerId,
-                  agentId: targetAgentId,
-                });
-                return { text: `Unbound session ${targetServerId}:${targetAgentId} from issue ${input.issueId}.` };
-              }
-              await activeHub.rpc.call("bindSession", {
-                goalId: input.issueId,
-                serverId: targetServerId,
-                hostLabel: identity.hostLabel,
-                agentId: targetAgentId,
-                workspaceId: request.workspaceId,
-                title: request.title ?? undefined,
-                provider: request.provider,
-              });
-              return { text: `Bound session ${targetServerId}:${targetAgentId} to issue ${input.issueId}.` };
-            }
             const t = await options.getTracker();
             if (!t) return { isError: true, text: "Issue tracker not ready." };
             const targetServerId = input.serverId ?? t.getSelfHostId();
@@ -520,7 +379,6 @@ The tracker consumes reports while this session is idle. Task completion does no
             progressStaleAfterMs: computationRegistrationSchema.shape.progressStaleAfterMs,
           }),
           async execute(input) {
-            const activeHub = options.getHubRuntime?.() ?? null;
             const regInput = computationRegistrationSchema.parse({
               goalId: input.issueId,
               id: input.id,
@@ -530,17 +388,6 @@ The tracker consumes reports while this session is idle. Task completion does no
               staleAfterMs: input.staleAfterMs,
               progressStaleAfterMs: input.progressStaleAfterMs,
             });
-            if (activeHub) {
-              const res = await activeHub.rpc.registerComputation({
-                ...regInput,
-                serverId: selfId,
-                agentId: request.agentId,
-              });
-              const task = res.goal?.tasks.find((item) => item.id === input.id);
-              return {
-                text: `Monitoring computation ${input.id}: ${task?.status ?? "registered"}, progress ${task?.progress ?? "unknown"}%. Auto-nudge follows the user's separate issue setting.`,
-              };
-            }
             const t = await options.getTracker();
             if (!t) return { isError: true, text: "Issue tracker not ready." };
             if (t.hasGoal(input.issueId)) {
@@ -550,7 +397,7 @@ The tracker consumes reports while this session is idle. Task completion does no
                 ?.tasks.find((item) => item.id === input.id);
               return { text: `Monitoring computation ${input.id}: ${task?.status ?? "registered"}, progress ${task?.progress ?? "unknown"}%. Auto-nudge follows the user's separate issue setting.` };
             }
-            // Cross-host worker (Scheme B): issue lives on a Hub host; observe locally on this host
+            // Cross-host worker (Scheme B): issue lives on a federated Hub host; observe locally on this host
             // and federate observed status back to the Hub transparently.
             let binding = remoteAgentIssueBindings.get(request.agentId) ?? null;
             if (!binding) {
@@ -587,11 +434,6 @@ The tracker consumes reports while this session is idle. Task completion does no
             cascade: z.boolean().optional(),
           }),
           async execute(input) {
-            const activeHub = options.getHubRuntime?.() ?? null;
-            if (activeHub) {
-              await activeHub.rpc.call("removeGoal", { id: input.id, cascade: Boolean(input.cascade) });
-              return { text: `Deleted issue ${input.id}.` };
-            }
             const t = await options.getTracker();
             if (!t) return { isError: true, text: "Issue tracker not ready." };
             await t.removeGoal(input.id, Boolean(input.cascade));
@@ -723,47 +565,6 @@ The tracker consumes reports while this session is idle. Task completion does no
   cleanups.push(
     server.addHook("agent.create.after", async ({ agent }, context) => {
       options.onPaseo?.(context.paseo);
-      const hub = options.getHubRuntime?.() ?? null;
-      if (hub) {
-        const identity = await hub.agent.ensureIdentity(context.paseo);
-        const selfId = identity.serverId;
-        const parentSessionKey = extractParentSessionKey(selfId, agent.parentAgentId, undefined);
-        if (parentSessionKey && !agent.background) {
-          hub.agent.sendEvent({
-            kind: "subagent_discovered",
-            agentId: agent.id,
-            workspaceId: agent.workspaceId,
-            title: agent.title,
-            provider: agent.provider,
-            parentSessionKey,
-            background: agent.background,
-          });
-        } else if (!agent.background) {
-          const agentBinding = parseAgentGoalBinding(agent.metadata);
-          let binding: GoalBindingSelection | null = agentBinding?.pendingBind ? agentBinding : null;
-          if (!binding && agent.workspaceId) {
-            binding = await consumePendingWorkspaceBinding(agent.workspaceId, context.paseo);
-          }
-          if (binding) {
-            const dedupeKey = `${agent.id}:${binding.goalId}`;
-            if (!consumedAgentCreates.has(dedupeKey)) {
-              rememberBounded(consumedAgentCreates, dedupeKey);
-              await hub.rpc.call("bindSession", {
-                goalId: binding.goalId,
-                serverId: selfId,
-                hostLabel: identity.hostLabel,
-                agentId: agent.id,
-                workspaceId: agent.workspaceId,
-                title: agent.title ?? undefined,
-                provider: agent.provider,
-              }).catch(() => undefined);
-            }
-          }
-        }
-        void hub.agent.pushLocalSync(context.paseo).catch(() => undefined);
-        return;
-      }
-
       const tracker = await options.getTracker();
       if (!tracker) return;
 
@@ -800,28 +601,6 @@ The tracker consumes reports while this session is idle. Task completion does no
   cleanups.push(
     server.addHook("agent.turn.before", async ({ agent }, context) => {
       options.onPaseo?.(context.paseo);
-      const hub = options.getHubRuntime?.() ?? null;
-      if (hub) {
-        const { serverId: selfId } = await hub.agent.ensureIdentity(context.paseo);
-        const parentSessionKey = extractParentSessionKey(selfId, agent.parentAgentId, undefined);
-        hub.agent.sendEvent({
-          kind: "turn_before",
-          agentId: agent.id,
-          workspaceId: agent.workspaceId,
-          title: agent.title,
-          provider: agent.provider,
-          parentSessionKey,
-          background: agent.background,
-        });
-        void options.fleet
-          .fetchLastUserMessage(selfId, agent.id)
-          .then((msg) => {
-            if (msg) hub.agent.sendEvent({ kind: "user_message_updated", agentId: agent.id, text: msg });
-          })
-          .catch(() => undefined);
-        return;
-      }
-
       const tracker = await options.getTracker();
       if (!tracker) return;
       const selfId = await tracker.ensureSelfHost(context.paseo);
@@ -847,49 +626,6 @@ The tracker consumes reports while this session is idle. Task completion does no
   cleanups.push(
     server.addHook("agent.turn.after", async ({ agent, turnId, outcome }, context) => {
       options.onPaseo?.(context.paseo);
-      const hub = options.getHubRuntime?.() ?? null;
-      if (hub) {
-        const { serverId: selfId } = await hub.agent.ensureIdentity(context.paseo);
-        const parentSessionKey = extractParentSessionKey(selfId, agent.parentAgentId, undefined);
-        const errorMessage =
-          outcome.kind === "failed"
-            ? [outcome.error?.code, outcome.error?.message]
-                .filter((part): part is string => typeof part === "string" && part.trim().length > 0)
-                .join(": ")
-                .trim() || null
-            : null;
-        const summary =
-          outcome.kind !== "canceled"
-            ? errorMessage ?? (await options.fleet.fetchLastTurnSummary(selfId, agent.id, turnId).catch(() => null))
-            : errorMessage;
-        const backgroundWorkObservedAt = new Date().toISOString();
-        const observedBackground = options.fleet.fetchBackgroundWorkForTurn
-          ? await options.fleet
-              .fetchBackgroundWorkForTurn(selfId, agent.id, turnId, outcome.kind)
-              .catch(() => ({ nativeHeartbeats: [], backgroundWork: [] }))
-          : undefined;
-        hub.agent.sendEvent({
-          kind: "turn_after",
-          agentId: agent.id,
-          workspaceId: agent.workspaceId,
-          title: agent.title,
-          provider: agent.provider,
-          parentSessionKey,
-          background: agent.background,
-          outcome: outcome.kind,
-          summary,
-          ...(observedBackground
-            ? {
-                nativeHeartbeats: observedBackground.nativeHeartbeats,
-                nativeHeartbeatsObservedAt: backgroundWorkObservedAt,
-                backgroundWork: observedBackground.backgroundWork,
-                backgroundWorkObservedAt,
-              }
-            : {}),
-        });
-        return;
-      }
-
       const tracker = await options.getTracker();
       if (!tracker) return;
       const selfId = await tracker.ensureSelfHost(context.paseo);
@@ -957,19 +693,6 @@ The tracker consumes reports while this session is idle. Task completion does no
           console.error(`Auto-approving goal tool failed for ${agent.id}: ${err instanceof Error ? err.message : String(err)}`);
         }
       }
-      const hub = options.getHubRuntime?.() ?? null;
-      if (hub) {
-        const { serverId: selfId } = await hub.agent.ensureIdentity(context.paseo);
-        hub.agent.sendEvent({
-          kind: "permission_before",
-          agentId: agent.id,
-          requestId: request.id,
-          title: typeof (request as { title?: unknown }).title === "string" ? (request as { title: string }).title : undefined,
-          parentSessionKey: extractParentSessionKey(selfId, agent.parentAgentId, undefined),
-          background: agent.background,
-        });
-        return;
-      }
       const tracker = await options.getTracker();
       if (!tracker) return;
       const selfId = await tracker.ensureSelfHost(context.paseo);
@@ -989,11 +712,6 @@ The tracker consumes reports while this session is idle. Task completion does no
   cleanups.push(
     server.addHook("agent.permission.after", async ({ agent }, context) => {
       options.onPaseo?.(context.paseo);
-      const hub = options.getHubRuntime?.() ?? null;
-      if (hub) {
-        hub.agent.sendEvent({ kind: "permission_after", agentId: agent.id });
-        return;
-      }
       const tracker = await options.getTracker();
       if (!tracker) return;
       const selfId = await tracker.ensureSelfHost(context.paseo);
@@ -1004,11 +722,6 @@ The tracker consumes reports while this session is idle. Task completion does no
   cleanups.push(
     server.addHook("agent.close.after", async ({ agent }, context) => {
       options.onPaseo?.(context.paseo);
-      const hub = options.getHubRuntime?.() ?? null;
-      if (hub) {
-        hub.agent.sendEvent({ kind: "session_closed", agentId: agent.id, archived: false });
-        return;
-      }
       const tracker = await options.getTracker();
       if (!tracker) return;
       const selfId = await tracker.ensureSelfHost(context.paseo);
@@ -1019,11 +732,6 @@ The tracker consumes reports while this session is idle. Task completion does no
   cleanups.push(
     server.addHook("agent.archive.after", async ({ agent }, context) => {
       options.onPaseo?.(context.paseo);
-      const hub = options.getHubRuntime?.() ?? null;
-      if (hub) {
-        hub.agent.sendEvent({ kind: "session_closed", agentId: agent.id, archived: true });
-        return;
-      }
       const tracker = await options.getTracker();
       if (!tracker) return;
       const selfId = await tracker.ensureSelfHost(context.paseo);

@@ -1,7 +1,6 @@
-import { useEffect, useSyncExternalStore } from "react";
+import { useSyncExternalStore } from "react";
 import { Text, View } from "react-native";
 import {
-  useSettings,
   type PluginAgentPanelProps,
   type PluginClientContext,
   type PluginComposerItemProps,
@@ -23,8 +22,6 @@ import { IssueComposerPill } from "./client/composer-pill";
 import { GoalSettingsScreen } from "./client/settings-screen";
 import { NotificationSettingsScreen } from "./client/notification-settings";
 import { IssueHubSettingsScreen } from "./client/hub-settings";
-import { syncDirectIssueHubConnection } from "./client/hub-connection";
-import { issueHubDeviceSettings } from "./shared/settings";
 
 function CountTag({ count, color, bg }: { count: number; color: string; bg: string }) {
   if (count <= 0) return null;
@@ -38,17 +35,6 @@ function CountTag({ count, color, bg }: { count: number; color: string; bg: stri
 import { getGoalOpenAttentions } from "./client/linear-view-model";
 
 function GoalsSidebarItem({ currentScreen, openScreen, theme }: PluginSidebarItemProps) {
-  const hubDevice = useSettings(issueHubDeviceSettings);
-  useEffect(() => {
-    if (hubDevice.status === "ready") {
-      syncDirectIssueHubConnection(hubDevice.values, fleetStore, setTrackerSnapshot);
-    }
-  }, [
-    hubDevice.status,
-    hubDevice.status === "ready" ? hubDevice.values.hubUrl : "",
-    hubDevice.status === "ready" ? hubDevice.values.password : "",
-  ]);
-
   const hosts = useSyncExternalStore(fleetStore.subscribe, fleetStore.read, fleetStore.read);
   const snapshot = mergeFleet(hosts, null);
   const radar = snapshot ? evaluateGoalRadar(snapshot.goals, snapshot.liveSessions) : null;
@@ -101,7 +87,7 @@ export default function contribute(client: PluginClientContext) {
   });
   const removeHubSettings = client.addSettingsScreen({
     id: "issue-hub",
-    title: "Issue Hub",
+    title: "主机模式",
     icon: "Cloud",
     Component: IssueHubSettingsScreen,
   });

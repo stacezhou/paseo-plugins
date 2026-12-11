@@ -1,7 +1,7 @@
 {
   "name": "paseo-issue",
   "version": "0.1.0",
-  "description": "Issue tracker & execution monitoring plugin for Paseo with centralized Issue Hub support",
+  "description": "Issue tracker, resource scheduler & execution monitoring plugin for Paseo (local & federated hub modes)",
   "license": "MIT",
   "type": "module",
   "repository": {

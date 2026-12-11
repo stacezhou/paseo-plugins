@@ -1,13 +1,13 @@
 {
-  "name": "paseo-goal",
+  "name": "paseo-issue",
   "version": "0.1.0",
-  "description": "Goal tracker for Paseo: bind live Agent sessions, nested sub-goals, dependencies, due dates, and duration telemetry",
+  "description": "Issue tracker & execution monitoring plugin for Paseo with centralized Issue Hub support",
   "license": "MIT",
   "type": "module",
   "repository": {
     "type": "git",
     "url": "https://github.com/stacezhou/paseo-plugins.git",
-    "directory": "paseo-goal"
+    "directory": "paseo-issue"
   },
   "scripts": {
     "typecheck": "tsc --noEmit",

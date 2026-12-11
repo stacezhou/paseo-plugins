@@ -1,0 +1,5 @@
+# Example Caddyfile for automatic HTTPS + WebSocket reverse proxy
+# Replace issues.example.com with your domain.
+issues.example.com {
+    reverse_proxy 127.0.0.1:8787
+}

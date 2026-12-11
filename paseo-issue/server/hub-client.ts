@@ -1,0 +1,496 @@
+import type {
+  ComputationRegistration,
+  Goal,
+  TrackerSnapshot,
+} from "../shared/contracts.ts";
+import {
+  HUB_RPC_DEFINITIONS,
+  hubPingOutputSchema,
+  hubRpcEnvelopeSchema,
+  hubToClientMessageSchema,
+  hubToHostMessageSchema,
+  normalizeHubUrl,
+  toHubWebSocketUrl,
+  validateHubUrl,
+  type HostToHubMessage,
+  type HubConnectionConfig,
+  type HubPingOutput,
+  type HubRpcMethod,
+} from "../shared/hub-protocol.ts";
+import type { SyncedComputationObservation } from "../shared/binding-metadata.ts";
+import type { FleetBridge, PaseoApi } from "./fleet.ts";
+
+export function isHubConfigured(config: HubConnectionConfig | null | undefined): config is HubConnectionConfig {
+  return Boolean(config && normalizeHubUrl(config.hubUrl).length > 0 && config.password.length > 0);
+}
+
+/**
+ * Lightweight HTTP RPC client for calling `paseo-issue-hub`.
+ */
+export class HubRpcClient {
+  readonly hubUrl: string;
+  readonly password: string;
+
+  constructor(config: HubConnectionConfig) {
+    this.hubUrl = validateHubUrl(config.hubUrl);
+    this.password = config.password;
+  }
+
+  async ping(): Promise<HubPingOutput> {
+    const res = await fetch(`${this.hubUrl}/api/ping`, {
+      method: "GET",
+      headers: { Authorization: `Bearer ${this.password}` },
+    });
+    if (!res.ok) {
+      throw new Error(`Issue Hub ping failed (${res.status})`);
+    }
+    const json = await res.json();
+    return hubPingOutputSchema.parse(json);
+  }
+
+  async call<M extends HubRpcMethod>(method: M, input: unknown = {}): Promise<unknown> {
+    const res = await fetch(`${this.hubUrl}/api/rpc/${method}`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${this.password}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(input ?? {}),
+    });
+    const text = await res.text();
+    let parsedJson: unknown;
+    try {
+      parsedJson = text ? JSON.parse(text) : {};
+    } catch {
+      throw new Error(`Issue Hub returned non-JSON (${res.status}): ${text.slice(0, 120)}`);
+    }
+    const envelope = hubRpcEnvelopeSchema.safeParse(parsedJson);
+    if (!envelope.success) {
+      throw new Error(`Issue Hub returned unexpected response (${res.status})`);
+    }
+    if (!envelope.data.ok) {
+      throw new Error(envelope.data.error);
+    }
+    const def = HUB_RPC_DEFINITIONS[method];
+    return def.output.parse(envelope.data.data);
+  }
+
+  async registerComputation(input: ComputationRegistration & { serverId: string; agentId: string }): Promise<{
+    snapshot: TrackerSnapshot;
+    goal: Goal | null;
+  }> {
+    const res = await fetch(`${this.hubUrl}/api/rpc/registerComputation`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${this.password}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(input),
+    });
+    const json = await res.json();
+    const envelope = hubRpcEnvelopeSchema.parse(json);
+    if (!envelope.ok) throw new Error(envelope.error);
+    return envelope.data as { snapshot: TrackerSnapshot; goal: Goal | null };
+  }
+}
+
+/**
+ * Subscribe to real-time TrackerSnapshot broadcasts from `paseo-issue-hub` over /ws/client.
+ */
+export function subscribeHubClientSnapshots(
+  config: HubConnectionConfig,
+  onSnapshot: (snapshot: TrackerSnapshot) => void,
+  onError?: (error: Error) => void,
+): () => void {
+  let stopped = false;
+  let ws: WebSocket | null = null;
+  let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  let pingTimer: ReturnType<typeof setInterval> | null = null;
+  let attempt = 0;
+
+  const scheduleReconnect = () => {
+    if (stopped || reconnectTimer) return;
+    const delay = Math.min(30_000, 1000 * 2 ** Math.min(attempt, 5));
+    attempt += 1;
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = null;
+      connect();
+    }, delay);
+  };
+
+  const connect = () => {
+    if (stopped) return;
+    let url: string;
+    try {
+      url = toHubWebSocketUrl(config.hubUrl, "/ws/client");
+    } catch (err) {
+      onError?.(err instanceof Error ? err : new Error(String(err)));
+      return;
+    }
+
+    const socket = new WebSocket(url);
+    ws = socket;
+
+    socket.addEventListener("open", () => {
+      if (stopped) {
+        socket.close();
+        return;
+      }
+      socket.send(JSON.stringify({ type: "client.auth", password: config.password }));
+    });
+
+    socket.addEventListener("message", (ev) => {
+      if (stopped) return;
+      let json: unknown;
+      try {
+        json = JSON.parse(typeof ev.data === "string" ? ev.data : String(ev.data));
+      } catch {
+        return;
+      }
+      const parsed = hubToClientMessageSchema.safeParse(json);
+      if (!parsed.success) return;
+      const msg = parsed.data;
+      if (msg.type === "client.auth_ok") {
+        attempt = 0;
+        if (pingTimer) clearInterval(pingTimer);
+        pingTimer = setInterval(() => {
+          if (socket.readyState === WebSocket.OPEN) {
+            socket.send(JSON.stringify({ type: "ping", ts: Date.now() }));
+          }
+        }, 25_000);
+      } else if (msg.type === "client.auth_error") {
+        onError?.(new Error(msg.error));
+        stopped = true;
+        socket.close();
+      } else if (msg.type === "client.snapshot") {
+        onSnapshot(msg.snapshot);
+      }
+    });
+
+    socket.addEventListener("error", () => {
+      onError?.(new Error("Issue Hub WebSocket connection error"));
+    });
+
+    socket.addEventListener("close", () => {
+      if (pingTimer) {
+        clearInterval(pingTimer);
+        pingTimer = null;
+      }
+      if (ws === socket) ws = null;
+      scheduleReconnect();
+    });
+  };
+
+  connect();
+
+  return () => {
+    stopped = true;
+    if (reconnectTimer) clearTimeout(reconnectTimer);
+    if (pingTimer) clearInterval(pingTimer);
+    ws?.close();
+    ws = null;
+  };
+}
+
+export type HubHostEvent = Extract<HostToHubMessage, { type: "host.event" }>["event"];
+
+/**
+ * Daemon-side outbound WebSocket agent that connects to `paseo-issue-hub` (/ws/host),
+ * pushes local-only sessions & lifecycle events, and executes Hub-dispatched commands.
+ */
+export class HubDaemonAgent {
+  private readonly config: HubConnectionConfig;
+  private readonly fleet: FleetBridge;
+  private readonly getPaseo: () => PaseoApi | null;
+  private readonly syncIntervalMs: number;
+  private ws: WebSocket | null = null;
+  private authed = false;
+  private stopped = false;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private syncTimer: ReturnType<typeof setInterval> | null = null;
+  private pingTimer: ReturnType<typeof setInterval> | null = null;
+  private attempt = 0;
+  private serverId = "local";
+  private hostLabel = "本机";
+
+  constructor(options: {
+    config: HubConnectionConfig;
+    fleet: FleetBridge;
+    getPaseo: () => PaseoApi | null;
+    syncIntervalMs?: number;
+  }) {
+    this.config = options.config;
+    this.fleet = options.fleet;
+    this.getPaseo = options.getPaseo;
+    this.syncIntervalMs = options.syncIntervalMs ?? 12_000;
+  }
+
+  getIdentity(): { serverId: string; hostLabel: string } {
+    return { serverId: this.serverId, hostLabel: this.hostLabel };
+  }
+
+  isConnected(): boolean {
+    return this.authed && this.ws?.readyState === WebSocket.OPEN;
+  }
+
+  start(): void {
+    this.stopped = false;
+    void this.connect();
+    this.syncTimer = setInterval(() => {
+      void this.pushLocalSync().catch(() => undefined);
+    }, this.syncIntervalMs);
+  }
+
+  stop(): void {
+    this.stopped = true;
+    this.authed = false;
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    if (this.syncTimer) {
+      clearInterval(this.syncTimer);
+      this.syncTimer = null;
+    }
+    if (this.pingTimer) {
+      clearInterval(this.pingTimer);
+      this.pingTimer = null;
+    }
+    this.ws?.close();
+    this.ws = null;
+  }
+
+  sendEvent(event: HubHostEvent): void {
+    if (!this.authed || !this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    const msg: HostToHubMessage = { type: "host.event", event };
+    this.ws.send(JSON.stringify(msg));
+  }
+
+  async ensureIdentity(paseoInput?: PaseoApi | null): Promise<{ serverId: string; hostLabel: string }> {
+    const paseo = paseoInput ?? this.getPaseo();
+    if (paseo) {
+      await this.fleet.refreshHostDirectory(paseo).catch(() => undefined);
+    }
+    const self = this.fleet.getSelfHost();
+    if (self.serverId && self.serverId !== "local") {
+      this.serverId = self.serverId;
+      this.hostLabel = self.label;
+    }
+    return { serverId: this.serverId, hostLabel: this.hostLabel };
+  }
+
+  async pushLocalSync(paseoInput?: PaseoApi | null): Promise<void> {
+    if (!this.authed || !this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    const paseo = paseoInput ?? this.getPaseo();
+    if (!paseo) return;
+    const res = await this.fleet.syncAllHosts(paseo);
+    const selfId = res.selfHost.serverId;
+    if (selfId && selfId !== "local") {
+      this.serverId = selfId;
+      this.hostLabel = res.selfHost.label;
+    }
+    // Only report this daemon's OWN local agents/sessions to prevent duplicates across fleet.
+    const localAgents = res.discovered.filter((a) => a.serverId === selfId || a.serverId === "local");
+    const localSessions = Object.values(res.liveSessions).filter(
+      (s) => s.serverId === selfId || s.serverId === "local",
+    );
+    const msg: HostToHubMessage = {
+      type: "host.sync",
+      agents: localAgents,
+      sessions: localSessions,
+    };
+    this.ws.send(JSON.stringify(msg));
+  }
+
+  private scheduleReconnect(): void {
+    if (this.stopped || this.reconnectTimer) return;
+    const delay = Math.min(30_000, 1000 * 2 ** Math.min(this.attempt, 5));
+    this.attempt += 1;
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      void this.connect();
+    }, delay);
+  }
+
+  private async connect(): Promise<void> {
+    if (this.stopped) return;
+    await this.ensureIdentity();
+    let url: string;
+    try {
+      url = toHubWebSocketUrl(this.config.hubUrl, "/ws/host");
+    } catch {
+      return;
+    }
+
+    const socket = new WebSocket(url);
+    this.ws = socket;
+
+    socket.addEventListener("open", () => {
+      if (this.stopped) {
+        socket.close();
+        return;
+      }
+      const authMsg: HostToHubMessage = {
+        type: "host.auth",
+        password: this.config.password,
+        serverId: this.serverId,
+        hostLabel: this.hostLabel,
+      };
+      socket.send(JSON.stringify(authMsg));
+    });
+
+    socket.addEventListener("message", async (ev) => {
+      if (this.stopped) return;
+      let json: unknown;
+      try {
+        json = JSON.parse(typeof ev.data === "string" ? ev.data : String(ev.data));
+      } catch {
+        return;
+      }
+      const parsed = hubToHostMessageSchema.safeParse(json);
+      if (!parsed.success) return;
+      const msg = parsed.data;
+
+      if (msg.type === "host.auth_ok") {
+        this.authed = true;
+        this.attempt = 0;
+        if (this.pingTimer) clearInterval(this.pingTimer);
+        this.pingTimer = setInterval(() => {
+          if (socket.readyState === WebSocket.OPEN) {
+            socket.send(JSON.stringify({ type: "ping", ts: Date.now() }));
+          }
+        }, 25_000);
+        void this.pushLocalSync().catch(() => undefined);
+        return;
+      }
+
+      if (msg.type === "host.auth_error") {
+        console.error(`[paseo-issue] Issue Hub auth failed: ${msg.error}`);
+        this.stopped = true;
+        socket.close();
+        return;
+      }
+
+      if (msg.type === "host.cmd_request") {
+        await this.executeCommand(socket, msg.requestId, msg.command, msg.payload);
+      }
+    });
+
+    socket.addEventListener("close", () => {
+      this.authed = false;
+      if (this.pingTimer) {
+        clearInterval(this.pingTimer);
+        this.pingTimer = null;
+      }
+      if (this.ws === socket) this.ws = null;
+      this.scheduleReconnect();
+    });
+
+    socket.addEventListener("error", () => {
+      // Close event handles reconnect
+    });
+  }
+
+  private async executeCommand(
+    socket: WebSocket,
+    requestId: string,
+    command: string,
+    payload: Record<string, unknown>,
+  ): Promise<void> {
+    const reply = (ok: boolean, result?: unknown, error?: string) => {
+      if (socket.readyState !== WebSocket.OPEN) return;
+      const msg: HostToHubMessage = {
+        type: "host.cmd_result",
+        requestId,
+        ok,
+        ...(ok ? { result } : { error: error ?? "Command failed" }),
+      };
+      socket.send(JSON.stringify(msg));
+    };
+
+    try {
+      const selfId = this.fleet.getSelfHost().serverId;
+      switch (command) {
+        case "approvePermission": {
+          const ok = await this.fleet.approvePermission(
+            selfId,
+            String(payload.agentId),
+            typeof payload.requestId === "string" ? payload.requestId : undefined,
+          );
+          reply(true, ok);
+          break;
+        }
+        case "sendPrompt": {
+          await this.fleet.sendPrompt(selfId, String(payload.agentId), String(payload.text ?? ""));
+          reply(true, null);
+          break;
+        }
+        case "dispatchSession": {
+          const res = await this.fleet.dispatchSession({
+            serverId: selfId,
+            workspaceId: typeof payload.workspaceId === "string" ? payload.workspaceId : undefined,
+            provider: typeof payload.provider === "string" ? payload.provider : undefined,
+            title: String(payload.title ?? ""),
+            prompt: String(payload.prompt ?? ""),
+            goalId: String(payload.goalId ?? ""),
+          });
+          reply(true, res);
+          break;
+        }
+        case "setAgentGoalMetadata": {
+          await this.fleet.setAgentGoalMetadata(
+            selfId,
+            String(payload.agentId),
+            typeof payload.goalId === "string" ? payload.goalId : null,
+            typeof payload.goalLabel === "string" ? payload.goalLabel : null,
+          );
+          reply(true, null);
+          break;
+        }
+        case "setAgentObservedComputations": {
+          await this.fleet.setAgentObservedComputations(
+            selfId,
+            String(payload.agentId),
+            (Array.isArray(payload.observations) ? payload.observations : []) as SyncedComputationObservation[],
+          );
+          reply(true, null);
+          break;
+        }
+        case "fetchLastUserMessage": {
+          const text = await this.fleet.fetchLastUserMessage(selfId, String(payload.agentId));
+          reply(true, text);
+          break;
+        }
+        case "fetchLastTurnSummary": {
+          const text = await this.fleet.fetchLastTurnSummary(
+            selfId,
+            String(payload.agentId),
+            typeof payload.turnId === "string" ? payload.turnId : null,
+          );
+          reply(true, text);
+          break;
+        }
+        case "observeTurnBackgroundWork": {
+          const outcome = payload.outcome === "failed" || payload.outcome === "canceled" ? payload.outcome : "completed";
+          const res = await this.fleet.fetchBackgroundWorkForTurn(
+            selfId,
+            String(payload.agentId),
+            typeof payload.turnId === "string" ? payload.turnId : null,
+            outcome,
+          );
+          reply(true, res);
+          break;
+        }
+        case "syncNow": {
+          await this.pushLocalSync();
+          reply(true, null);
+          break;
+        }
+        default:
+          reply(false, undefined, `Unsupported host command: ${command}`);
+      }
+    } catch (err) {
+      reply(false, undefined, err instanceof Error ? err.message : String(err));
+    }
+  }
+}

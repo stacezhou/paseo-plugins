@@ -1,4 +1,4 @@
-# Paseo Goal (`paseo-goal`)
+# Paseo Goal (`paseo-issue`)
 
 **Goal Health Radar & Decision Workbench** for Paseo (**Paseo >= 0.19.1**):
 
@@ -137,7 +137,7 @@ After measuring a current value of 200ms, update the metric to auto-check it. Ma
 ## Install & Verify
 
 ```bash
-paseo plugin install github:stacezhou/paseo-plugins:paseo-goal
+paseo plugin install github:stacezhou/paseo-plugins:paseo-issue
 
 npm run typecheck
 npm test

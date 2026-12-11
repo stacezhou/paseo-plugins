@@ -1,0 +1,8 @@
+{
+  "id": "paseo-issue",
+  "name": "Paseo Issue",
+  "description": "Issue tracker & execution monitoring workbench for Paseo: multi-level nested issues, DAG risk propagation, cross-host sessions, centralized Issue Hub sync, and unfinished-session recovery.",
+  "requirements": {
+    "paseo": ">=0.19.1"
+  }
+}

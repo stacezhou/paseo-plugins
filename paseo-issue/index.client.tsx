@@ -1,10 +1,11 @@
-import { useSyncExternalStore } from "react";
+import { useEffect, useSyncExternalStore } from "react";
 import { Text, View } from "react-native";
-import type {
-  PluginAgentPanelProps,
-  PluginClientContext,
-  PluginComposerItemProps,
-  PluginSidebarItemProps,
+import {
+  useSettings,
+  type PluginAgentPanelProps,
+  type PluginClientContext,
+  type PluginComposerItemProps,
+  type PluginSidebarItemProps,
 } from "@getpaseo/plugin/client";
 import { SidebarRow } from "@getpaseo/plugin/client/ui";
 import { evaluateGoalRadar } from "./shared/health";
@@ -19,6 +20,9 @@ import { ComposerIssueField, NewWorkspaceIssueField } from "./client/issue-combo
 import { IssueComposerPill } from "./client/composer-pill";
 import { GoalSettingsScreen } from "./client/settings-screen";
 import { NotificationSettingsScreen } from "./client/notification-settings";
+import { IssueHubSettingsScreen } from "./client/hub-settings";
+import { syncDirectIssueHubConnection } from "./client/hub-connection";
+import { issueHubDeviceSettings } from "./shared/settings";
 
 function CountTag({ count, color, bg }: { count: number; color: string; bg: string }) {
   if (count <= 0) return null;
@@ -32,6 +36,17 @@ function CountTag({ count, color, bg }: { count: number; color: string; bg: stri
 import { getGoalOpenAttentions } from "./client/linear-view-model";
 
 function GoalsSidebarItem({ currentScreen, openScreen, theme }: PluginSidebarItemProps) {
+  const hubDevice = useSettings(issueHubDeviceSettings);
+  useEffect(() => {
+    if (hubDevice.status === "ready") {
+      syncDirectIssueHubConnection(hubDevice.values, fleetStore, setTrackerSnapshot);
+    }
+  }, [
+    hubDevice.status,
+    hubDevice.status === "ready" ? hubDevice.values.hubUrl : "",
+    hubDevice.status === "ready" ? hubDevice.values.password : "",
+  ]);
+
   const hosts = useSyncExternalStore(fleetStore.subscribe, fleetStore.read, fleetStore.read);
   const snapshot = mergeFleet(hosts, null);
   const radar = snapshot ? evaluateGoalRadar(snapshot.goals, snapshot.liveSessions) : null;
@@ -81,6 +96,12 @@ export default function contribute(client: PluginClientContext) {
     icon: "Bell",
     Component: NotificationSettingsScreen,
   });
+  const removeHubSettings = client.addSettingsScreen({
+    id: "issue-hub",
+    title: "Issue Hub",
+    icon: "Cloud",
+    Component: IssueHubSettingsScreen,
+  });
 
   const BoundAgentPanel = (props: PluginAgentPanelProps) => (
     <AgentGoalPanel
@@ -121,6 +142,7 @@ export default function contribute(client: PluginClientContext) {
     : () => {};
 
   return () => {
+    removeHubSettings();
     removeNotificationSettings();
     disconnectTracker();
     removeComposerPill();

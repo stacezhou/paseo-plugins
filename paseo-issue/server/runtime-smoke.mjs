@@ -15,7 +15,7 @@ async function run(cmd, args, env = process.env, timeout = 90_000) {
 }
 
 async function main() {
-  const tempRoot = await mkdtemp(join(tmpdir(), "paseo-goal-smoke-"));
+  const tempRoot = await mkdtemp(join(tmpdir(), "paseo-issue-smoke-"));
   const home = join(tempRoot, "home");
   const repo = join(tempRoot, "repo");
   const cleanEnv = { ...process.env, PASEO_HOME: home };
@@ -28,7 +28,7 @@ async function main() {
   let daemonStarted = false;
   try {
     await run("git", ["init", "-b", "main", repo]);
-    await writeFile(join(repo, "README.md"), "paseo-goal smoke\n", "utf8");
+    await writeFile(join(repo, "README.md"), "paseo-issue smoke\n", "utf8");
     await run("git", ["-C", repo, "add", "."]);
     await run("git", ["-C", repo, "-c", "user.name=Smoke", "-c", "user.email=smoke@test", "commit", "-m", "init"]);
 
@@ -38,7 +38,7 @@ async function main() {
     daemonStarted = true;
 
     // Copy plugin WITHOUT node_modules to simulate a fresh GitHub install on another host!
-    const cleanPluginDir = join(tempRoot, "paseo-goal-clean");
+    const cleanPluginDir = join(tempRoot, "paseo-issue-clean");
     await cp(pluginDir, cleanPluginDir, {
       recursive: true,
       filter: (src) => !src.includes("/node_modules") && !src.includes("\\node_modules"),
@@ -47,17 +47,17 @@ async function main() {
     const installed = await run("paseo", ["--home", home, "plugin", "install", cleanPluginDir, "--json"], cleanEnv);
     assert.ok(installed.stdout.length > 0, "Expected JSON response from plugin install");
 
-    const listed = JSON.parse((await run("paseo", ["--home", home, "plugin", "ls", "paseo-goal", "--json"], cleanEnv)).stdout);
-    const entry = Array.isArray(listed) ? listed.find((p) => p.id === "paseo-goal") : listed;
+    const listed = JSON.parse((await run("paseo", ["--home", home, "plugin", "ls", "paseo-issue", "--json"], cleanEnv)).stdout);
+    const entry = Array.isArray(listed) ? listed.find((p) => p.id === "paseo-issue") : listed;
     assert.equal(entry?.status, "running", `Expected running plugin, got: ${JSON.stringify(entry)}`);
     assert.ok(!entry?.error, `Unexpected plugin error: ${entry?.error}`);
 
-    await run("paseo", ["--home", home, "plugin", "reload", "paseo-goal"], cleanEnv);
-    const afterReload = JSON.parse((await run("paseo", ["--home", home, "plugin", "ls", "paseo-goal", "--json"], cleanEnv)).stdout);
-    const reloaded = Array.isArray(afterReload) ? afterReload.find((p) => p.id === "paseo-goal") : afterReload;
+    await run("paseo", ["--home", home, "plugin", "reload", "paseo-issue"], cleanEnv);
+    const afterReload = JSON.parse((await run("paseo", ["--home", home, "plugin", "ls", "paseo-issue", "--json"], cleanEnv)).stdout);
+    const reloaded = Array.isArray(afterReload) ? afterReload.find((p) => p.id === "paseo-issue") : afterReload;
     assert.equal(reloaded?.status, "running", `Expected running after reload, got: ${JSON.stringify(reloaded)}`);
 
-    const logs = (await run("paseo", ["--home", home, "plugin", "logs", "paseo-goal"], cleanEnv)).stdout;
+    const logs = (await run("paseo", ["--home", home, "plugin", "logs", "paseo-issue"], cleanEnv)).stdout;
     assert.match(logs, /Plugin ready/);
     assert.doesNotMatch(logs, /stderr/i);
 
@@ -65,7 +65,7 @@ async function main() {
       JSON.stringify(
         {
           result: "passed",
-          plugin: "paseo-goal",
+          plugin: "paseo-issue",
           checks: [
             "isolated paseo daemon boot",
             "clean checkout without node_modules",

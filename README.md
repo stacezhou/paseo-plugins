@@ -6,7 +6,7 @@ A collection of plugins for [Paseo](https://paseo.sh).
 
 | Plugin | Type | Description | Install Source |
 | :--- | :--- | :--- | :--- |
-| [`paseo-goal`](./paseo-goal) | Client + Server | Goal Health Radar & Decision Workbench for Paseo: multi-level nested goals, DAG risk propagation, cross-host sessions, automatic handoff sub-goals, customizable columns, and unfinished-session recovery. | `github:stacezhou/paseo-plugins:paseo-goal` |
+| [`paseo-issue`](./paseo-issue) | Client + Server | Goal Health Radar & Decision Workbench for Paseo: multi-level nested goals, DAG risk propagation, cross-host sessions, automatic handoff sub-goals, customizable columns, and unfinished-session recovery. | `github:stacezhou/paseo-plugins:paseo-issue` |
 | [Input Experience / 输入框体验优化](./paseo-input-experience) | Client | Reusable Prompt templates with buttons above the composer, configurable insert or send actions, and `Cmd/Ctrl+Enter` to steer queued messages from an empty composer. | `github:stacezhou/paseo-plugins:paseo-input-experience` |
 | [`paseo-cursor-usage`](./paseo-cursor-usage) | Server | Displays monthly personal Cursor quota usage using local Cursor CLI (`cursor-agent`) credentials. | `github:stacezhou/paseo-plugins:paseo-cursor-usage` |
 | [`paseo-codex-resets`](./paseo-codex-resets) | Client + Server | Shows available Codex reset cards and expiration dates, with a Desktop/Web Usage button to redeem a selected card after confirmation. | `github:stacezhou/paseo-plugins:paseo-codex-resets` |
@@ -17,7 +17,7 @@ A collection of plugins for [Paseo](https://paseo.sh).
 
 ```bash
 # Goal Tracker for Paseo
-paseo plugin install github:stacezhou/paseo-plugins:paseo-goal
+paseo plugin install github:stacezhou/paseo-plugins:paseo-issue
 
 # Input Experience: Prompt templates and Cmd+Enter queue steering
 paseo plugin install github:stacezhou/paseo-plugins:paseo-input-experience

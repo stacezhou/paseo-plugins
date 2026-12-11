@@ -25,3 +25,24 @@ export const notificationSettings = defineSettings({
   version: 1,
   schema: notificationSettingsSchema,
 });
+
+export const issueHubSettingsSchema = z.object({
+  hubUrl: z.string().trim().default(""),
+  password: z.string().default(""),
+});
+
+export type IssueHubSettings = z.output<typeof issueHubSettingsSchema>;
+
+export const issueHubDeviceSettings = defineSettings({
+  id: "issue-hub",
+  scope: "device",
+  version: 1,
+  schema: issueHubSettingsSchema,
+});
+
+export const issueHubHostSettings = defineSettings({
+  id: "issue-hub-host",
+  scope: "host",
+  version: 1,
+  schema: issueHubSettingsSchema,
+});

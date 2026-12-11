@@ -114,9 +114,24 @@ export interface TrackerHost {
 }
 
 export class FleetStore {
+  private allHosts: readonly TrackerHost[] = [];
   private hosts: readonly TrackerHost[] = [];
+  private exclusiveHostId: string | null = null;
   private listeners = new Set<() => void>();
   private registrations = new Map<string, symbol>();
+
+  private recomputeVisible(): void {
+    this.hosts = this.exclusiveHostId
+      ? this.allHosts.filter((h) => h.hostId === this.exclusiveHostId)
+      : this.allHosts;
+    for (const listener of this.listeners) listener();
+  }
+
+  setExclusiveHost(hostId: string | null): void {
+    if (this.exclusiveHostId === hostId) return;
+    this.exclusiveHostId = hostId;
+    this.recomputeVisible();
+  }
 
   read = (): readonly TrackerHost[] => this.hosts;
   subscribe = (listener: () => void): (() => void) => {
@@ -127,13 +142,13 @@ export class FleetStore {
   register(hostId: string, label: string, client: TrackerHost["client"]) {
     const token = Symbol();
     this.registrations.set(hostId, token);
-    const previous = this.hosts.find((h) => h.hostId === hostId);
+    const previous = this.allHosts.find((h) => h.hostId === hostId);
     let current: TrackerHost = { hostId, label, client, snapshot: previous?.snapshot ?? null, error: null };
     const publish = () => {
-      this.hosts = this.hosts.some((h) => h.hostId === hostId)
-        ? this.hosts.map((h) => h.hostId === hostId ? current : h)
-        : [...this.hosts, current];
-      for (const listener of this.listeners) listener();
+      this.allHosts = this.allHosts.some((h) => h.hostId === hostId)
+        ? this.allHosts.map((h) => h.hostId === hostId ? current : h)
+        : [...this.allHosts, current];
+      this.recomputeVisible();
     };
     const active = () => this.registrations.get(hostId) === token;
     publish();
@@ -145,13 +160,13 @@ export class FleetStore {
       },
       fail: (error: unknown) => {
         if (!active()) return;
-        current = { ...this.hosts.find((h) => h.hostId === hostId)!, error: error instanceof Error ? error.message : String(error) };
+        current = { ...this.allHosts.find((h) => h.hostId === hostId)!, error: error instanceof Error ? error.message : String(error) };
         publish();
       },
       dispose: () => {
         if (!active()) return;
         this.registrations.delete(hostId);
-        current = { ...this.hosts.find((h) => h.hostId === hostId)!, client: null, error: "主机离线" };
+        current = { ...this.allHosts.find((h) => h.hostId === hostId)!, client: null, error: "主机离线" };
         publish();
       },
     };
@@ -164,10 +179,10 @@ export class FleetStore {
   }
 
   apply(hostId: string, client: TrackerHost["client"], snapshot: TrackerSnapshot): void {
-    const host = this.hosts.find((h) => h.hostId === hostId);
+    const host = this.allHosts.find((h) => h.hostId === hostId);
     if (host?.client !== client) return;
-    this.hosts = this.hosts.map((h) => h === host ? { ...h, snapshot: scopeSnapshot(hostId, snapshot), error: snapshot.error } : h);
-    for (const listener of this.listeners) listener();
+    this.allHosts = this.allHosts.map((h) => h === host ? { ...h, snapshot: scopeSnapshot(hostId, snapshot), error: snapshot.error } : h);
+    this.recomputeVisible();
   }
 }
 

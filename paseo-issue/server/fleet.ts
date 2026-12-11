@@ -241,13 +241,22 @@ export class FleetBridge {
     const tasks = hosts
       .filter((h) => (this.localOnly ? h.self : h.self || h.status === "online"))
       .map(async (host) => {
-        const client = await this.getClient(host.serverId);
+        let client = await this.getClient(host.serverId);
         if (!client) return;
         try {
-          const [agentRes, wsRes] = await Promise.all([
-            client.agents.list({ page: { limit: 100 } }).catch(() => ({ entries: [] })),
-            client.workspaces.list({ page: { limit: 100 } }).catch(() => ({ entries: [] })),
-          ]);
+          let agentRes: { entries?: Awaited<ReturnType<PaseoApi["agents"]["list"]>>["entries"] };
+          try {
+            agentRes = await client.agents.list({ page: { limit: 100 } });
+          } catch (firstErr) {
+            if (host.self) throw firstErr;
+            // Relay / remote host channels can close silently across reconnects;
+            // evict the stale cached client and open a fresh route once.
+            this.remoteClients.delete(host.serverId);
+            client = await this.getClient(host.serverId);
+            if (!client) return;
+            agentRes = await client.agents.list({ page: { limit: 100 } });
+          }
+          const wsRes = await client.workspaces.list({ page: { limit: 100 } }).catch(() => ({ entries: [] }));
           scannedServerIds.add(host.serverId);
 
           const wsNames = new Map<string, string>();

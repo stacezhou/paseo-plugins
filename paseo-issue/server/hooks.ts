@@ -26,9 +26,11 @@ import { extractParentSessionKey, type FleetBridge, type PaseoApi } from "./flee
 import type { HubDaemonAgent, HubRpcClient } from "./hub-client.ts";
 import {
   computeResourceCapacityView,
+  leaseBudgetCapSchema,
   leaseOwnerTypeSchema,
   leaseYieldHintSchema,
   leaseYieldModeSchema,
+  speculativeBranchStatusSchema,
 } from "../shared/resources.ts";
 import type { ResourceManagerEngine } from "./resource-engine.ts";
 import { formatKeyResults, type GoalTrackerEngine } from "./tracker.ts";
@@ -665,6 +667,49 @@ The tracker consumes reports while this session is idle. Task completion does no
                   if (!mgr) return { isError: true, text: "Resource manager not ready." };
                   await mgr.transitionLease(input);
                   return { text: `Lease ${input.leaseId} transitioned via '${input.action}'.` };
+                },
+              }),
+              defineAgentTool({
+                name: "issue_speculative_start",
+                title: "Start Speculative Branch Exploration",
+                description:
+                  "When blocked on human decision, start an isolated, read-only speculative exploration branch using idle resources. Automatically enforces noExternalSideEffects=true, lowest-priority speculative lease, preemptible pause mode, and a strict budget cap.",
+                input: z.object({
+                  issueId: z.string().trim().min(1),
+                  title: z.string().trim().min(1).max(200),
+                  hypothesis: z.string().trim().min(1).max(500),
+                  branchName: z.string().trim().min(1).max(160).optional(),
+                  worktreePath: z.string().trim().max(1024).nullable().optional(),
+                  resourceId: z.string().trim().min(1).max(80).optional(),
+                  resourceAmount: z.number().finite().min(0).optional(),
+                  budgetCap: leaseBudgetCapSchema.partial().optional(),
+                }),
+                async execute(input) {
+                  const mgr = await options.getResourceManager?.();
+                  if (!mgr) return { isError: true, text: "Resource manager not ready." };
+                  const { branch } = await mgr.startSpeculativeBranch(input);
+                  return {
+                    text: `Speculative branch ${branch.id} (${branch.branchName}) started [${branch.status}]. Policy: noExternalSideEffects=true, budgetCap=${branch.budgetCap.maxDurationMin}m. Report verified findings via issue_speculative_report.`,
+                  };
+                },
+              }),
+              defineAgentTool({
+                name: "issue_speculative_report",
+                title: "Report Speculative Exploration Findings",
+                description:
+                  "Report empirical findings from a speculative exploration branch and mark it ready so the user can adopt or discard it in Inbox with 1 click.",
+                input: z.object({
+                  branchId: z.string().trim().min(1),
+                  status: speculativeBranchStatusSchema.default("ready"),
+                  evidenceSummary: z.string().max(2000),
+                }),
+                async execute(input) {
+                  const mgr = await options.getResourceManager?.();
+                  if (!mgr) return { isError: true, text: "Resource manager not ready." };
+                  await mgr.updateSpeculativeBranch(input);
+                  return {
+                    text: `Speculative branch ${input.branchId} updated to '${input.status}'. Findings surfaced in Inbox for human decision.`,
+                  };
                 },
               }),
             ]

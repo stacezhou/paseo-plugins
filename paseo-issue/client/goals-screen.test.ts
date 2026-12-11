@@ -98,7 +98,7 @@ function mountScreen(config: {
         hasIssueFilters: (filters: any) => Object.values(filters).some(Boolean),
       };
       if (id === "./primitives") return components;
-      if (id === "./resources-screen") return { ResourcesScreen: "ResourcesScreen", ResourceStrip: "ResourceStrip" };
+      if (id === "./resources-screen") return { ResourceProposalsBanner: "ResourceProposalsBanner", ResourcesScreen: "ResourcesScreen", ResourceStrip: "ResourceStrip" };
       if (id === "./session-navigation") return { openGoalSession() {} };
       if (id === "./theme") return {
         buildPalette: () => ({}), hairline: () => 1, formatShortRelativeTime: () => "刚刚", labelDotColor: () => "muted",

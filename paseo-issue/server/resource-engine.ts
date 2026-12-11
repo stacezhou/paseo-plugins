@@ -2,9 +2,11 @@ import { randomUUID } from "node:crypto";
 import type { Goal } from "../shared/contracts.ts";
 import {
   computeResourceCapacityView,
+  detectResourceProposals,
   evaluateResourceQueue,
   leaseRequestInputSchema,
   resourceInputSchema,
+  speculativeBranchStartInputSchema,
   type LeaseRequestInput,
   type QueuedLeaseEntry,
   type ResourceDefinition,
@@ -12,8 +14,12 @@ import {
   type ResourceLease,
   type ResourceProbeSnapshot,
   type ResourceProbeType,
+  type ResourceProposal,
   type ResourceSample,
   type ResourceSnapshot,
+  type SpeculativeBranch,
+  type SpeculativeBranchStartInput,
+  type SpeculativeBranchStatus,
 } from "../shared/resources.ts";
 import {
   builtinDiskProbe,
@@ -55,6 +61,8 @@ export class ResourceManagerEngine {
 
   private resources: ResourceDefinition[] = [];
   private leases: ResourceLease[] = [];
+  private proposals: ResourceProposal[] = [];
+  private branches: SpeculativeBranch[] = [];
 
   constructor(options: ResourceEngineOptions) {
     this.store = options.store;
@@ -78,6 +86,8 @@ export class ResourceManagerEngine {
   initialize(): void {
     this.resources = this.store.listResources();
     this.leases = this.store.listResourceLeases();
+    this.proposals = this.store.listResourceProposals();
+    this.branches = this.store.listSpeculativeBranches();
 
     if (this.seedDefaults && this.resources.length === 0 && !this.store.getMeta("resourcesSeeded")) {
       const nowIso = new Date(this.now()).toISOString();
@@ -163,6 +173,8 @@ export class ResourceManagerEngine {
       leases: [...this.leases],
       queueOrder,
       samples,
+      proposals: [...this.proposals],
+      speculativeBranches: [...this.branches],
       updatedAt: new Date(this.now()).toISOString(),
     };
   }
@@ -225,6 +237,7 @@ export class ResourceManagerEngine {
     const nowIso = new Date(this.now()).toISOString();
     const id = input.id ?? `lease-${randomUUID().slice(0, 8)}`;
 
+    const isSpeculative = Boolean(input.speculative);
     const lease: ResourceLease = {
       id,
       issueId: input.issueId,
@@ -234,8 +247,11 @@ export class ResourceManagerEngine {
       resourceId: input.resourceId,
       amount: input.amount,
       status: "queued",
-      yieldMode: input.yieldMode,
+      // Speculative exploration leases are always preemptible so they never block formal work
+      yieldMode: isSpeculative ? "pause" : input.yieldMode,
       yieldHint: input.yieldHint ?? null,
+      speculative: isSpeculative,
+      budgetCap: input.budgetCap ?? (isSpeculative ? { maxDurationMin: 30 } : null),
       metadata: input.metadata,
       createdAt: nowIso,
       startedAt: null,
@@ -246,7 +262,13 @@ export class ResourceManagerEngine {
     this.leases.push(lease);
     this.store.upsertResourceLease(lease);
 
+    // If a formal lease needs capacity held by speculative leases, preempt speculative leases first
+    if (!isSpeculative) {
+      await this.preemptSpeculativeFor(resource, lease.amount);
+    }
+
     await this.drainQueue(resource.id);
+    this.refreshProposals();
     const updated = this.leases.find((l) => l.id === id) ?? lease;
     this.emit();
     return { lease: updated, snapshot: this.snapshot() };
@@ -321,6 +343,245 @@ export class ResourceManagerEngine {
       }
     }
 
+    this.refreshProposals();
+    this.emit();
+    return this.snapshot();
+  }
+
+  /**
+   * Automatically pauses active speculative leases on a resource when formal work arrives
+   * and needs capacity, enforcing zero-impact speculative execution.
+   */
+  private async preemptSpeculativeFor(resource: ResourceDefinition, neededAmount: number): Promise<void> {
+    const cap = computeResourceCapacityView(resource, this.probeSnapshots.get(resource.id), this.leases);
+    if (cap.admittable >= neededAmount) return;
+
+    let freed = 0;
+    const needed = neededAmount - cap.admittable;
+    const specActive = this.leases.filter(
+      (l) => l.resourceId === resource.id && l.status === "active" && l.speculative,
+    );
+    const nowIso = new Date(this.now()).toISOString();
+
+    for (const spec of specActive) {
+      if (freed >= needed) break;
+      await this.driver.pause?.(spec, resource);
+      spec.status = "suspended";
+      spec.updatedAt = nowIso;
+      this.store.upsertResourceLease(spec);
+      this.adjustManualOrCachedProbe(resource, spec.amount);
+      freed += spec.amount;
+
+      for (const br of this.branches) {
+        if (br.status === "running" && br.leaseIds.includes(spec.id)) {
+          br.status = "paused";
+          br.updatedAt = nowIso;
+          this.store.upsertSpeculativeBranch(br);
+        }
+      }
+    }
+  }
+
+  /**
+   * Evaluates M3 exception rules and syncs open ResourceProposals with dedupe & auto-close.
+   */
+  refreshProposals(): void {
+    const goalsById = this.buildGoalsById();
+    const probesObj: Record<string, ResourceProbeSnapshot> = {};
+    const queueOrder: Record<string, QueuedLeaseEntry[]> = {};
+    for (const res of this.resources) {
+      const p = this.probeSnapshots.get(res.id);
+      if (p) probesObj[res.id] = p;
+      queueOrder[res.id] = evaluateResourceQueue(res, p, this.leases, goalsById);
+    }
+
+    const candidates = detectResourceProposals(
+      this.resources,
+      probesObj,
+      this.leases,
+      queueOrder,
+      goalsById,
+      this.branches,
+      this.now(),
+    );
+
+    const activeKeys = new Set(candidates.map((c) => c.dedupeKey));
+    const nowIso = new Date(this.now()).toISOString();
+
+    for (const prop of this.proposals) {
+      if (prop.status === "open" && !activeKeys.has(prop.dedupeKey)) {
+        prop.status = "dismissed";
+        prop.resolution = "条件已自动解除";
+        prop.updatedAt = nowIso;
+        this.store.upsertResourceProposal(prop);
+      }
+    }
+
+    for (const cand of candidates) {
+      const existing = this.proposals.find((p) => p.dedupeKey === cand.dedupeKey);
+      if (existing) {
+        if (existing.status === "open") {
+          existing.title = cand.title;
+          existing.summary = cand.summary;
+          existing.options = cand.options;
+          existing.severity = cand.severity;
+          existing.updatedAt = nowIso;
+          this.store.upsertResourceProposal(existing);
+        }
+        continue;
+      }
+      const next: ResourceProposal = {
+        id: `prop-${randomUUID().slice(0, 8)}`,
+        type: cand.type,
+        severity: cand.severity,
+        resourceId: cand.resourceId,
+        issueId: cand.issueId,
+        title: cand.title,
+        summary: cand.summary,
+        options: cand.options,
+        status: "open",
+        resolution: null,
+        dedupeKey: cand.dedupeKey,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+      this.proposals.unshift(next);
+      this.store.upsertResourceProposal(next);
+    }
+  }
+
+  async resolveProposal(input: { proposalId: string; optionId: string }): Promise<ResourceSnapshot> {
+    const prop = this.proposals.find((p) => p.id === input.proposalId);
+    if (!prop) throw new Error(`未找到提案：${input.proposalId}`);
+    const option = prop.options.find((o) => o.id === input.optionId);
+    if (!option) throw new Error(`未找到提案选项：${input.optionId}`);
+
+    const nowIso = new Date(this.now()).toISOString();
+
+    if (option.action === "pause_lease" && option.targetLeaseId) {
+      await this.transitionLease({ leaseId: option.targetLeaseId, action: "pause" });
+      prop.status = "accepted";
+      prop.resolution = option.label;
+    } else if (option.action === "spill_lease" && option.targetLeaseId) {
+      await this.transitionLease({
+        leaseId: option.targetLeaseId,
+        action: "spill",
+        target: option.spillTarget,
+      });
+      prop.status = "accepted";
+      prop.resolution = option.label;
+    } else if (option.action === "release_lease" && option.targetLeaseId) {
+      await this.transitionLease({ leaseId: option.targetLeaseId, action: "release" });
+      prop.status = "accepted";
+      prop.resolution = option.label;
+    } else if (option.action === "adopt_branch" && option.targetBranchId) {
+      await this.updateSpeculativeBranch({ branchId: option.targetBranchId, status: "adopted" });
+      prop.status = "accepted";
+      prop.resolution = option.label;
+    } else if (option.action === "discard_branch" && option.targetBranchId) {
+      await this.updateSpeculativeBranch({ branchId: option.targetBranchId, status: "discarded" });
+      prop.status = "dismissed";
+      prop.resolution = option.label;
+    } else {
+      prop.status = "dismissed";
+      prop.resolution = option.label;
+    }
+
+    prop.updatedAt = nowIso;
+    this.store.upsertResourceProposal(prop);
+    this.refreshProposals();
+    this.emit();
+    return this.snapshot();
+  }
+
+  /**
+   * Starts an isolated, read-only Speculative Branch Exploration while an issue waits on human decision.
+   * Enforces noExternalSideEffects=true, speculative=true (lowest priority), and yieldMode='pause'.
+   */
+  async startSpeculativeBranch(
+    rawInput: SpeculativeBranchStartInput,
+  ): Promise<{ branch: SpeculativeBranch; snapshot: ResourceSnapshot }> {
+    const input = speculativeBranchStartInputSchema.parse(rawInput);
+    const nowIso = new Date(this.now()).toISOString();
+    const id = input.id ?? `spec-${randomUUID().slice(0, 8)}`;
+    const branchName = input.branchName ?? `speculative/${input.issueId.toLowerCase()}-${id.slice(-4)}`;
+    const budgetCap = {
+      maxDurationMin: input.budgetCap?.maxDurationMin ?? 30,
+      maxDiskGb: input.budgetCap?.maxDiskGb,
+    };
+
+    const leaseIds: string[] = [];
+    let initialStatus: SpeculativeBranchStatus = "running";
+
+    if (input.resourceId) {
+      const { lease } = await this.requestLease({
+        issueId: input.issueId,
+        ownerType: "job",
+        ownerId: id,
+        title: `[分支探索] ${input.title}`,
+        resourceId: input.resourceId,
+        amount: input.resourceAmount ?? 1,
+        yieldMode: "pause",
+        speculative: true,
+        budgetCap,
+      });
+      leaseIds.push(lease.id);
+      if (lease.status !== "active") {
+        initialStatus = "paused";
+      }
+    }
+
+    const branch: SpeculativeBranch = {
+      id,
+      issueId: input.issueId,
+      title: input.title,
+      hypothesis: input.hypothesis,
+      branchName,
+      worktreePath: input.worktreePath ?? null,
+      leaseIds,
+      status: initialStatus,
+      evidenceSummary: "",
+      budgetCap,
+      noExternalSideEffects: true,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+
+    this.branches.unshift(branch);
+    this.store.upsertSpeculativeBranch(branch);
+    this.refreshProposals();
+    this.emit();
+    return { branch, snapshot: this.snapshot() };
+  }
+
+  async updateSpeculativeBranch(input: {
+    branchId: string;
+    status?: SpeculativeBranchStatus;
+    evidenceSummary?: string;
+  }): Promise<ResourceSnapshot> {
+    const br = this.branches.find((b) => b.id === input.branchId);
+    if (!br) throw new Error(`未找到探索分支：${input.branchId}`);
+
+    const nowIso = new Date(this.now()).toISOString();
+    if (typeof input.evidenceSummary === "string") {
+      br.evidenceSummary = input.evidenceSummary;
+    }
+    if (input.status) {
+      br.status = input.status;
+    }
+    br.updatedAt = nowIso;
+    this.store.upsertSpeculativeBranch(br);
+
+    if (br.status === "ready" || br.status === "adopted" || br.status === "discarded") {
+      for (const lid of br.leaseIds) {
+        const lease = this.leases.find((l) => l.id === lid);
+        if (lease && lease.status !== "released") {
+          await this.transitionLease({ leaseId: lid, action: "release" });
+        }
+      }
+    }
+
+    this.refreshProposals();
     this.emit();
     return this.snapshot();
   }
@@ -433,6 +694,18 @@ export class ResourceManagerEngine {
     const pruneBefore = new Date(nowMs - SAMPLE_RETENTION_DAYS * 24 * 3600_000).toISOString();
     this.store.pruneResourceSamples(pruneBefore);
 
+    // Enforce budgetCap timeouts on active speculative leases
+    for (const lease of this.leases) {
+      if (!lease.speculative || lease.status !== "active" || !lease.startedAt || !lease.budgetCap?.maxDurationMin) {
+        continue;
+      }
+      const elapsedMin = (nowMs - Date.parse(lease.startedAt)) / 60_000;
+      if (Number.isFinite(elapsedMin) && elapsedMin >= lease.budgetCap.maxDurationMin) {
+        await this.transitionLease({ leaseId: lease.id, action: "pause" }).catch(() => undefined);
+      }
+    }
+
+    this.refreshProposals();
     this.emit();
     return this.snapshot();
   }

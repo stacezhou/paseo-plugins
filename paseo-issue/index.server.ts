@@ -24,9 +24,12 @@ import {
   refreshResources,
   removeResource,
   requestResourceLease,
+  resolveResourceProposal,
   saveResource,
+  startSpeculativeBranch,
   subscribeResources,
   transitionResourceLease,
+  updateSpeculativeBranch,
 } from "./shared/resources.ts";
 import { validateHubUrl, type HubConnectionConfig } from "./shared/hub-protocol.ts";
 import {
@@ -439,6 +442,21 @@ export default function contribute(server: PluginServerContext) {
   server.handle(transitionResourceLease, async (input) => {
     const mgr = await requireResourceManager();
     return mgr.transitionLease(input);
+  });
+
+  server.handle(resolveResourceProposal, async (input) => {
+    const mgr = await requireResourceManager();
+    return mgr.resolveProposal(input);
+  });
+
+  server.handle(startSpeculativeBranch, async (input) => {
+    const mgr = await requireResourceManager();
+    return mgr.startSpeculativeBranch(input);
+  });
+
+  server.handle(updateSpeculativeBranch, async (input) => {
+    const mgr = await requireResourceManager();
+    return mgr.updateSpeculativeBranch(input);
   });
 
   return async () => {

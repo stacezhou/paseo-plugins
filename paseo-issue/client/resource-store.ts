@@ -5,12 +5,17 @@ import {
   refreshResources,
   removeResource,
   requestResourceLease,
+  resolveResourceProposal,
   saveResource,
+  startSpeculativeBranch,
   subscribeResources,
   transitionResourceLease,
+  updateSpeculativeBranch,
   type LeaseRequestInput,
   type ResourceInput,
   type ResourceSnapshot,
+  type SpeculativeBranchStartInput,
+  type SpeculativeBranchStatus,
 } from "../shared/resources";
 
 export interface ResourceStoreState {
@@ -120,6 +125,31 @@ export async function transitionLeaseAction(input: {
   target?: string;
 }): Promise<ResourceSnapshot> {
   const snap = await requireClient().rpc(transitionResourceLease, input);
+  setResourceSnapshot(snap);
+  return snap;
+}
+
+export async function resolveProposalAction(input: {
+  proposalId: string;
+  optionId: string;
+}): Promise<ResourceSnapshot> {
+  const snap = await requireClient().rpc(resolveResourceProposal, input);
+  setResourceSnapshot(snap);
+  return snap;
+}
+
+export async function startSpeculativeAction(input: SpeculativeBranchStartInput) {
+  const res = await requireClient().rpc(startSpeculativeBranch, input);
+  setResourceSnapshot(res.snapshot);
+  return res;
+}
+
+export async function updateSpeculativeAction(input: {
+  branchId: string;
+  status?: SpeculativeBranchStatus;
+  evidenceSummary?: string;
+}): Promise<ResourceSnapshot> {
+  const snap = await requireClient().rpc(updateSpeculativeBranch, input);
   setResourceSnapshot(snap);
   return snap;
 }

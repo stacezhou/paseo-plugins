@@ -105,6 +105,8 @@ describe("Resource priority queue & inheritance (M1)", () => {
         status: "active",
         yieldMode: "spill",
         yieldHint: { costMin: 3, target: "/mnt/hdd" },
+        speculative: false,
+        budgetCap: null,
         createdAt: "2026-12-12T00:00:00.000Z",
         startedAt: "2026-12-12T00:00:00.000Z",
         releasedAt: null,
@@ -121,6 +123,8 @@ describe("Resource priority queue & inheritance (M1)", () => {
         status: "queued",
         yieldMode: "none",
         yieldHint: null,
+        speculative: false,
+        budgetCap: null,
         createdAt: "2026-12-12T00:01:00.000Z",
         startedAt: null,
         releasedAt: null,
@@ -137,6 +141,8 @@ describe("Resource priority queue & inheritance (M1)", () => {
         status: "queued",
         yieldMode: "none",
         yieldHint: null,
+        speculative: false,
+        budgetCap: null,
         createdAt: "2026-12-12T00:02:00.000Z",
         startedAt: null,
         releasedAt: null,
@@ -153,6 +159,8 @@ describe("Resource priority queue & inheritance (M1)", () => {
         status: "queued",
         yieldMode: "none",
         yieldHint: null,
+        speculative: false,
+        budgetCap: null,
         createdAt: "2026-12-12T00:00:30.000Z",
         startedAt: null,
         releasedAt: null,
@@ -346,5 +354,199 @@ describe("Probe parsers & safe driver template escaping (M2)", () => {
       target: "/mnt/hdd",
     });
     assert.equal(escaped, "rsync -a '/tmp/a'\\''b' '/mnt/hdd'");
+  });
+});
+
+describe("M3 Exception Proposals & Speculative Branch Exploration", () => {
+  it("auto-preempts speculative leases for formal work, enforces budgetCap, and resolves ready branch via Inbox proposal", async () => {
+    const store = new SqliteIssueStore(":memory:");
+    let clock = Date.parse("2026-12-12T12:00:00.000Z");
+    const gA = makeGoal({ id: "g-a", identifier: "G-10", priority: 2 });
+    const gFormal = makeGoal({ id: "g-f", identifier: "G-11", priority: 4 }); // even low priority formal beats speculative!
+
+    const engine = new ResourceManagerEngine({
+      store,
+      getGoals: () => [gA, gFormal],
+      now: () => clock,
+      seedDefaults: false,
+    });
+    engine.initialize();
+    engine.saveResource({
+      id: "gpu-a",
+      name: "Host-A GPU",
+      scope: "host:a",
+      kind: "capacity",
+      unit: "卡",
+      capacity: 1,
+      safetyMargin: 0,
+      probe: { type: "builtin:manual" },
+    });
+
+    // 1. Start speculative branch exploration on idle GPU
+    const started = await engine.startSpeculativeBranch({
+      id: "spec-1",
+      issueId: "g-a",
+      title: "验证方案 A",
+      hypothesis: "假设采用 In-batch 负采样",
+      resourceId: "gpu-a",
+      resourceAmount: 1,
+      budgetCap: { maxDurationMin: 20 },
+    });
+    assert.equal(started.branch.noExternalSideEffects, true);
+    assert.equal(started.branch.status, "running");
+    assert.equal(started.branch.leaseIds.length, 1);
+    const specLeaseId = started.branch.leaseIds[0];
+    assert.equal(started.snapshot.leases.find((l) => l.id === specLeaseId)?.status, "active");
+
+    // 2. Formal low-priority lease arrives -> immediately preempts speculative lease!
+    clock += 60_000;
+    const formal = await engine.requestLease({
+      id: "l-formal",
+      issueId: "g-f",
+      ownerType: "job",
+      ownerId: "job-f",
+      title: "正式训练任务",
+      resourceId: "gpu-a",
+      amount: 1,
+      yieldMode: "none",
+    });
+    assert.equal(formal.lease.status, "active");
+    assert.equal(formal.snapshot.leases.find((l) => l.id === specLeaseId)?.status, "suspended");
+    assert.equal(formal.snapshot.speculativeBranches.find((b) => b.id === "spec-1")?.status, "paused");
+
+    // 3. Agent reports findings & marks branch ready -> creates Inbox proposal
+    const reported = await engine.updateSpeculativeBranch({
+      branchId: "spec-1",
+      status: "ready",
+      evidenceSummary: "单测全绿，离线 NDCG +1.8%，显存占用仅 12GB",
+    });
+    const prop = reported.proposals.find((p) => p.type === "speculative_ready" && p.status === "open");
+    assert.ok(prop);
+    const adoptOpt = prop.options.find((o) => o.action === "adopt_branch");
+    assert.ok(adoptOpt);
+
+    // 4. User clicks 1-click adopt in Inbox -> adopts branch, releases lease, closes proposal
+    const afterAdopt = await engine.resolveProposal({ proposalId: prop.id, optionId: adoptOpt.id });
+    assert.equal(afterAdopt.speculativeBranches.find((b) => b.id === "spec-1")?.status, "adopted");
+    assert.equal(afterAdopt.leases.find((l) => l.id === specLeaseId)?.status, "released");
+    assert.equal(afterAdopt.proposals.find((p) => p.id === prop.id)?.status, "accepted");
+    await store.close();
+  });
+
+  it("detects disk_warning, yield_suggestion, and idle_hold proposals and resolves them cleanly", async () => {
+    const store = new SqliteIssueStore(":memory:");
+    let clock = Date.parse("2026-12-12T14:00:00.000Z");
+
+    const gUrgent = makeGoal({ id: "g-u", identifier: "G-1", priority: 1 });
+    const gLowWaiting = makeGoal({
+      id: "g-w",
+      identifier: "G-2",
+      priority: 4,
+      openAttentions: [
+        {
+          commentId: "c1",
+          kind: "permission",
+          author: { kind: "agent", label: "Codex" },
+          snippet: "Need permission",
+          createdAt: "2026-12-12T13:30:00.000Z", // 30m ago (> 15m threshold)
+        },
+      ],
+    });
+
+    const engine = new ResourceManagerEngine({
+      store,
+      getGoals: () => [gUrgent, gLowWaiting],
+      now: () => clock,
+      seedDefaults: false,
+    });
+    engine.initialize();
+
+    engine.saveResource({
+      id: "gpu-a",
+      name: "Host-A GPU",
+      scope: "host:a",
+      kind: "capacity",
+      unit: "卡",
+      capacity: 1,
+      safetyMargin: 0,
+      probe: { type: "builtin:manual" },
+    });
+
+    // Simulate disk probe reporting 15GB free (< 20GB safetyMargin) due to write drift
+    engine.registerProbe("builtin:disk", {
+      async sample(_res, ctx) {
+        return { total: 100, available: 15, externalUsed: 10, sampledAt: ctx.nowIso };
+      },
+    });
+
+    engine.saveResource({
+      id: "disk-a",
+      name: "Host-A 磁盘",
+      scope: "host:a",
+      kind: "stock",
+      unit: "GB",
+      capacity: 100,
+      safetyMargin: 20,
+      spillTarget: "/mnt/hdd",
+      probe: { type: "builtin:disk", path: "/" },
+    });
+
+    // Low-priority issue holds GPU (pausable) AND 75GB disk (spillable)
+    await engine.requestLease({
+      id: "l-gpu-low",
+      issueId: "g-w",
+      ownerType: "job",
+      ownerId: "j1",
+      title: "Low GPU job",
+      resourceId: "gpu-a",
+      amount: 1,
+      yieldMode: "pause",
+    });
+    await engine.requestLease({
+      id: "l-disk-low",
+      issueId: "g-w",
+      ownerType: "artifact",
+      ownerId: "dir-1",
+      title: "Big cache",
+      resourceId: "disk-a",
+      amount: 75,
+      yieldMode: "spill",
+      yieldHint: { costMin: 3, target: "/mnt/hdd" },
+    });
+    // Probe tick observes 15GB free (< 20GB safetyMargin)
+    await engine.pollProbesAndSample(true);
+
+    // Urgent issue queues for GPU -> triggers yield_suggestion AND idle_hold AND disk_warning!
+    const snap = (await engine.requestLease({
+      id: "l-gpu-urg",
+      issueId: "g-u",
+      ownerType: "job",
+      ownerId: "j2",
+      title: "Urgent GPU job",
+      resourceId: "gpu-a",
+      amount: 1,
+      yieldMode: "none",
+    })).snapshot;
+
+    const types = new Set(snap.proposals.filter((p) => p.status === "open").map((p) => p.type));
+    assert.ok(types.has("disk_warning"));
+    assert.ok(types.has("yield_suggestion"));
+    assert.ok(types.has("idle_hold"));
+
+    // Resolve disk_warning by spilling to slow disk
+    const diskProp = snap.proposals.find((p) => p.type === "disk_warning" && p.status === "open")!;
+    const spillOpt = diskProp.options.find((o) => o.action === "spill_lease")!;
+    const afterSpill = await engine.resolveProposal({ proposalId: diskProp.id, optionId: spillOpt.id });
+    assert.equal(afterSpill.leases.find((l) => l.id === "l-disk-low")?.status, "spilled");
+
+    // Resolve yield_suggestion by pausing low GPU lease -> urgent immediately promotes!
+    const yieldProp = afterSpill.proposals.find((p) => p.type === "yield_suggestion" && p.status === "open")!;
+    const pauseOpt = yieldProp.options.find((o) => o.action === "pause_lease")!;
+    const afterPause = await engine.resolveProposal({ proposalId: yieldProp.id, optionId: pauseOpt.id });
+    assert.equal(afterPause.leases.find((l) => l.id === "l-gpu-urg")?.status, "active");
+    // idle_hold auto-closes since low lease is no longer holding GPU
+    assert.equal(afterPause.proposals.find((p) => p.type === "idle_hold")?.status, "dismissed");
+
+    await store.close();
   });
 });

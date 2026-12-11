@@ -15,10 +15,14 @@ import {
 import {
   resourceDefinitionSchema,
   resourceLeaseSchema,
+  resourceProposalSchema,
   resourceSampleSchema,
+  speculativeBranchSchema,
   type ResourceDefinition,
   type ResourceLease,
+  type ResourceProposal,
   type ResourceSample,
+  type SpeculativeBranch,
 } from "../shared/resources.ts";
 import { parseIssueNumber, type GoalStore } from "./store.ts";
 
@@ -119,6 +123,24 @@ export class SqliteIssueStore implements GoalStore {
         data TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_resource_samples_res_ts ON resource_samples (resource_id, ts);
+
+      CREATE TABLE IF NOT EXISTS resource_proposals (
+        id TEXT PRIMARY KEY,
+        dedupe_key TEXT NOT NULL,
+        status TEXT NOT NULL,
+        data TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_resource_proposals_status ON resource_proposals (status);
+
+      CREATE TABLE IF NOT EXISTS speculative_branches (
+        id TEXT PRIMARY KEY,
+        issue_id TEXT NOT NULL,
+        status TEXT NOT NULL,
+        data TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_speculative_branches_issue ON speculative_branches (issue_id);
     `);
   }
 
@@ -406,6 +428,54 @@ export class SqliteIssueStore implements GoalStore {
 
   pruneResourceSamples(beforeIso: string): void {
     this.db.prepare("DELETE FROM resource_samples WHERE ts < ?").run(beforeIso);
+  }
+
+  listResourceProposals(): ResourceProposal[] {
+    const rows = this.db
+      .prepare("SELECT data FROM resource_proposals ORDER BY updated_at DESC LIMIT 200")
+      .all() as Array<{ data: string }>;
+    const out: ResourceProposal[] = [];
+    for (const row of rows) {
+      try {
+        const parsed = resourceProposalSchema.safeParse(JSON.parse(row.data));
+        if (parsed.success) out.push(parsed.data);
+      } catch {
+        // Ignore corrupt row
+      }
+    }
+    return out;
+  }
+
+  upsertResourceProposal(proposal: ResourceProposal): void {
+    this.db
+      .prepare(
+        "INSERT OR REPLACE INTO resource_proposals (id, dedupe_key, status, data, updated_at) VALUES (?, ?, ?, ?, ?)",
+      )
+      .run(proposal.id, proposal.dedupeKey, proposal.status, JSON.stringify(proposal), proposal.updatedAt);
+  }
+
+  listSpeculativeBranches(): SpeculativeBranch[] {
+    const rows = this.db
+      .prepare("SELECT data FROM speculative_branches ORDER BY updated_at DESC LIMIT 200")
+      .all() as Array<{ data: string }>;
+    const out: SpeculativeBranch[] = [];
+    for (const row of rows) {
+      try {
+        const parsed = speculativeBranchSchema.safeParse(JSON.parse(row.data));
+        if (parsed.success) out.push(parsed.data);
+      } catch {
+        // Ignore corrupt row
+      }
+    }
+    return out;
+  }
+
+  upsertSpeculativeBranch(branch: SpeculativeBranch): void {
+    this.db
+      .prepare(
+        "INSERT OR REPLACE INTO speculative_branches (id, issue_id, status, data, updated_at) VALUES (?, ?, ?, ?, ?)",
+      )
+      .run(branch.id, branch.issueId, branch.status, JSON.stringify(branch), branch.updatedAt);
   }
 
   async close(): Promise<void> {

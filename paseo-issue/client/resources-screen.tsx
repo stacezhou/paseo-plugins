@@ -13,8 +13,11 @@ import { ActionBtn, MONO_FONT } from "./primitives";
 import {
   refreshResourcesAction,
   removeResourceAction,
+  resolveProposalAction,
   saveResourceAction,
+  startSpeculativeAction,
   transitionLeaseAction,
+  updateSpeculativeAction,
   useResourceStore,
 } from "./resource-store";
 import { hairline, type Colors, type GoalPalette } from "./theme";
@@ -140,7 +143,92 @@ export function ResourceStrip({
 }
 
 /**
- * Resources & Historical Utilization View (M2).
+ * M3 Inbox Exception Proposals & Ready Speculative Branch Banner.
+ * Renders compact 1-click proposal cards directly inside the Inbox when exceptions occur.
+ */
+export function ResourceProposalsBanner({
+  colors,
+  palette,
+}: {
+  colors: Colors;
+  palette: GoalPalette;
+}) {
+  const { snapshot } = useResourceStore();
+  const toast = useToast();
+  const [busyId, setBusyId] = useState<string | null>(null);
+
+  const openProposals = (snapshot?.proposals ?? []).filter((p) => p.status === "open");
+  if (openProposals.length === 0) return null;
+
+  const handleOption = async (proposalId: string, optionId: string, label: string) => {
+    setBusyId(proposalId);
+    try {
+      await resolveProposalAction({ proposalId, optionId });
+      toast.show(`已执行：${label}`);
+    } catch (err) {
+      toast.show(err instanceof Error ? err.message : "执行失败");
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  return (
+    <View
+      style={{
+        paddingHorizontal: 10,
+        paddingVertical: 8,
+        gap: 8,
+        borderBottomWidth: hairline(),
+        borderBottomColor: palette.border,
+        backgroundColor: palette.subtle,
+      }}
+    >
+      <Text style={{ fontSize: 11, fontWeight: "700", color: colors.foregroundMuted }}>
+        资源提醒与分支探索提案 ({openProposals.length})
+      </Text>
+      {openProposals.map((prop) => {
+        const borderColor =
+          prop.severity === "critical"
+            ? colors.statusDanger
+            : prop.severity === "warning"
+              ? colors.statusWarning
+              : colors.accent;
+        return (
+          <View
+            key={prop.id}
+            style={{
+              padding: 10,
+              borderRadius: 8,
+              backgroundColor: palette.surface,
+              borderWidth: hairline(),
+              borderColor,
+              gap: 6,
+            }}
+          >
+            <Text style={{ fontSize: 12.5, fontWeight: "700", color: colors.foreground }}>{prop.title}</Text>
+            <Text style={{ fontSize: 11.5, color: colors.foregroundMuted }}>{prop.summary}</Text>
+            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6, marginTop: 2 }}>
+              {prop.options.map((opt, idx) => (
+                <ActionBtn
+                  key={opt.id}
+                  label={opt.label}
+                  variant={idx === 0 && opt.action !== "dismiss" ? "primary" : "outline"}
+                  disabled={busyId === prop.id}
+                  onPress={() => void handleOption(prop.id, opt.id, opt.label)}
+                  colors={colors}
+                  palette={palette}
+                />
+              ))}
+            </View>
+          </View>
+        );
+      })}
+    </View>
+  );
+}
+
+/**
+ * Resources & Historical Utilization View (M2 + M3 Speculative Exploration).
  */
 export function ResourcesScreen({
   goals,
@@ -156,7 +244,15 @@ export function ResourcesScreen({
 
   const [historyRange, setHistoryRange] = useState<"24h" | "7d">("7d");
   const [showCreateForm, setShowCreateForm] = useState(false);
+  const [showSpecForm, setShowSpecForm] = useState(false);
   const [busy, setBusy] = useState(false);
+
+  // Speculative branch form fields
+  const [specIssueId, setSpecIssueId] = useState("");
+  const [specTitle, setSpecTitle] = useState("");
+  const [specHypothesis, setSpecHypothesis] = useState("");
+  const [specResourceId, setSpecResourceId] = useState("");
+  const [specMaxMin, setSpecMaxMin] = useState("30");
 
   // Registration form fields
   const [name, setName] = useState("");
@@ -245,6 +341,44 @@ export function ResourcesScreen({
       toast.show(`已移除资源「${res.name}」`);
     } catch (err) {
       toast.show(err instanceof Error ? err.message : "移除失败");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleStartSpeculative = async () => {
+    const issueId = specIssueId.trim() || goals[0]?.id || "";
+    if (!issueId || !specTitle.trim() || !specHypothesis.trim()) {
+      toast.show("请填写 Issue、探索标题与假设");
+      return;
+    }
+    setBusy(true);
+    try {
+      await startSpeculativeAction({
+        issueId,
+        title: specTitle.trim(),
+        hypothesis: specHypothesis.trim(),
+        resourceId: specResourceId.trim() || undefined,
+        budgetCap: { maxDurationMin: Math.max(5, Number(specMaxMin) || 30) },
+      });
+      setSpecTitle("");
+      setSpecHypothesis("");
+      setShowSpecForm(false);
+      toast.show("已启动隔离只读分支探索（随时自动让路正式任务）");
+    } catch (err) {
+      toast.show(err instanceof Error ? err.message : "启动失败");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleBranchDecision = async (branchId: string, status: "adopted" | "discarded") => {
+    setBusy(true);
+    try {
+      await updateSpeculativeAction({ branchId, status });
+      toast.show(status === "adopted" ? "已采纳探索分支" : "已丢弃探索分支并释放关联租约");
+    } catch (err) {
+      toast.show(err instanceof Error ? err.message : "操作失败");
     } finally {
       setBusy(false);
     }
@@ -739,6 +873,223 @@ export function ResourcesScreen({
             </View>
           );
         })}
+      </View>
+
+      {/* Speculative Branch Exploration Section (M3) */}
+      <View style={{ gap: 10, marginTop: 4 }}>
+        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
+          <View>
+            <Text style={{ fontSize: 14, fontWeight: "700", color: colors.foreground }}>
+              分支探索（Speculative Exploration）
+            </Text>
+            <Text style={{ fontSize: 11.5, color: colors.foregroundMuted }}>
+              等待人类决策时在隔离分支低优预跑，零外部副作用，正式任务到达立刻让路
+            </Text>
+          </View>
+          <ActionBtn
+            label={showSpecForm ? "收起" : "+ 发起分支探索"}
+            variant="outline"
+            onPress={() => setShowSpecForm((v) => !v)}
+            colors={colors}
+            palette={palette}
+          />
+        </View>
+
+        {showSpecForm ? (
+          <View
+            style={{
+              padding: 12,
+              borderRadius: 10,
+              backgroundColor: palette.surface,
+              borderWidth: hairline(),
+              borderColor: palette.borderStrong,
+              gap: 8,
+            }}
+          >
+            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+              <View style={{ flex: 1, minWidth: 140, gap: 4 }}>
+                <Text style={{ fontSize: 11, color: colors.foregroundMuted }}>关联 Issue ID</Text>
+                <TextInput
+                  value={specIssueId}
+                  onChangeText={setSpecIssueId}
+                  placeholder={goals[0]?.id ?? "goal-id"}
+                  placeholderTextColor={palette.textMuted}
+                  style={{
+                    borderWidth: hairline(),
+                    borderColor: palette.borderStrong,
+                    borderRadius: 6,
+                    paddingHorizontal: 9,
+                    paddingVertical: 5,
+                    color: colors.foreground,
+                    fontFamily: MONO_FONT,
+                    fontSize: 12,
+                  }}
+                />
+              </View>
+              <View style={{ flex: 2, minWidth: 180, gap: 4 }}>
+                <Text style={{ fontSize: 11, color: colors.foregroundMuted }}>探索标题</Text>
+                <TextInput
+                  value={specTitle}
+                  onChangeText={setSpecTitle}
+                  placeholder="例如：验证方案 A 离线指标"
+                  placeholderTextColor={palette.textMuted}
+                  style={{
+                    borderWidth: hairline(),
+                    borderColor: palette.borderStrong,
+                    borderRadius: 6,
+                    paddingHorizontal: 9,
+                    paddingVertical: 5,
+                    color: colors.foreground,
+                    fontSize: 12,
+                  }}
+                />
+              </View>
+              <View style={{ width: 90, gap: 4 }}>
+                <Text style={{ fontSize: 11, color: colors.foregroundMuted }}>预算上限(分)</Text>
+                <TextInput
+                  value={specMaxMin}
+                  onChangeText={setSpecMaxMin}
+                  keyboardType="numeric"
+                  style={{
+                    borderWidth: hairline(),
+                    borderColor: palette.borderStrong,
+                    borderRadius: 6,
+                    paddingHorizontal: 9,
+                    paddingVertical: 5,
+                    color: colors.foreground,
+                    fontFamily: MONO_FONT,
+                    fontSize: 12,
+                  }}
+                />
+              </View>
+            </View>
+            <View style={{ gap: 4 }}>
+              <Text style={{ fontSize: 11, color: colors.foregroundMuted }}>假设 / 预测方向</Text>
+              <TextInput
+                value={specHypothesis}
+                onChangeText={setSpecHypothesis}
+                placeholder="例如：假设人类更倾向采用方案 A（低显存开销）"
+                placeholderTextColor={palette.textMuted}
+                style={{
+                  borderWidth: hairline(),
+                  borderColor: palette.borderStrong,
+                  borderRadius: 6,
+                  paddingHorizontal: 9,
+                  paddingVertical: 5,
+                  color: colors.foreground,
+                  fontSize: 12,
+                }}
+              />
+            </View>
+            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6, alignItems: "center" }}>
+              <Text style={{ fontSize: 11, color: colors.foregroundMuted }}>占用闲置资源（可选）：</Text>
+              <Pressable
+                onPress={() => setSpecResourceId("")}
+                style={{
+                  paddingHorizontal: 8,
+                  paddingVertical: 3,
+                  borderRadius: 6,
+                  backgroundColor: specResourceId === "" ? palette.accentSoft : palette.subtle,
+                }}
+              >
+                <Text style={{ fontSize: 11, color: specResourceId === "" ? colors.accent : colors.foreground }}>无</Text>
+              </Pressable>
+              {(snapshot?.resources ?? []).map((r) => (
+                <Pressable
+                  key={r.id}
+                  onPress={() => setSpecResourceId(r.id)}
+                  style={{
+                    paddingHorizontal: 8,
+                    paddingVertical: 3,
+                    borderRadius: 6,
+                    backgroundColor: specResourceId === r.id ? palette.accentSoft : palette.subtle,
+                  }}
+                >
+                  <Text style={{ fontSize: 11, color: specResourceId === r.id ? colors.accent : colors.foreground }}>
+                    {r.name}
+                  </Text>
+                </Pressable>
+              ))}
+            </View>
+            <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 8 }}>
+              <ActionBtn label="取消" variant="outline" onPress={() => setShowSpecForm(false)} colors={colors} palette={palette} />
+              <ActionBtn label="启动只读探索" variant="primary" disabled={busy} onPress={() => void handleStartSpeculative()} colors={colors} palette={palette} />
+            </View>
+          </View>
+        ) : null}
+
+        {(snapshot?.speculativeBranches ?? []).length === 0 ? (
+          <View
+            style={{
+              padding: 12,
+              borderRadius: 10,
+              backgroundColor: palette.surface,
+              borderWidth: hairline(),
+              borderColor: palette.border,
+            }}
+          >
+            <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>
+              暂无分支探索记录。当 Issue 等待人类决策时，Agent 可通过 issue_speculative_start 发起只读探索。
+            </Text>
+          </View>
+        ) : (
+          (snapshot?.speculativeBranches ?? []).map((br) => {
+            const g = goalsById.get(br.issueId);
+            const statusText = {
+              running: "探索中",
+              paused: "已让路暂停",
+              ready: "待拍板",
+              adopted: "已采纳",
+              discarded: "已丢弃",
+            }[br.status];
+            return (
+              <View
+                key={br.id}
+                style={{
+                  padding: 12,
+                  borderRadius: 10,
+                  backgroundColor: palette.surface,
+                  borderWidth: hairline(),
+                  borderColor: br.status === "ready" ? colors.accent : palette.border,
+                  gap: 6,
+                }}
+              >
+                <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                  <Text style={{ fontSize: 13, fontWeight: "700", color: colors.foreground }}>
+                    {g?.identifier ?? br.issueId} · {br.title}
+                  </Text>
+                  <Text style={{ fontSize: 11, fontFamily: MONO_FONT, color: colors.accent }}>
+                    [{statusText}] · {br.branchName} · 上限 {br.budgetCap.maxDurationMin}m · 无外部副作用
+                  </Text>
+                </View>
+                <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>假设：{br.hypothesis}</Text>
+                {br.evidenceSummary ? (
+                  <Text style={{ fontSize: 12, color: colors.foreground }}>实测结论：{br.evidenceSummary}</Text>
+                ) : null}
+                {br.status === "running" || br.status === "paused" || br.status === "ready" ? (
+                  <View style={{ flexDirection: "row", gap: 8, marginTop: 2 }}>
+                    <ActionBtn
+                      label="采纳分支"
+                      variant="primary"
+                      disabled={busy}
+                      onPress={() => void handleBranchDecision(br.id, "adopted")}
+                      colors={colors}
+                      palette={palette}
+                    />
+                    <ActionBtn
+                      label="丢弃并释放"
+                      variant="outline"
+                      disabled={busy}
+                      onPress={() => void handleBranchDecision(br.id, "discarded")}
+                      colors={colors}
+                      palette={palette}
+                    />
+                  </View>
+                ) : null}
+              </View>
+            );
+          })
+        )}
       </View>
 
       {/* Historical Utilization Section */}

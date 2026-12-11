@@ -31,7 +31,7 @@ import {
   type IssueScope,
 } from "./linear-view-model";
 import { ActionBtn, ModeSwitch, MONO_FONT, ProviderBadge, RowCheckbox, StatusRing, WorkingCapsule } from "./primitives";
-import { ResourcesScreen, ResourceStrip } from "./resources-screen";
+import { ResourceProposalsBanner, ResourcesScreen, ResourceStrip } from "./resources-screen";
 import { openGoalSession } from "./session-navigation";
 import { buildPalette, formatShortRelativeTime, hairline, labelDotColor, STATUS_META, type Colors, type GoalPalette } from "./theme";
 import { borderlessInputStyle, extractEventModifiers, useWebEscapeKey } from "./web";
@@ -1232,6 +1232,7 @@ export function GoalsScreen({ theme, layout, navigation, params, host }: PluginS
           </View>
 
           <ResourceStrip onOpenResources={() => handleSwitchView("resources")} colors={colors} palette={palette} />
+          <ResourceProposalsBanner colors={colors} palette={palette} />
 
           {inboxOverflowOpen ? (
             <View style={[popoverContainerStyle(palette), { top: isMobile ? 50 : 44, right: 10, minWidth: 186 }]}>

@@ -7,12 +7,14 @@ import {
   type CommentAttentionKind, type GoalCommentEntry, type GoalInput, type GoalPatch, type GoalStatus,
   type GoalTimelineListOutput, type TrackerSnapshot,
 } from "../shared/contracts.ts";
-import { fleetStore, goalOwner, localGoalInput, mergeFleet, scopeSnapshot, scopeTimelineEntry, type FleetStore } from "./fleet-store.ts";
+import { fleetStore, goalOwner, localGoalInput, mergeFleet, resolveEffectiveStorageHosts, scopeSnapshot, scopeTimelineEntry, type FleetStore } from "./fleet-store.ts";
 
 export function createFleetGoalActions(store: FleetStore, defaultHostId: string, hostFilter: string | null, track: (work: () => Promise<TrackerSnapshot>) => Promise<TrackerSnapshot> = (work) => work()) {
   const hosts = store.read();
+  const effectiveHosts = resolveEffectiveStorageHosts(hosts);
   const exclusiveHostId = store.getExclusiveHost();
-  const createHostId = exclusiveHostId ?? hostFilter ?? defaultHostId;
+  const singleEffectiveHostId = effectiveHosts.length === 1 ? effectiveHosts[0].hostId : null;
+  const createHostId = exclusiveHostId ?? hostFilter ?? singleEffectiveHostId ?? defaultHostId;
 
   const run = async (hostId: string, work: (client: ReturnType<FleetStore["requireHost"]>["client"]) => Promise<TrackerSnapshot>) => {
     const resolved = store.requireHost(hostId);
@@ -122,7 +124,8 @@ export function createFleetGoalActions(store: FleetStore, defaultHostId: string,
 
 export function useFleetGoalTracker(defaultHostId: string, hostFilter: string | null) {
   const hosts = useSyncExternalStore(fleetStore.subscribe, fleetStore.read, fleetStore.read);
-  const effectiveFilter = fleetStore.getExclusiveHost() ? null : hostFilter;
+  const effectiveHosts = useMemo(() => resolveEffectiveStorageHosts(hosts), [hosts]);
+  const effectiveFilter = fleetStore.getExclusiveHost() || effectiveHosts.length <= 1 ? null : hostFilter;
   const snapshot = useMemo(() => mergeFleet(hosts, effectiveFilter), [hosts, effectiveFilter]);
   const [pending, setPending] = useState(0);
   const track = async (work: () => Promise<TrackerSnapshot>) => {
@@ -135,7 +138,7 @@ export function useFleetGoalTracker(defaultHostId: string, hostFilter: string | 
   };
   return {
     ...createFleetGoalActions(fleetStore, defaultHostId, effectiveFilter, track),
-    hosts,
+    hosts: effectiveHosts,
     snapshot,
     busy: pending > 0,
     loading: !snapshot && !hosts.some((h) => h.error && (!effectiveFilter || h.hostId === effectiveFilter)),

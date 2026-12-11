@@ -155,7 +155,8 @@ export function IssueViewControls(props: Props) {
               </>
             ) : (
               <>
-                {CATEGORIES.map(({ id, label, icon }) => row(id, label, () => { setCategory(id); setQuery(""); }, undefined, selectionLabel(id), icon))}
+                {CATEGORIES.filter(({ id }) => id !== "hostId" || props.hosts.length > 1 || Boolean(filters.hostId)).map(({ id, label, icon }) =>
+                  row(id, label, () => { setCategory(id); setQuery(""); }, undefined, selectionLabel(id), icon))}
                 {divider}
                 {!inbox ? row("attention", "仅看待我处理", () => onFiltersChange({ ...filters, onlyAttention: !filters.onlyAttention }), filters.onlyAttention) : null}
                 {props.onKindChange ? ([{ id: "all", label: "全部提醒" }, { id: "human", label: "评论与待验收" }, { id: "runtime", label: "审批与运行异常" }] as const).map((kind) =>

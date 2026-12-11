@@ -220,6 +220,61 @@ const FLEET = Symbol.for("paseo-issue.fleet.v1");
 const globalFleet = globalThis as unknown as Record<symbol, FleetStore | undefined>;
 export const fleetStore = globalFleet[FLEET] ?? (globalFleet[FLEET] = new FleetStore());
 
+/**
+ * Collapses redundant storage hosts so the UI does not prompt for host selection
+ * when there is a single logical goal store:
+ * - Multiple daemons proxying the same central Issue Hub (`sourceHubId`) collapse to one.
+ * - A child host managed by a Paseo Federation Hub (`A -> B`) with no local goals of its own
+ *   collapses under its managing hub A.
+ */
+export function resolveEffectiveStorageHosts(hosts: readonly TrackerHost[]): TrackerHost[] {
+  // 1. Deduplicate daemons pointing at the same central Issue Hub
+  const deduped: TrackerHost[] = [];
+  const hubIndexById = new Map<string, number>();
+  for (const host of hosts) {
+    const hubId = host.sourceHubId;
+    if (!hubId) {
+      deduped.push(host);
+      continue;
+    }
+    const existingIdx = hubIndexById.get(hubId);
+    if (existingIdx === undefined) {
+      hubIndexById.set(hubId, deduped.length);
+      deduped.push(host);
+    } else {
+      const existing = deduped[existingIdx];
+      const existingHealthy = Boolean(existing.client) && !existing.error;
+      const nextHealthy = Boolean(host.client) && !host.error;
+      if (!existingHealthy && nextHealthy) {
+        deduped[existingIdx] = host;
+      }
+    }
+  }
+
+  // 2. Identify child hosts managed by an online Paseo Federation Hub
+  const managedChildIds = new Set<string>();
+  for (const host of deduped) {
+    if (!host.snapshot || host.sourceHubId) continue;
+    for (const remote of host.snapshot.hosts) {
+      if (remote.serverId && remote.serverId !== host.hostId && remote.serverId !== "local") {
+        managedChildIds.add(remote.serverId);
+      }
+    }
+  }
+
+  const hasHealthyHubHost = deduped.some(
+    (h) => Boolean(h.sourceHubId) && Boolean(h.client) && !h.error,
+  );
+  const filtered = deduped.filter((host) => {
+    if (hasHealthyHubHost && !host.snapshot && host.error) return false;
+    if (!managedChildIds.has(host.hostId)) return true;
+    // Keep child host visible only if it still has its own non-empty local goals
+    return (host.snapshot?.goals.length ?? 0) > 0;
+  });
+
+  return filtered.length > 0 ? filtered : deduped;
+}
+
 export function mergeFleet(hosts: readonly TrackerHost[], hostId: string | null): TrackerSnapshot | null {
   const selected = hosts.filter((h) => !hostId || h.hostId === hostId);
   const rawSnapshots = selected.flatMap((h) => h.snapshot ? [{ host: h, snapshot: h.snapshot }] : []);

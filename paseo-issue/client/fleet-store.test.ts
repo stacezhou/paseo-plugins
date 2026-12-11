@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { goalSchema, liveSessionSchema, trackerSnapshotSchema } from "../shared/contracts.ts";
 import { evaluateGoalRadar } from "../shared/health.ts";
-import { FleetStore, goalKey, goalOwner, localGoalInput, mergeFleet, scopeSnapshot, type TrackerHost } from "./fleet-store.ts";
+import { FleetStore, goalKey, goalOwner, localGoalInput, mergeFleet, resolveEffectiveStorageHosts, scopeSnapshot, type TrackerHost } from "./fleet-store.ts";
 import { openGoalSession } from "./session-navigation.ts";
 import { createFleetGoalActions } from "./fleet-tracker.ts";
 
@@ -243,6 +243,41 @@ describe("multi-host goals", () => {
       merged.goals.map((g) => g.title),
       ["Shared Issue 1", "Shared Issue 2"],
     );
+    assert.equal(resolveEffectiveStorageHosts(store.read()).length, 1);
+  });
+
+  it("collapses managed empty child host B under Paseo Federation Hub A so no host selector is needed", () => {
+    const store = new FleetStore();
+    const hubASnap = trackerSnapshotSchema.parse({
+      selfHostId: "srv_a",
+      selfHostLabel: "Host A",
+      hosts: [
+        { serverId: "srv_a", label: "Host A", self: true, status: "online" },
+        { serverId: "srv_b", label: "Host B", self: false, status: "online" },
+      ],
+      goals: [
+        goalSchema.parse({ id: "g1", identifier: "G-1", title: "Federated Issue", createdAt: "2026-12-07", updatedAt: "2026-12-07" }),
+      ],
+      liveSessions: {},
+      error: null,
+    });
+    const childBSnap = trackerSnapshotSchema.parse({
+      selfHostId: "srv_b",
+      selfHostLabel: "Host B",
+      hosts: [{ serverId: "srv_b", label: "Host B", self: true, status: "online" }],
+      goals: [],
+      liveSessions: {},
+      error: null,
+    });
+    const dummyClient = { rpc: (async () => hubASnap) as NonNullable<TrackerHost["client"]>["rpc"] };
+    store.register("srv_a", "Host A", dummyClient).update(hubASnap);
+    store.register("srv_b", "Host B", dummyClient).update(childBSnap);
+
+    const effective = resolveEffectiveStorageHosts(store.read());
+    assert.deepEqual(effective.map((h) => h.hostId), ["srv_a"]);
+    // Even when opened from Host B, creating a new goal routes to Federation Hub A automatically.
+    const actionsFromB = createFleetGoalActions(store, "srv_b", null);
+    assert.equal(actionsFromB.createHostId, "srv_a");
   });
 });
 

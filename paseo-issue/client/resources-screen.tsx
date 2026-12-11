@@ -1,20 +1,24 @@
-import { useEffect, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 import { Pressable, Text, View } from "react-native";
-import { Icon, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
-import type { Goal } from "../shared/contracts";
+import { copyText, Icon, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
+import type { Goal, LiveSession } from "../shared/contracts";
 import {
   buildResourceHistoryBuckets,
   computeResourceCapacityView,
+  formatQuotaResetLabel,
   type ResourceDefinition,
   type ResourceKind,
+  type ResourceProbeSnapshot,
   type ResourceProbeType,
+  type ResourceProposal,
 } from "../shared/resources";
 import { ActionBtn, MONO_FONT } from "./primitives";
-import { goalOwner } from "./fleet-store";
-import { useResourceActions, useResourceHostId, useResourceStore } from "./resource-store";
-import { hairline, type Colors, type GoalPalette } from "./theme";
+import { useResourceActions, useResourceStore } from "./resource-store";
+import { formatShortRelativeTime, hairline, type Colors, type GoalPalette } from "./theme";
 
 const KIND_LABELS: Record<ResourceKind, string> = {
+  paseo_host: "Paseo Host",
+  api_quota: "API 额度",
   capacity: "独占算力",
   stock: "存量空间",
   quota: "可再生配额",
@@ -22,11 +26,12 @@ const KIND_LABELS: Record<ResourceKind, string> = {
 };
 
 const PROBE_LABELS: Record<ResourceProbeType, string> = {
+  "builtin:paseo-host": "Paseo Host 探针",
   "builtin:disk": "内置磁盘 (df)",
   "builtin:local-gpu": "本机 GPU (nvidia-smi)",
-  "builtin:manual": "手动固定容量",
+  "builtin:manual": "手动容量",
   "builtin:paseo-inbox": "Paseo Inbox",
-  command: "自定义命令 (JSON)",
+  command: "自定义轮询脚本",
 };
 
 const YIELD_LABELS = {
@@ -35,16 +40,29 @@ const YIELD_LABELS = {
   spill: "可转存",
 } as const;
 
+const PROPOSAL_SEVERITY_RANK: Record<ResourceProposal["severity"], number> = {
+  critical: 0,
+  warning: 1,
+  info: 2,
+};
+
+const REGISTER_HOST_PROMPT =
+  "请使用 issue_resource_save 将当前 Paseo Host 注册为资源（kind: paseo_host，自动探测 CPU/内存/磁盘/显卡以及已安装的 agentProviders）。";
+const REGISTER_QUOTA_PROMPT =
+  "请使用 issue_resource_save 帮我注册一个 API 额度资源（kind: api_quota），配置自定义轮询脚本并返回 {total, available, resetAt} JSON。";
+
 function resolvePillTone(
   res: ResourceDefinition,
   available: number,
   total: number,
   queuedCount: number,
+  probeHealthy: boolean,
   colors: Colors,
 ): { color: string; warn: boolean } {
-  if (res.kind === "stock") {
-    if (available < res.safetyMargin) return { color: colors.statusDanger, warn: true };
-    if (available < res.safetyMargin * 2) return { color: colors.statusWarning, warn: true };
+  if (!probeHealthy) return { color: colors.statusDanger, warn: true };
+  if (res.kind === "stock" || res.kind === "paseo_host") {
+    if (res.safetyMargin > 0 && available < res.safetyMargin) return { color: colors.statusDanger, warn: true };
+    if (res.safetyMargin > 0 && available < res.safetyMargin * 2) return { color: colors.statusWarning, warn: true };
     return { color: colors.statusSuccess, warn: false };
   }
   if (res.kind === "human") {
@@ -54,6 +72,20 @@ function resolvePillTone(
     return { color: queuedCount > 0 ? colors.statusDanger : colors.statusWarning, warn: true };
   }
   return { color: colors.statusSuccess, warn: false };
+}
+
+function computeUsagePercent(
+  res: ResourceDefinition,
+  cap: ReturnType<typeof computeResourceCapacityView>,
+  probe: ResourceProbeSnapshot | undefined,
+): number {
+  if (res.kind === "human") {
+    const open = Number(probe?.meta?.openInboxCount ?? "0");
+    return open > 0 ? 100 : 0;
+  }
+  if (cap.total <= 0) return 0;
+  const used = Math.max(0, cap.total - cap.available);
+  return Math.min(100, Math.max(0, Math.round((used / cap.total) * 100)));
 }
 
 /**
@@ -69,16 +101,6 @@ export function ResourceStrip({
   palette: GoalPalette;
 }) {
   const { snapshot } = useResourceStore();
-  const { refreshResourcesAction } = useResourceActions();
-  const toast = useToast();
-  const [busy, setBusy] = useState(false);
-  const retryProbe = async () => {
-    if (busy) return;
-    setBusy(true);
-    try { await refreshResourcesAction(); }
-    catch (err) { toast.show(err instanceof Error ? err.message : "刷新失败"); }
-    finally { setBusy(false); }
-  };
   if (!snapshot || snapshot.resources.length === 0) return null;
 
   return (
@@ -87,7 +109,6 @@ export function ResourceStrip({
       showsHorizontalScrollIndicator={false}
       style={{
         flexGrow: 0,
-        flexShrink: 0,
         borderBottomWidth: hairline(),
         borderBottomColor: palette.border,
         backgroundColor: palette.subtle,
@@ -107,13 +128,12 @@ export function ResourceStrip({
         const probe = snapshot.probes[res.id];
         const cap = computeResourceCapacityView(res, probe, snapshot.leases);
         const qCount = (snapshot.queueOrder[res.id] ?? []).length;
-        const tone = cap.probeHealthy
-          ? resolvePillTone(res, cap.available, cap.total, qCount, colors)
-          : { color: colors.statusDanger, warn: true };
-        const valText = !cap.probeHealthy ? "探针异常 · 容量未知" :
-          res.kind === "human"
+        const tone = resolvePillTone(res, cap.available, cap.total, qCount, cap.probeHealthy, colors);
+        const valText = !cap.probeHealthy
+          ? "探针异常 · 容量未知"
+          : res.kind === "human"
             ? `待处理 ${probe?.meta?.openInboxCount ?? "0"}`
-            : res.kind === "stock"
+            : res.kind === "stock" || res.kind === "paseo_host"
               ? `剩 ${cap.available}${res.unit}`
               : `${cap.available}/${cap.total}${res.unit}`;
         return (
@@ -135,6 +155,11 @@ export function ResourceStrip({
             })}
           >
             <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: tone.color }} />
+            {res.identifier ? (
+              <Text style={{ fontSize: 10.5, fontFamily: MONO_FONT, color: colors.foregroundMuted }}>
+                {res.identifier}
+              </Text>
+            ) : null}
             <Text style={{ fontSize: 11.5, fontWeight: "500", color: colors.foreground }}>{res.name}</Text>
             <Text style={{ fontSize: 11, fontFamily: MONO_FONT, color: colors.foregroundMuted }}>
               {valText}
@@ -143,9 +168,6 @@ export function ResourceStrip({
           </Pressable>
         );
       })}
-      {snapshot.resources.some((res) => !computeResourceCapacityView(res, snapshot.probes[res.id], snapshot.leases).probeHealthy) ? (
-        <ActionBtn label="重试探针" variant="outline" disabled={busy} onPress={() => void retryProbe()} colors={colors} palette={palette} />
-      ) : null}
     </ScrollView>
   );
 }
@@ -162,20 +184,23 @@ export function ResourceProposalsBanner({
   palette: GoalPalette;
 }) {
   const { snapshot } = useResourceStore();
-  const toast = useToast();
   const { resolveProposalAction } = useResourceActions();
-  const [expanded, setExpanded] = useState(false);
+  const toast = useToast();
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [expanded, setExpanded] = useState(false);
 
-  const severityOrder = { critical: 0, warning: 1, info: 2 };
-  const openProposals = (snapshot?.proposals ?? [])
-    .filter((p) => p.status === "open")
-    .sort((a, b) => severityOrder[a.severity] - severityOrder[b.severity]);
-  const visibleProposals = expanded ? openProposals : openProposals.slice(0, 1);
+  const openProposals = useMemo(
+    () =>
+      (snapshot?.proposals ?? [])
+        .filter((p) => p.status === "open")
+        .sort((a, b) => PROPOSAL_SEVERITY_RANK[a.severity] - PROPOSAL_SEVERITY_RANK[b.severity]),
+    [snapshot?.proposals],
+  );
   if (openProposals.length === 0) return null;
 
+  const visibleProposals = expanded ? openProposals : openProposals.slice(0, 1);
+
   const handleOption = async (proposalId: string, optionId: string, label: string) => {
-    if (busyId) return;
     setBusyId(proposalId);
     try {
       await resolveProposalAction({ proposalId, optionId });
@@ -187,7 +212,7 @@ export function ResourceProposalsBanner({
     }
   };
 
-  const proposalCards = visibleProposals.map((prop) => {
+  const renderProposalCard = (prop: ResourceProposal) => {
     const borderColor =
       prop.severity === "critical"
         ? colors.statusDanger
@@ -198,25 +223,28 @@ export function ResourceProposalsBanner({
       <View
         key={prop.id}
         style={{
-          padding: 10,
+          padding: 9,
           borderRadius: 8,
           backgroundColor: palette.surface,
           borderWidth: hairline(),
           borderColor,
-          gap: 6,
+          gap: 5,
         }}
       >
-        <Text numberOfLines={expanded ? 2 : 1} style={{ fontSize: 12.5, fontWeight: "700", color: colors.foreground }}>{prop.title}</Text>
-        <Text numberOfLines={expanded ? 3 : 1} style={{ fontSize: 11.5, color: colors.foregroundMuted }}>{prop.summary}</Text>
+        <Text numberOfLines={2} style={{ fontSize: 12.5, fontWeight: "700", color: colors.foreground }}>
+          {prop.title}
+        </Text>
+        <Text numberOfLines={expanded ? 4 : 2} style={{ fontSize: 11.5, color: colors.foregroundMuted }}>
+          {prop.summary}
+        </Text>
         <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6, marginTop: 2 }}>
           {prop.options.map((opt, idx) => (
             <ActionBtn
               key={opt.id}
-              label={opt.action === "adopt_branch" ? "采纳分支" : opt.label}
+              label={opt.label}
               variant={idx === 0 && opt.action !== "dismiss" ? "primary" : "outline"}
-              disabled={busyId !== null}
+              disabled={busyId === prop.id}
               onPress={() => void handleOption(prop.id, opt.id, opt.label)}
-              style={{ flexShrink: 1, minWidth: 0 }}
               colors={colors}
               palette={palette}
             />
@@ -224,103 +252,104 @@ export function ResourceProposalsBanner({
         </View>
       </View>
     );
-  });
+  };
 
   return (
     <View
       style={{
-        flexShrink: 0,
         paddingHorizontal: 10,
         paddingVertical: 8,
-        gap: 8,
+        gap: 6,
         borderBottomWidth: hairline(),
         borderBottomColor: palette.border,
         backgroundColor: palette.subtle,
       }}
     >
       <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-        <Text numberOfLines={1} style={{ flexShrink: 1, minWidth: 0, fontSize: 11, fontWeight: "700", color: colors.foregroundMuted }}>
+        <Text numberOfLines={1} style={{ flex: 1, minWidth: 0, fontSize: 11, fontWeight: "700", color: colors.foregroundMuted }}>
           资源提醒与分支探索提案 ({openProposals.length})
         </Text>
         {openProposals.length > 1 ? (
-          <ActionBtn label={expanded ? "收起" : `展开全部 (${openProposals.length})`} size="xs" variant="outline"
-            style={{ flexShrink: 0 }} onPress={() => setExpanded((v) => !v)} colors={colors} palette={palette} />
+          <ActionBtn
+            label={expanded ? "收起" : `展开全部 (${openProposals.length})`}
+            size="xs"
+            variant="outline"
+            onPress={() => setExpanded((v) => !v)}
+            colors={colors}
+            palette={palette}
+          />
         ) : null}
       </View>
       {expanded ? (
-        <ScrollView style={{ flexGrow: 0, maxHeight: 220 }} contentContainerStyle={{ gap: 8 }}>
-          {proposalCards}
+        <ScrollView style={{ maxHeight: 220 }} contentContainerStyle={{ gap: 8 }}>
+          {visibleProposals.map(renderProposalCard)}
         </ScrollView>
-      ) : proposalCards}
+      ) : (
+        <View style={{ gap: 6 }}>{visibleProposals.map(renderProposalCard)}</View>
+      )}
     </View>
   );
 }
 
 /**
- * Resources & Historical Utilization View (M2 + M3 Speculative Exploration).
+ * Dedicated Resources Screen:
+ * - Two top-level tabs: "预警" (Alerts) & "列表" (Resources List)
+ * - Click any resource row or alert to open Resource Detail (3-layer occupancy + history + activity)
+ * - Registration is guided through Paseo Agent sessions via `issue_resource_save`
  */
 export function ResourcesScreen({
   goals,
+  liveSessions = {},
   colors,
   palette,
 }: {
   goals: readonly Goal[];
+  liveSessions?: Readonly<Record<string, LiveSession>>;
   colors: Colors;
   palette: GoalPalette;
 }) {
   const { snapshot, error } = useResourceStore();
-  const hostId = useResourceHostId();
-  const { refreshResourcesAction, removeResourceAction, saveResourceAction, startSpeculativeAction, transitionLeaseAction, updateSpeculativeAction } = useResourceActions();
+  const {
+    refreshResourcesAction,
+    removeResourceAction,
+    resolveProposalAction,
+    transitionLeaseAction,
+    updateSpeculativeAction,
+  } = useResourceActions();
   const toast = useToast();
 
+  const [activeTab, setActiveTab] = useState<"alerts" | "list">("list");
+  const [selectedResourceId, setSelectedResourceId] = useState<string | null>(null);
   const [historyRange, setHistoryRange] = useState<"24h" | "7d">("7d");
-  const [showCreateForm, setShowCreateForm] = useState(false);
-  const [showSpecForm, setShowSpecForm] = useState(false);
+  const [showAgentGuide, setShowAgentGuide] = useState(false);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const [deleteId, setDeleteId] = useState<string | null>(null);
-  const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
 
-  // Speculative branch form fields
-  const [specIssueId, setSpecIssueId] = useState("");
-  const [specTitle, setSpecTitle] = useState("");
-  const [specHypothesis, setSpecHypothesis] = useState("");
-  const [specResourceId, setSpecResourceId] = useState("");
-  const [specMaxMin, setSpecMaxMin] = useState("30");
+  const goalsById = useMemo(() => new Map(goals.map((g) => [g.id, g])), [goals]);
 
-  // Registration form fields
-  const [name, setName] = useState("");
-  const [kind, setKind] = useState<ResourceKind>("capacity");
-  const [scope, setScope] = useState("host:local");
-  const [capacityStr, setCapacityStr] = useState("2");
-  const [unit, setUnit] = useState("卡");
-  const [safetyStr, setSafetyStr] = useState("0");
-  const [probeType, setProbeType] = useState<ResourceProbeType>("builtin:manual");
-  const [probePath, setProbePath] = useState("/");
-  const [probeCommand, setProbeCommand] = useState("");
-  const [spillTarget, setSpillTarget] = useState("");
+  const openProposals = useMemo(
+    () =>
+      (snapshot?.proposals ?? [])
+        .filter((p) => p.status === "open")
+        .sort((a, b) => PROPOSAL_SEVERITY_RANK[a.severity] - PROPOSAL_SEVERITY_RANK[b.severity]),
+    [snapshot?.proposals],
+  );
 
-  const localGoals = useMemo(() => goals.flatMap((goal) => {
-    if (!hostId) return [];
-    if (!goal.id.startsWith("[")) return [{ goal, localId: goal.id }];
-    try {
-      const owner = goalOwner(goal.id);
-      return owner.hostId === hostId ? [{ goal, localId: owner.id }] : [];
-    } catch { return []; }
-  }), [goals, hostId]);
-  const goalsById = useMemo(() => new Map(localGoals.map(({ goal, localId }) => [localId, goal])), [localGoals]);
+  const probeErrorResources = useMemo(
+    () =>
+      (snapshot?.resources ?? []).filter((r) => {
+        const p = snapshot?.probes[r.id];
+        return Boolean(p?.error) && r.probe.type !== "builtin:manual";
+      }),
+    [snapshot?.resources, snapshot?.probes],
+  );
 
-  useEffect(() => {
-    setDeleteId(null);
-    setSpecIssueId("");
-    setSpecResourceId("");
-    setShowCreateForm(false);
-    setShowSpecForm(false);
-    setFieldErrors({});
-  }, [hostId]);
+  const alertCount = openProposals.length + probeErrorResources.length;
 
-  useEffect(() => {
-    if (deleteId && !snapshot?.resources.some((res) => res.id === deleteId)) setDeleteId(null);
-  }, [deleteId, snapshot]);
+  const selectedResource = useMemo(
+    () => (selectedResourceId ? (snapshot?.resources ?? []).find((r) => r.id === selectedResourceId) ?? null : null),
+    [selectedResourceId, snapshot?.resources],
+  );
 
   const handleRefresh = async () => {
     setBusy(true);
@@ -334,51 +363,10 @@ export function ResourcesScreen({
     }
   };
 
-  const handleCreate = async () => {
-    if (busy) return;
-    const trimmed = name.trim();
-    const capacity = Number(capacityStr);
-    const safetyMargin = Number(safetyStr);
-    const errors: Record<string, string> = {};
-    if (!trimmed) errors.name = "请填写资源名称";
-    if (!capacityStr.trim()) errors.capacity = "总量必填，必须为非负数字";
-    else if (!Number.isFinite(capacity) || capacity < 0) errors.capacity = "总量必须为非负数字";
-    if (!safetyStr.trim() || !Number.isFinite(safetyMargin) || safetyMargin < 0) errors.safety = "安全红线必须为非负数字";
-    if (probeType === "command" && !probeCommand.trim()) errors.command = "请填写自定义探测命令";
-    setFieldErrors(errors);
-    if (Object.keys(errors).length) return;
-    setBusy(true);
-    try {
-      await saveResourceAction({
-        name: trimmed,
-        kind,
-        scope: scope.trim() || "global",
-        unit: unit.trim() || "单位",
-        capacity,
-        safetyMargin,
-        spillTarget: spillTarget.trim() || null,
-        probe: {
-          type: probeType,
-          path: probeType === "builtin:disk" ? probePath.trim() || "/" : undefined,
-          command: probeType === "command" ? probeCommand.trim() : undefined,
-        },
-      });
-      setName("");
-      setProbeCommand("");
-      setShowCreateForm(false);
-      toast.show(`已注册资源「${trimmed}」`);
-    } catch (err) {
-      toast.show(err instanceof Error ? err.message : "注册失败");
-    } finally {
-      setBusy(false);
-    }
-  };
-
   const handleLeaseTransition = async (
     leaseId: string,
     action: "release" | "pause" | "resume" | "spill" | "restore",
   ) => {
-    if (busy) return;
     setBusy(true);
     try {
       await transitionLeaseAction({ leaseId, action });
@@ -390,48 +378,27 @@ export function ResourcesScreen({
     }
   };
 
-  const handleDeleteResource = async (res: ResourceDefinition) => {
-    if (busy) return;
+  const handleProposalOption = async (proposalId: string, optionId: string, label: string) => {
     setBusy(true);
     try {
-      await removeResourceAction(res.id);
-      setDeleteId(null);
-      toast.show(`已移除资源「${res.name}」`);
+      await resolveProposalAction({ proposalId, optionId });
+      toast.show(`已执行：${label}`);
     } catch (err) {
-      toast.show(err instanceof Error ? err.message : "移除失败");
+      toast.show(err instanceof Error ? err.message : "执行失败");
     } finally {
       setBusy(false);
     }
   };
 
-  const handleStartSpeculative = async () => {
-    if (busy) return;
-    const selectedGoal = specIssueId ? localGoals.find(({ goal }) => goal.id === specIssueId) : localGoals[0];
-    const issueId = selectedGoal?.localId ?? "";
-    if (!issueId || !specTitle.trim() || !specHypothesis.trim()) {
-      toast.show("请填写 Issue、探索标题与假设");
-      return;
-    }
-    const maxDurationMin = Number(specMaxMin);
-    if (!specMaxMin.trim() || !Number.isFinite(maxDurationMin) || maxDurationMin < 1 || maxDurationMin > 1440) {
-      toast.show("预算上限必须为 1–1440 分钟");
-      return;
-    }
+  const handleDeleteResource = async (res: ResourceDefinition) => {
     setBusy(true);
     try {
-      await startSpeculativeAction({
-        issueId,
-        title: specTitle.trim(),
-        hypothesis: specHypothesis.trim(),
-        resourceId: specResourceId.trim() || undefined,
-        budgetCap: { maxDurationMin },
-      });
-      setSpecTitle("");
-      setSpecHypothesis("");
-      setShowSpecForm(false);
-      toast.show("已登记只读探索与资源预算；不会自动创建 worktree 或启动执行器");
+      await removeResourceAction(res.id);
+      setConfirmDeleteId(null);
+      if (selectedResourceId === res.id) setSelectedResourceId(null);
+      toast.show(`已移除资源「${res.identifier || res.id} · ${res.name}」`);
     } catch (err) {
-      toast.show(err instanceof Error ? err.message : "启动失败");
+      toast.show(err instanceof Error ? err.message : "移除失败");
     } finally {
       setBusy(false);
     }
@@ -449,36 +416,688 @@ export function ResourcesScreen({
     }
   };
 
-  // Aggregate active/historical lease summary per Issue
-  const issueLedger = useMemo(() => {
-    if (!snapshot) return [];
-    const map = new Map<string, { issueId: string; active: number; queued: number; total: number }>();
-    for (const l of snapshot.leases) {
-      const cur = map.get(l.issueId) ?? { issueId: l.issueId, active: 0, queued: 0, total: 0 };
-      cur.total += 1;
-      if (l.status === "active") cur.active += 1;
-      if (l.status === "queued") cur.queued += 1;
-      map.set(l.issueId, cur);
-    }
-    return [...map.values()].sort((a, b) => b.active - a.active || b.queued - a.queued || b.total - a.total);
-  }, [snapshot]);
+  const handleCopyPrompt = (text: string, label: string) => {
+    void copyText(text);
+    toast.show(`已复制「${label}」指令，可直接粘贴到任意 Paseo 会话发送`);
+  };
 
-  return (
-    <ScrollView
-      style={{ flex: 1, backgroundColor: palette.canvas }}
-      contentContainerStyle={{ padding: 16, gap: 16 }}
-    >
-      {/* Header Bar */}
-      <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 10 }}>
-        <View>
-          <Text style={{ fontSize: 15, fontWeight: "700", color: colors.foreground }}>资源水位、优先级队列与历史利用率</Text>
-          <Text style={{ fontSize: 12, color: colors.foregroundMuted, marginTop: 2 }}>
-            按具体动作借还租约，内置探针或自定义命令均可接入
+  // ===========================================================================
+  // Resource Detail View (3-Layer Occupancy + History + Activity)
+  // ===========================================================================
+  if (selectedResource && snapshot) {
+    const res = selectedResource;
+    const probe = snapshot.probes[res.id];
+    const cap = computeResourceCapacityView(res, probe, snapshot.leases);
+    const usagePct = computeUsagePercent(res, cap, probe);
+    const resetLabel = formatQuotaResetLabel(probe?.resetAt ?? res.resetAt);
+
+    const resLeases = snapshot.leases.filter((l) => l.resourceId === res.id);
+    const activeLeases = resLeases.filter((l) => l.status === "active");
+    const pausedLeases = resLeases.filter((l) => l.status === "suspended" || l.status === "spilled");
+    const queuedEntries = snapshot.queueOrder[res.id] ?? [];
+
+    // Layer 1: Goal / Issue occupancy
+    const goalOccupancy = new Map<string, { issueId: string; activeAmount: number; queuedCount: number; leases: number }>();
+    for (const l of resLeases) {
+      if (l.status !== "active" && l.status !== "queued") continue;
+      const cur = goalOccupancy.get(l.issueId) ?? { issueId: l.issueId, activeAmount: 0, queuedCount: 0, leases: 0 };
+      cur.leases += 1;
+      if (l.status === "active") cur.activeAmount += l.amount;
+      if (l.status === "queued") cur.queuedCount += 1;
+      goalOccupancy.set(l.issueId, cur);
+    }
+
+    // Layer 2: Session occupancy (explicit session leases + live Paseo sessions on this paseo_host)
+    const sessionLeases = resLeases.filter((l) => l.ownerType === "session" && l.status !== "released");
+    const hostLiveSessions =
+      res.kind === "paseo_host"
+        ? Object.values(liveSessions).filter(
+            (s) =>
+              s.status === "running" ||
+              s.status === "initializing" ||
+              Boolean(s.pendingPermissionId),
+          )
+        : [];
+
+    // Layer 3: Background jobs & artifacts (job/artifact leases + active Goal computation tasks on paseo_host)
+    const jobLeases = resLeases.filter(
+      (l) => (l.ownerType === "job" || l.ownerType === "artifact") && l.status !== "released",
+    );
+    const hostComputations =
+      res.kind === "paseo_host"
+        ? goals.flatMap((g) =>
+            (g.tasks ?? [])
+              .filter((t) => t.status === "running" || t.status === "stalled")
+              .map((t) => ({ goal: g, task: t })),
+          )
+        : [];
+
+    const buckets = buildResourceHistoryBuckets(res.id, snapshot.samples, historyRange);
+    const resActivities = (snapshot.activities ?? []).filter((a) => a.resourceId === res.id);
+    const hostMetrics = probe?.hostMetrics;
+
+    return (
+      <ScrollView
+        style={{ flex: 1, backgroundColor: palette.canvas }}
+        contentContainerStyle={{ padding: 16, gap: 14 }}
+      >
+        {/* Detail Top Bar */}
+        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flex: 1, minWidth: 0 }}>
+            <ActionBtn
+              label="← 返回"
+              size="xs"
+              variant="outline"
+              onPress={() => {
+                setSelectedResourceId(null);
+                setConfirmDeleteId(null);
+              }}
+              colors={colors}
+              palette={palette}
+            />
+            <Text style={{ fontSize: 13, fontFamily: MONO_FONT, fontWeight: "700", color: colors.accent }}>
+              {res.identifier || res.id}
+            </Text>
+            <Text numberOfLines={1} style={{ fontSize: 15, fontWeight: "700", color: colors.foreground, flexShrink: 1 }}>
+              {res.name}
+            </Text>
+          </View>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+            <ActionBtn
+              label={busy ? "刷新中..." : "刷新探针"}
+              size="xs"
+              variant="outline"
+              disabled={busy}
+              onPress={() => void handleRefresh()}
+              colors={colors}
+              palette={palette}
+            />
+            {confirmDeleteId === res.id ? (
+              <>
+                <ActionBtn
+                  label="确认移除"
+                  size="xs"
+                  variant="primary"
+                  disabled={busy}
+                  onPress={() => void handleDeleteResource(res)}
+                  colors={colors}
+                  palette={palette}
+                />
+                <ActionBtn
+                  label="取消"
+                  size="xs"
+                  variant="outline"
+                  disabled={busy}
+                  onPress={() => setConfirmDeleteId(null)}
+                  colors={colors}
+                  palette={palette}
+                />
+              </>
+            ) : (
+              <ActionBtn
+                label="移除资源"
+                size="xs"
+                variant="outline"
+                disabled={busy}
+                onPress={() => setConfirmDeleteId(res.id)}
+                colors={colors}
+                palette={palette}
+              />
+            )}
+          </View>
+        </View>
+
+        {/* Overview & Hardware/Quota Metrics */}
+        <View
+          style={{
+            padding: 14,
+            borderRadius: 10,
+            backgroundColor: palette.surface,
+            borderWidth: hairline(),
+            borderColor: cap.probeHealthy ? palette.border : colors.statusDanger,
+            gap: 10,
+          }}
+        >
+          <View style={{ flexDirection: "row", justifyContent: "space-between", flexWrap: "wrap", gap: 6 }}>
+            <Text style={{ fontSize: 12, fontFamily: MONO_FONT, color: colors.foregroundMuted }}>
+              {KIND_LABELS[res.kind]} · {res.scope} · {PROBE_LABELS[res.probe.type]}
+            </Text>
+            {resetLabel ? (
+              <Text style={{ fontSize: 12, fontFamily: MONO_FONT, color: colors.accent, fontWeight: "600" }}>
+                {resetLabel}
+              </Text>
+            ) : null}
+          </View>
+
+          {!cap.probeHealthy ? (
+            <Text style={{ fontSize: 12, color: colors.statusDanger }}>
+              探针异常（容量未知，已暂停新准入）：{probe?.error ?? "探测失败"}
+            </Text>
+          ) : (
+            <View style={{ gap: 6 }}>
+              <View style={{ flexDirection: "row", justifyContent: "space-between", flexWrap: "wrap", gap: 6 }}>
+                <Text style={{ fontSize: 13, fontWeight: "600", fontFamily: MONO_FONT, color: colors.foreground }}>
+                  已用 {usagePct}% · 可用 {cap.available} / {cap.total} {res.unit}
+                </Text>
+                <Text style={{ fontSize: 11.5, fontFamily: MONO_FONT, color: colors.foregroundMuted }}>
+                  我方 {cap.managedUsed} · 外部 {cap.externalUsed} {res.unit}
+                  {res.safetyMargin > 0 ? ` · 红线 ${res.safetyMargin}${res.unit}` : ""}
+                </Text>
+              </View>
+              <View
+                style={{
+                  height: 8,
+                  borderRadius: 99,
+                  backgroundColor: palette.subtle,
+                  overflow: "hidden",
+                  flexDirection: "row",
+                }}
+              >
+                <View
+                  style={{
+                    width: `${Math.min(100, Math.round((cap.managedUsed / Math.max(1, cap.total)) * 100))}%`,
+                    backgroundColor: colors.statusSuccess,
+                  }}
+                />
+                <View
+                  style={{
+                    width: `${Math.min(100, Math.round((cap.externalUsed / Math.max(1, cap.total)) * 100))}%`,
+                    backgroundColor: colors.statusWarning,
+                  }}
+                />
+              </View>
+            </View>
+          )}
+
+          {/* Paseo Host Hardware & Installed Agent Providers */}
+          {hostMetrics ? (
+            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8, marginTop: 2 }}>
+              <View style={{ paddingHorizontal: 10, paddingVertical: 6, borderRadius: 7, backgroundColor: palette.subtle }}>
+                <Text style={{ fontSize: 10.5, color: colors.foregroundMuted }}>CPU</Text>
+                <Text style={{ fontSize: 12, fontFamily: MONO_FONT, fontWeight: "600", color: colors.foreground }}>
+                  {hostMetrics.cpuCores} 核 · 负载 {hostMetrics.cpuLoadPct}%
+                </Text>
+              </View>
+              <View style={{ paddingHorizontal: 10, paddingVertical: 6, borderRadius: 7, backgroundColor: palette.subtle }}>
+                <Text style={{ fontSize: 10.5, color: colors.foregroundMuted }}>内存</Text>
+                <Text style={{ fontSize: 12, fontFamily: MONO_FONT, fontWeight: "600", color: colors.foreground }}>
+                  剩 {hostMetrics.memFreeGb} / {hostMetrics.memTotalGb} GB
+                </Text>
+              </View>
+              <View style={{ paddingHorizontal: 10, paddingVertical: 6, borderRadius: 7, backgroundColor: palette.subtle }}>
+                <Text style={{ fontSize: 10.5, color: colors.foregroundMuted }}>磁盘</Text>
+                <Text style={{ fontSize: 12, fontFamily: MONO_FONT, fontWeight: "600", color: colors.foreground }}>
+                  剩 {hostMetrics.diskFreeGb} / {hostMetrics.diskTotalGb} GB
+                </Text>
+              </View>
+              {typeof hostMetrics.gpuTotal === "number" ? (
+                <View style={{ paddingHorizontal: 10, paddingVertical: 6, borderRadius: 7, backgroundColor: palette.subtle }}>
+                  <Text style={{ fontSize: 10.5, color: colors.foregroundMuted }}>显卡 (GPU)</Text>
+                  <Text style={{ fontSize: 12, fontFamily: MONO_FONT, fontWeight: "600", color: colors.foreground }}>
+                    空闲 {hostMetrics.gpuAvailable ?? 0} / {hostMetrics.gpuTotal} 卡
+                  </Text>
+                </View>
+              ) : null}
+              {(hostMetrics.agentProviders?.length ?? res.agentProviders?.length ?? 0) > 0 ? (
+                <View style={{ paddingHorizontal: 10, paddingVertical: 6, borderRadius: 7, backgroundColor: palette.subtle }}>
+                  <Text style={{ fontSize: 10.5, color: colors.foregroundMuted }}>已安装 Agent Providers</Text>
+                  <Text style={{ fontSize: 12, fontFamily: MONO_FONT, fontWeight: "600", color: colors.accent }}>
+                    {(hostMetrics.agentProviders ?? res.agentProviders).join(" · ")}
+                  </Text>
+                </View>
+              ) : null}
+            </View>
+          ) : null}
+
+          {res.probe.type === "command" && res.probe.command ? (
+            <Text style={{ fontSize: 11, fontFamily: MONO_FONT, color: colors.foregroundMuted }}>
+              轮询脚本：{res.probe.command}
+            </Text>
+          ) : null}
+        </View>
+
+        {/* Three-Layer Occupancy Section */}
+        <View
+          style={{
+            padding: 14,
+            borderRadius: 10,
+            backgroundColor: palette.surface,
+            borderWidth: hairline(),
+            borderColor: palette.border,
+            gap: 12,
+          }}
+        >
+          <Text style={{ fontSize: 13.5, fontWeight: "700", color: colors.foreground }}>
+            占用情况（目标 / 会话 / 后台任务）
+          </Text>
+
+          {/* Layer 1: Goals */}
+          <View style={{ gap: 6 }}>
+            <Text style={{ fontSize: 11.5, fontWeight: "700", color: colors.accent }}>
+              1. 目标占用 ({goalOccupancy.size})
+            </Text>
+            {goalOccupancy.size === 0 ? (
+              <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>当前无目标直接占用或排队此资源</Text>
+            ) : (
+              [...goalOccupancy.values()].map((row) => {
+                const g = goalsById.get(row.issueId);
+                return (
+                  <View
+                    key={row.issueId}
+                    style={{
+                      flexDirection: "row",
+                      justifyContent: "space-between",
+                      alignItems: "center",
+                      paddingHorizontal: 10,
+                      paddingVertical: 6,
+                      borderRadius: 7,
+                      backgroundColor: palette.subtle,
+                    }}
+                  >
+                    <Text style={{ fontSize: 12, fontWeight: "600", color: colors.foreground, flex: 1 }}>
+                      {g?.identifier ?? row.issueId} {g?.title ? `· ${g.title}` : ""}
+                    </Text>
+                    <Text style={{ fontSize: 11.5, fontFamily: MONO_FONT, color: colors.foregroundMuted }}>
+                      活跃 {row.activeAmount}{res.unit}
+                      {row.queuedCount > 0 ? ` · 排队 ${row.queuedCount}` : ""}
+                    </Text>
+                  </View>
+                );
+              })
+            )}
+          </View>
+
+          {/* Layer 2: Sessions */}
+          <View style={{ gap: 6 }}>
+            <Text style={{ fontSize: 11.5, fontWeight: "700", color: colors.statusSuccess }}>
+              2. 会话占用 ({sessionLeases.length + hostLiveSessions.length})
+            </Text>
+            {sessionLeases.length === 0 && hostLiveSessions.length === 0 ? (
+              <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>当前无活跃 Agent 会话占用</Text>
+            ) : (
+              <>
+                {sessionLeases.map((lease) => (
+                  <View
+                    key={lease.id}
+                    style={{
+                      flexDirection: "row",
+                      justifyContent: "space-between",
+                      alignItems: "center",
+                      paddingHorizontal: 10,
+                      paddingVertical: 6,
+                      borderRadius: 7,
+                      backgroundColor: palette.subtle,
+                      gap: 8,
+                    }}
+                  >
+                    <Text style={{ fontSize: 12, color: colors.foreground, flex: 1 }}>
+                      {lease.title} ({lease.ownerId.slice(0, 12)}) · {lease.amount}{res.unit} [{lease.status}]
+                    </Text>
+                    <ActionBtn
+                      label="释放"
+                      size="xs"
+                      variant="outline"
+                      disabled={busy}
+                      onPress={() => void handleLeaseTransition(lease.id, "release")}
+                      colors={colors}
+                      palette={palette}
+                    />
+                  </View>
+                ))}
+                {hostLiveSessions.map((sess) => (
+                  <View
+                    key={`${sess.serverId}:${sess.agentId}`}
+                    style={{
+                      flexDirection: "row",
+                      justifyContent: "space-between",
+                      alignItems: "center",
+                      paddingHorizontal: 10,
+                      paddingVertical: 6,
+                      borderRadius: 7,
+                      backgroundColor: palette.subtle,
+                    }}
+                  >
+                    <Text style={{ fontSize: 12, color: colors.foreground, flex: 1 }}>
+                      {sess.title || sess.agentId.slice(0, 10)}
+                    </Text>
+                    <Text style={{ fontSize: 11, fontFamily: MONO_FONT, color: colors.statusSuccess }}>
+                      {sess.provider || "agent"} · {sess.status}
+                    </Text>
+                  </View>
+                ))}
+              </>
+            )}
+          </View>
+
+          {/* Layer 3: Background Jobs & Artifacts */}
+          <View style={{ gap: 6 }}>
+            <Text style={{ fontSize: 11.5, fontWeight: "700", color: colors.statusWarning }}>
+              3. 后台任务与产物占用 ({jobLeases.length + hostComputations.length})
+            </Text>
+            {jobLeases.length === 0 && hostComputations.length === 0 ? (
+              <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>当前无后台任务或大文件产物占用</Text>
+            ) : (
+              <>
+                {jobLeases.map((lease) => {
+                  const g = goalsById.get(lease.issueId);
+                  const spillTargetConfigured = Boolean((lease.yieldHint?.target ?? res.spillTarget ?? "").trim());
+                  return (
+                    <View
+                      key={lease.id}
+                      style={{
+                        flexDirection: "row",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 8,
+                        paddingHorizontal: 10,
+                        paddingVertical: 6,
+                        borderRadius: 7,
+                        backgroundColor: palette.subtle,
+                        flexWrap: "wrap",
+                      }}
+                    >
+                      <View style={{ flex: 1, minWidth: 160 }}>
+                        <Text style={{ fontSize: 12, fontWeight: "600", color: colors.foreground }}>
+                          {g?.identifier ?? lease.issueId} · {lease.title}
+                        </Text>
+                        <Text style={{ fontSize: 11, fontFamily: MONO_FONT, color: colors.foregroundMuted }}>
+                          {lease.amount}{res.unit} · {lease.ownerType} · {lease.status} · {YIELD_LABELS[lease.yieldMode]}
+                        </Text>
+                      </View>
+                      <View style={{ flexDirection: "row", gap: 6 }}>
+                        {lease.status === "active" && lease.yieldMode === "pause" ? (
+                          <ActionBtn
+                            label="休眠让行"
+                            size="xs"
+                            variant="outline"
+                            disabled={busy}
+                            onPress={() => void handleLeaseTransition(lease.id, "pause")}
+                            colors={colors}
+                            palette={palette}
+                          />
+                        ) : null}
+                        {lease.status === "active" && lease.yieldMode === "spill" ? (
+                          <ActionBtn
+                            label={spillTargetConfigured ? "转存慢盘" : "转存慢盘(未配目标)"}
+                            size="xs"
+                            variant="outline"
+                            disabled={busy || !spillTargetConfigured}
+                            onPress={() => void handleLeaseTransition(lease.id, "spill")}
+                            colors={colors}
+                            palette={palette}
+                          />
+                        ) : null}
+                        {lease.status === "suspended" || lease.status === "spilled" ? (
+                          <ActionBtn
+                            label={lease.status === "spilled" ? "迁回" : "恢复"}
+                            size="xs"
+                            variant="outline"
+                            disabled={busy}
+                            onPress={() =>
+                              void handleLeaseTransition(lease.id, lease.status === "spilled" ? "restore" : "resume")
+                            }
+                            colors={colors}
+                            palette={palette}
+                          />
+                        ) : null}
+                        <ActionBtn
+                          label={lease.status === "queued" ? "取消排队" : "释放"}
+                          size="xs"
+                          variant="outline"
+                          disabled={busy}
+                          onPress={() => void handleLeaseTransition(lease.id, "release")}
+                          colors={colors}
+                          palette={palette}
+                        />
+                      </View>
+                    </View>
+                  );
+                })}
+                {hostComputations.map(({ goal, task }) => (
+                  <View
+                    key={`${goal.id}:${task.id}`}
+                    style={{
+                      flexDirection: "row",
+                      justifyContent: "space-between",
+                      alignItems: "center",
+                      paddingHorizontal: 10,
+                      paddingVertical: 6,
+                      borderRadius: 7,
+                      backgroundColor: palette.subtle,
+                    }}
+                  >
+                    <Text style={{ fontSize: 12, color: colors.foreground, flex: 1 }}>
+                      {goal.identifier} · {task.title}
+                    </Text>
+                    <Text style={{ fontSize: 11, fontFamily: MONO_FONT, color: colors.statusWarning }}>
+                      {task.status} {task.progress !== null ? `${Math.round(task.progress)}%` : ""}
+                    </Text>
+                  </View>
+                ))}
+              </>
+            )}
+          </View>
+
+          {/* Priority Queue Summary */}
+          {queuedEntries.length > 0 ? (
+            <View style={{ gap: 6, paddingTop: 4, borderTopWidth: hairline(), borderTopColor: palette.border }}>
+              <Text style={{ fontSize: 11.5, fontWeight: "700", color: colors.statusWarning }}>
+                当前排队顺序 ({queuedEntries.length})
+              </Text>
+              {queuedEntries.map((entry) => (
+                <Text key={entry.leaseId} style={{ fontSize: 11.5, color: colors.foregroundMuted }}>
+                  #{entry.position} {goalsById.get(entry.issueId)?.identifier ?? entry.issueId} — {entry.reason}
+                </Text>
+              ))}
+            </View>
+          ) : null}
+        </View>
+
+        {/* Historical Utilization Chart (24h / 7d) */}
+        <View
+          style={{
+            padding: 14,
+            borderRadius: 10,
+            backgroundColor: palette.surface,
+            borderWidth: hairline(),
+            borderColor: palette.border,
+            gap: 10,
+          }}
+        >
+          <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
+            <Text style={{ fontSize: 13.5, fontWeight: "700", color: colors.foreground }}>历史资源利用率</Text>
+            <View style={{ flexDirection: "row", gap: 6 }}>
+              {(["24h", "7d"] as const).map((r) => (
+                <Pressable
+                  key={r}
+                  accessibilityRole="button"
+                  onPress={() => setHistoryRange(r)}
+                  style={{
+                    paddingHorizontal: 9,
+                    paddingVertical: 3,
+                    borderRadius: 999,
+                    backgroundColor: historyRange === r ? palette.accentSoft : palette.subtle,
+                    borderWidth: hairline(),
+                    borderColor: historyRange === r ? colors.accent : palette.border,
+                  }}
+                >
+                  <Text style={{ fontSize: 11, fontWeight: "600", color: historyRange === r ? colors.accent : colors.foregroundMuted }}>
+                    {r === "24h" ? "24h" : "7d"}
+                  </Text>
+                </Pressable>
+              ))}
+            </View>
+          </View>
+          <View style={{ flexDirection: "row", alignItems: "flex-end", gap: 8, height: 96 }}>
+            {buckets.map((b) => (
+              <View key={b.tsStart} style={{ flex: 1, alignItems: "center", gap: 4, height: "100%", justifyContent: "flex-end" }}>
+                <View
+                  style={{
+                    width: "100%",
+                    maxWidth: 34,
+                    height: 72,
+                    borderRadius: 5,
+                    backgroundColor: palette.subtle,
+                    overflow: "hidden",
+                    flexDirection: "column-reverse",
+                    borderWidth: hairline(),
+                    borderColor: palette.border,
+                  }}
+                >
+                  <View style={{ height: `${b.managedPct}%`, backgroundColor: colors.statusSuccess }} />
+                  <View style={{ height: `${b.externalPct}%`, backgroundColor: colors.statusWarning }} />
+                </View>
+                <Text style={{ fontSize: 10, fontFamily: MONO_FONT, color: palette.textMuted }}>{b.label}</Text>
+              </View>
+            ))}
+          </View>
+          <Text style={{ fontSize: 11, color: palette.textMuted }}>
+            绿：我方占用 · 黄：外部占用 · 灰：空闲
           </Text>
         </View>
+
+        {/* Resource Activity History (like Issue Activity) */}
+        <View
+          style={{
+            padding: 14,
+            borderRadius: 10,
+            backgroundColor: palette.surface,
+            borderWidth: hairline(),
+            borderColor: palette.border,
+            gap: 8,
+          }}
+        >
+          <Text style={{ fontSize: 13.5, fontWeight: "700", color: colors.foreground }}>
+            占用历史记录 ({resActivities.length})
+          </Text>
+          {resActivities.length === 0 ? (
+            <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>暂无历史记录</Text>
+          ) : (
+            resActivities.slice(0, 40).map((act) => {
+              const g = act.issueId ? goalsById.get(act.issueId) : undefined;
+              return (
+                <View
+                  key={act.id}
+                  style={{
+                    flexDirection: "row",
+                    justifyContent: "space-between",
+                    alignItems: "flex-start",
+                    gap: 10,
+                    paddingVertical: 6,
+                    borderBottomWidth: hairline(),
+                    borderBottomColor: palette.border,
+                  }}
+                >
+                  <View style={{ flex: 1, minWidth: 0 }}>
+                    <Text style={{ fontSize: 12, color: colors.foreground }}>
+                      {g ? `[${g.identifier}] ` : act.issueId ? `[${act.issueId}] ` : ""}
+                      {act.summary}
+                    </Text>
+                    <Text style={{ fontSize: 10.5, fontFamily: MONO_FONT, color: colors.foregroundMuted }}>
+                      {act.actorLabel} · {act.kind}
+                    </Text>
+                  </View>
+                  <Text style={{ fontSize: 11, fontFamily: MONO_FONT, color: palette.textMuted }}>
+                    {formatShortRelativeTime(act.at)}
+                  </Text>
+                </View>
+              );
+            })
+          )}
+        </View>
+
+        {pausedLeases.length > 0 ? (
+          <Text style={{ fontSize: 11, color: colors.foregroundMuted }}>
+            当前有 {pausedLeases.length} 个已避让/转存租约，可在上方「后台任务与产物占用」中一键恢复。
+          </Text>
+        ) : null}
+      </ScrollView>
+    );
+  }
+
+  // ===========================================================================
+  // Top-Level View: "预警" (Alerts) | "列表" (Resources List)
+  // ===========================================================================
+  return (
+    <View style={{ flex: 1, backgroundColor: palette.canvas }}>
+      {/* Top Bar with 预警 / 列表 Tab Switch */}
+      <View
+        style={{
+          minHeight: 44,
+          paddingHorizontal: 14,
+          paddingVertical: 8,
+          flexDirection: "row",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: 10,
+          flexWrap: "wrap",
+          borderBottomWidth: hairline(),
+          borderBottomColor: palette.border,
+          backgroundColor: palette.surface,
+        }}
+      >
+        <View
+          accessibilityRole="tablist"
+          style={{
+            flexDirection: "row",
+            alignItems: "center",
+            gap: 2,
+            padding: 2,
+            borderRadius: 7,
+            backgroundColor: palette.subtle,
+            borderWidth: hairline(),
+            borderColor: palette.border,
+          }}
+        >
+          {(
+            [
+              { id: "alerts" as const, label: "预警", badge: alertCount },
+              { id: "list" as const, label: "列表", badge: snapshot?.resources.length ?? 0 },
+            ]
+          ).map((tab) => {
+            const active = activeTab === tab.id;
+            return (
+              <Pressable
+                key={tab.id}
+                accessibilityRole="tab"
+                accessibilityState={{ selected: active }}
+                onPress={() => setActiveTab(tab.id)}
+                style={{
+                  height: 24,
+                  paddingHorizontal: 10,
+                  borderRadius: 5,
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 5,
+                  backgroundColor: active ? palette.surface : "transparent",
+                  borderWidth: active ? hairline() : 0,
+                  borderColor: active ? palette.border : "transparent",
+                }}
+              >
+                <Text style={{ fontSize: 12.5, fontWeight: active ? "600" : "500", color: active ? colors.foreground : colors.foregroundMuted }}>
+                  {tab.label}
+                </Text>
+                {tab.badge > 0 ? (
+                  <Text
+                    style={{
+                      fontSize: 10.5,
+                      fontFamily: MONO_FONT,
+                      fontWeight: "700",
+                      color: tab.id === "alerts" ? colors.statusDanger : colors.foregroundMuted,
+                    }}
+                  >
+                    {tab.badge}
+                  </Text>
+                ) : null}
+              </Pressable>
+            );
+          })}
+        </View>
+
         <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
           <ActionBtn
-            label={busy ? "刷新中..." : "刷新探针"}
+            label={busy ? "刷新中..." : "刷新"}
+            size="xs"
             variant="outline"
             disabled={busy}
             onPress={() => void handleRefresh()}
@@ -486,821 +1105,372 @@ export function ResourcesScreen({
             palette={palette}
           />
           <ActionBtn
-            label={showCreateForm ? "收起表单" : "+ 注册资源"}
+            label={showAgentGuide ? "收起注册指引" : "+ 会话注册资源"}
+            size="xs"
             variant="primary"
-            onPress={() => { setFieldErrors({}); setShowCreateForm((v) => !v); }}
+            onPress={() => setShowAgentGuide((v) => !v)}
             colors={colors}
             palette={palette}
           />
         </View>
       </View>
 
-      {error ? (
-        <View style={{ padding: 10, borderRadius: 8, backgroundColor: palette.surface, borderWidth: hairline(), borderColor: colors.statusDanger }}>
-          <Text style={{ fontSize: 12, color: colors.statusDanger }}>资源同步提示：{error}</Text>
-        </View>
-      ) : null}
-
-      {/* Inline Resource Registration Form */}
-      {showCreateForm ? (
-        <View
-          style={{
-            padding: 14,
-            borderRadius: 10,
-            backgroundColor: palette.surface,
-            borderWidth: hairline(),
-            borderColor: palette.borderStrong,
-            gap: 10,
-          }}
-        >
-          <Text style={{ fontSize: 13.5, fontWeight: "600", color: colors.foreground }}>注册新资源</Text>
-          {Object.values(fieldErrors).map((message) => <Text key={message} accessibilityRole="alert" style={{ fontSize: 12, color: colors.statusDanger }}>{message}</Text>)}
-          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 10 }}>
-            <View style={{ flex: 1, minWidth: 180, gap: 4 }}>
-              <Text style={{ fontSize: 11, color: colors.foregroundMuted }}>资源名称</Text>
-              <TextInput
-                accessibilityLabel="资源名称"
-                value={name}
-                onChangeText={setName}
-                placeholder="例如：共享云集群 GPU"
-                placeholderTextColor={palette.textMuted}
-                style={{
-                  borderWidth: hairline(),
-                  borderColor: palette.borderStrong,
-                  borderRadius: 6,
-                  paddingHorizontal: 10,
-                  paddingVertical: 6,
-                  color: colors.foreground,
-                  fontSize: 12.5,
-                }}
-              />
-            </View>
-            <View style={{ width: 120, gap: 4 }}>
-              <Text style={{ fontSize: 11, color: colors.foregroundMuted }}>总量</Text>
-              <TextInput
-                accessibilityLabel="资源总量"
-                value={capacityStr}
-                onChangeText={setCapacityStr}
-                keyboardType="numeric"
-                style={{
-                  borderWidth: hairline(),
-                  borderColor: palette.borderStrong,
-                  borderRadius: 6,
-                  paddingHorizontal: 10,
-                  paddingVertical: 6,
-                  color: colors.foreground,
-                  fontFamily: MONO_FONT,
-                  fontSize: 12.5,
-                }}
-              />
-            </View>
-            <View style={{ width: 80, gap: 4 }}>
-              <Text style={{ fontSize: 11, color: colors.foregroundMuted }}>单位</Text>
-              <TextInput
-                accessibilityLabel="资源单位"
-                value={unit}
-                onChangeText={setUnit}
-                style={{
-                  borderWidth: hairline(),
-                  borderColor: palette.borderStrong,
-                  borderRadius: 6,
-                  paddingHorizontal: 10,
-                  paddingVertical: 6,
-                  color: colors.foreground,
-                  fontSize: 12.5,
-                }}
-              />
-            </View>
-            <View style={{ width: 100, gap: 4 }}>
-              <Text style={{ fontSize: 11, color: colors.foregroundMuted }}>安全红线</Text>
-              <TextInput
-                accessibilityLabel="安全红线"
-                value={safetyStr}
-                onChangeText={setSafetyStr}
-                keyboardType="numeric"
-                style={{
-                  borderWidth: hairline(),
-                  borderColor: palette.borderStrong,
-                  borderRadius: 6,
-                  paddingHorizontal: 10,
-                  paddingVertical: 6,
-                  color: colors.foreground,
-                  fontFamily: MONO_FONT,
-                  fontSize: 12.5,
-                }}
-              />
-            </View>
-          </View>
-
-          {/* Kind Selector */}
-          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6, alignItems: "center" }}>
-            <Text style={{ fontSize: 11, color: colors.foregroundMuted, marginRight: 4 }}>类型：</Text>
-            {(["capacity", "stock", "quota", "human"] as const).map((k) => (
-              <Pressable
-                key={k}
-                onPress={() => setKind(k)}
-                style={{
-                  paddingHorizontal: 9,
-                  paddingVertical: 4,
-                  borderRadius: 6,
-                  backgroundColor: kind === k ? palette.accentSoft : palette.subtle,
-                  borderWidth: hairline(),
-                  borderColor: kind === k ? colors.accent : palette.border,
-                }}
-              >
-                <Text style={{ fontSize: 11.5, color: kind === k ? colors.accent : colors.foreground }}>{KIND_LABELS[k]}</Text>
-              </Pressable>
-            ))}
-          </View>
-
-          {/* Probe Selector */}
-          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6, alignItems: "center" }}>
-            <Text style={{ fontSize: 11, color: colors.foregroundMuted, marginRight: 4 }}>探针：</Text>
-            {(["builtin:manual", "builtin:disk", "builtin:local-gpu", "command"] as const).map((p) => (
-              <Pressable
-                key={p}
-                onPress={() => setProbeType(p)}
-                style={{
-                  paddingHorizontal: 9,
-                  paddingVertical: 4,
-                  borderRadius: 6,
-                  backgroundColor: probeType === p ? palette.accentSoft : palette.subtle,
-                  borderWidth: hairline(),
-                  borderColor: probeType === p ? colors.accent : palette.border,
-                }}
-              >
-                <Text style={{ fontSize: 11.5, color: probeType === p ? colors.accent : colors.foreground }}>{PROBE_LABELS[p]}</Text>
-              </Pressable>
-            ))}
-          </View>
-
-          {probeType === "builtin:disk" ? (
-            <View style={{ gap: 4 }}>
-              <Text style={{ fontSize: 11, color: colors.foregroundMuted }}>磁盘挂载路径</Text>
-              <TextInput
-                accessibilityLabel="磁盘挂载路径"
-                value={probePath}
-                onChangeText={setProbePath}
-                placeholder="/"
-                style={{
-                  borderWidth: hairline(),
-                  borderColor: palette.borderStrong,
-                  borderRadius: 6,
-                  paddingHorizontal: 10,
-                  paddingVertical: 6,
-                  color: colors.foreground,
-                  fontFamily: MONO_FONT,
-                  fontSize: 12,
-                }}
-              />
-            </View>
-          ) : null}
-
-          {probeType === "command" ? (
-            <View style={{ gap: 4 }}>
-              <Text style={{ fontSize: 11, color: colors.foregroundMuted }}>
-                自定义探测命令（stdout 最后一行输出 JSON：{"{\"total\":16,\"available\":3,\"externalUsed\":11}"}）
-              </Text>
-              <TextInput
-                accessibilityLabel="自定义探测命令"
-                value={probeCommand}
-                onChangeText={setProbeCommand}
-                placeholder="python3 ~/probes/cloud_gpu.py"
-                placeholderTextColor={palette.textMuted}
-                style={{
-                  borderWidth: hairline(),
-                  borderColor: palette.borderStrong,
-                  borderRadius: 6,
-                  paddingHorizontal: 10,
-                  paddingVertical: 6,
-                  color: colors.foreground,
-                  fontFamily: MONO_FONT,
-                  fontSize: 12,
-                }}
-              />
-            </View>
-          ) : null}
-
-          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 10 }}>
-            <View style={{ flex: 1, minWidth: 160, gap: 4 }}>
-              <Text style={{ fontSize: 11, color: colors.foregroundMuted }}>作用域 (Scope)</Text>
-              <TextInput
-                accessibilityLabel="资源作用域"
-                value={scope}
-                onChangeText={setScope}
-                placeholder="host:local / global"
-                style={{
-                  borderWidth: hairline(),
-                  borderColor: palette.borderStrong,
-                  borderRadius: 6,
-                  paddingHorizontal: 10,
-                  paddingVertical: 6,
-                  color: colors.foreground,
-                  fontFamily: MONO_FONT,
-                  fontSize: 12,
-                }}
-              />
-            </View>
-            <View style={{ flex: 1, minWidth: 160, gap: 4 }}>
-              <Text style={{ fontSize: 11, color: colors.foregroundMuted }}>慢盘转存目标 (可选)</Text>
-              <TextInput
-                accessibilityLabel="慢盘转存目标"
-                value={spillTarget}
-                onChangeText={setSpillTarget}
-                placeholder="/mnt/hdd/spill"
-                placeholderTextColor={palette.textMuted}
-                style={{
-                  borderWidth: hairline(),
-                  borderColor: palette.borderStrong,
-                  borderRadius: 6,
-                  paddingHorizontal: 10,
-                  paddingVertical: 6,
-                  color: colors.foreground,
-                  fontFamily: MONO_FONT,
-                  fontSize: 12,
-                }}
-              />
-            </View>
-          </View>
-
-          <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 8 }}>
-            <ActionBtn label="取消" variant="outline" onPress={() => setShowCreateForm(false)} colors={colors} palette={palette} />
-            <ActionBtn label="确认注册" variant="primary" disabled={busy} onPress={() => void handleCreate()} colors={colors} palette={palette} />
-          </View>
-        </View>
-      ) : null}
-
-      {/* Real-time Resource Cards */}
-      <View style={{ gap: 12 }}>
-        {(snapshot?.resources ?? []).map((res) => {
-          const probe = snapshot?.probes[res.id];
-          const cap = computeResourceCapacityView(res, probe, snapshot?.leases ?? []);
-          const activeLeases = (snapshot?.leases ?? []).filter((l) => l.resourceId === res.id && l.status === "active");
-          const pausedLeases = (snapshot?.leases ?? []).filter(
-            (l) => l.resourceId === res.id && (l.status === "suspended" || l.status === "spilled"),
-          );
-          const queuedEntries = snapshot?.queueOrder[res.id] ?? [];
-          const totalDenom = cap.total > 0 ? cap.total : 1;
-          const managedPct = Math.min(100, Math.round((cap.managedUsed / totalDenom) * 100));
-          const externalPct = Math.min(100 - managedPct, Math.round((cap.externalUsed / totalDenom) * 100));
-          const tone = cap.probeHealthy
-            ? resolvePillTone(res, cap.available, cap.total, queuedEntries.length, colors)
-            : { color: colors.statusDanger, warn: true };
-
-          return (
-            <View
-              key={res.id}
-              style={{
-                padding: 14,
-                borderRadius: 10,
-                backgroundColor: palette.surface,
-                borderWidth: hairline(),
-                borderColor: tone.warn ? tone.color : palette.border,
-                gap: 10,
-              }}
-            >
-              <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                <View style={{ flex: 1 }}>
-                  <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                    <Text style={{ fontSize: 14, fontWeight: "700", color: colors.foreground }}>{res.name}</Text>
-                    <Text style={{ fontSize: 11, color: colors.foregroundMuted, fontFamily: MONO_FONT }}>
-                      {KIND_LABELS[res.kind]} · {res.scope} · {PROBE_LABELS[res.probe.type]}
-                    </Text>
-                  </View>
-                  {probe?.error ? (
-                    <Text style={{ fontSize: 11.5, color: colors.statusDanger, marginTop: 2 }}>
-                      探针异常：{probe.error}
-                    </Text>
-                  ) : null}
-                </View>
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel={`移除资源 ${res.name}`}
-                  disabled={busy}
-                  onPress={() => setDeleteId(res.id)}
-                  style={{ padding: 4 }}
-                >
-                  <Icon name="Trash2" size={14} color={palette.textMuted} />
-                </Pressable>
-              </View>
-
-              {deleteId === res.id ? (
-                <View style={{ gap: 8, padding: 10, borderWidth: hairline(), borderColor: colors.statusDanger, borderRadius: 6 }}>
-                  <Text style={{ fontSize: 12, color: colors.foreground }}>确认移除「{res.name}」？活跃 {activeLeases.length} · 排队 {(snapshot?.leases ?? []).filter((lease) => lease.resourceId === res.id && lease.status === "queued").length}。活跃租约将先释放。</Text>
-                  <View style={{ flexDirection: "row", gap: 8 }}>
-                    <ActionBtn label="取消移除" disabled={busy} onPress={() => setDeleteId(null)} colors={colors} palette={palette} />
-                    <ActionBtn label="确认移除" variant="danger" disabled={busy} onPress={() => void handleDeleteResource(res)} colors={colors} palette={palette} />
-                  </View>
-                </View>
-              ) : null}
-
-              {!cap.probeHealthy ? (
-                <View style={{ gap: 6 }}>
-                  <Text style={{ fontSize: 12, color: colors.statusDanger }}>探针异常 · 容量未知</Text>
-                  <ActionBtn label="重试探针" variant="outline" disabled={busy} onPress={() => void handleRefresh()} colors={colors} palette={palette} />
-                </View>
-              ) : (
-                <View style={{ gap: 5 }}>
-                  <View style={{ flexDirection: "row", justifyContent: "space-between", flexWrap: "wrap", gap: 6 }}>
-                    <Text style={{ fontSize: 12, fontFamily: MONO_FONT, color: colors.foreground }}>
-                      可用 {cap.available} / {cap.total} {res.unit}
-                      {res.safetyMargin > 0 ? `（红线 ${res.safetyMargin}${res.unit}）` : ""}
-                    </Text>
-                    <Text style={{ fontSize: 11.5, fontFamily: MONO_FONT, color: colors.foregroundMuted }}>
-                      我方 {cap.managedUsed} · 外部 {cap.externalUsed} {res.unit}
-                    </Text>
-                  </View>
-                  <View
-                    style={{
-                      height: 8,
-                      borderRadius: 99,
-                      backgroundColor: palette.subtle,
-                      overflow: "hidden",
-                      flexDirection: "row",
-                    }}
-                  >
-                    <View style={{ width: `${managedPct}%`, backgroundColor: colors.statusSuccess }} />
-                    <View style={{ width: `${externalPct}%`, backgroundColor: colors.statusWarning }} />
-                  </View>
-                </View>
-
-              )}
-
-              {/* Active Leases */}
-              {activeLeases.length > 0 ? (
-                <View style={{ gap: 6 }}>
-                  <Text style={{ fontSize: 11, fontWeight: "600", color: colors.foregroundMuted }}>正在占用 ({activeLeases.length})</Text>
-                  {activeLeases.map((lease) => {
-                    const g = goalsById.get(lease.issueId);
-                    return (
-                      <View
-                        key={lease.id}
-                        style={{
-                          flexDirection: "row",
-                          alignItems: "center",
-                          justifyContent: "space-between",
-                          gap: 8,
-                          paddingHorizontal: 10,
-                          paddingVertical: 6,
-                          borderRadius: 7,
-                          backgroundColor: palette.subtle,
-                          flexWrap: "wrap",
-                        }}
-                      >
-                        <View style={{ flex: 1, minWidth: 160 }}>
-                          <Text style={{ fontSize: 12, fontWeight: "600", color: colors.foreground }}>
-                            {g?.identifier ?? lease.issueId} · {lease.title}
-                          </Text>
-                          <Text style={{ fontSize: 11, fontFamily: MONO_FONT, color: colors.foregroundMuted }}>
-                            {lease.amount}{res.unit} · {lease.ownerType} · {YIELD_LABELS[lease.yieldMode]}
-                            {lease.yieldHint?.costMin ? ` (~${lease.yieldHint.costMin}m)` : ""}
-                          </Text>
-                        </View>
-                        <View style={{ flexDirection: "row", gap: 6 }}>
-                          {lease.yieldMode === "pause" ? (
-                            <ActionBtn
-                              label="休眠让行"
-                              disabled={busy}
-                              variant="outline"
-                              onPress={() => void handleLeaseTransition(lease.id, "pause")}
-                              colors={colors}
-                              palette={palette}
-                            />
-                          ) : null}
-                          {lease.yieldMode === "spill" ? (
-                            <View style={{ gap: 4 }}>
-                              <ActionBtn
-                              label="转存慢盘"
-                              disabled={busy || !(lease.yieldHint?.target ?? res.spillTarget ?? "").trim()}
-                              variant="outline"
-                              onPress={() => void handleLeaseTransition(lease.id, "spill")}
-                              colors={colors}
-                              palette={palette}
-                            />
-                              {!(lease.yieldHint?.target ?? res.spillTarget ?? "").trim() ? <Text style={{ fontSize: 10, color: colors.statusWarning }}>未配置慢盘转存目标</Text> : null}
-                            </View>
-                          ) : null}
-                          <ActionBtn
-                            label="释放"
-                            disabled={busy}
-                            variant="outline"
-                            onPress={() => void handleLeaseTransition(lease.id, "release")}
-                            colors={colors}
-                            palette={palette}
-                          />
-                        </View>
-                      </View>
-                    );
-                  })}
-                </View>
-              ) : null}
-
-              {/* Suspended / Spilled Leases */}
-              {pausedLeases.length > 0 ? (
-                <View style={{ gap: 6 }}>
-                  <Text style={{ fontSize: 11, fontWeight: "600", color: colors.foregroundMuted }}>已避让 / 转存 ({pausedLeases.length})</Text>
-                  {pausedLeases.map((lease) => (
-                    <View
-                      key={lease.id}
-                      style={{
-                        flexDirection: "row",
-                        alignItems: "center",
-                        justifyContent: "space-between",
-                        paddingHorizontal: 10,
-                        paddingVertical: 6,
-                        borderRadius: 7,
-                        backgroundColor: palette.subtle,
-                      }}
-                    >
-                      <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>
-                        {lease.issueId} · {lease.title} ({lease.status === "spilled" ? "已转存慢盘" : "已休眠"})
-                      </Text>
-                      <ActionBtn
-                        label={lease.status === "spilled" ? "迁回" : "恢复"}
-                        disabled={busy}
-                        variant="outline"
-                        onPress={() => void handleLeaseTransition(lease.id, lease.status === "spilled" ? "restore" : "resume")}
-                        colors={colors}
-                        palette={palette}
-                      />
-                    </View>
-                  ))}
-                </View>
-              ) : null}
-
-              {/* Queued Leases */}
-              {queuedEntries.length > 0 ? (
-                <View style={{ gap: 6 }}>
-                  <Text style={{ fontSize: 11, fontWeight: "600", color: colors.statusWarning }}>
-                    优先级排队中 ({queuedEntries.length})
-                  </Text>
-                  {queuedEntries.map((entry) => {
-                    const lease = snapshot?.leases.find((l) => l.id === entry.leaseId);
-                    const g = goalsById.get(entry.issueId);
-                    return (
-                      <View
-                        key={entry.leaseId}
-                        style={{
-                          flexDirection: "row",
-                          alignItems: "center",
-                          justifyContent: "space-between",
-                          paddingHorizontal: 10,
-                          paddingVertical: 6,
-                          borderRadius: 7,
-                          backgroundColor: palette.subtle,
-                          gap: 8,
-                        }}
-                      >
-                        <View style={{ flex: 1 }}>
-                          <Text style={{ fontSize: 12, fontWeight: "600", color: colors.foreground }}>
-                            #{entry.position} {g?.identifier ?? entry.issueId} · {lease?.title ?? entry.leaseId}
-                          </Text>
-                          <Text style={{ fontSize: 11.5, color: colors.foregroundMuted }}>{entry.reason}</Text>
-                        </View>
-                        {lease ? (
-                          <ActionBtn
-                            label="取消排队"
-                            disabled={busy}
-                            variant="outline"
-                            onPress={() => void handleLeaseTransition(lease.id, "release")}
-                            colors={colors}
-                            palette={palette}
-                          />
-                        ) : null}
-                      </View>
-                    );
-                  })}
-                </View>
-              ) : null}
-            </View>
-          );
-        })}
-      </View>
-
-      {/* Speculative Branch Exploration Section (M3) */}
-      <View style={{ gap: 10, marginTop: 4 }}>
-        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
-          <View style={{ flexShrink: 1, minWidth: 0 }}>
-            <Text style={{ fontSize: 14, fontWeight: "700", color: colors.foreground }}>
-              分支探索（Speculative Exploration）
-            </Text>
-            <Text style={{ fontSize: 11.5, color: colors.foregroundMuted }}>
-              登记只读探索假设与预算；资源可让路正式任务，不会自动创建 worktree 或执行探索
-            </Text>
-          </View>
-          <ActionBtn
-            label={showSpecForm ? "收起" : "+ 发起分支探索"}
-            variant="outline"
-            onPress={() => setShowSpecForm((v) => !v)}
-            colors={colors}
-            palette={palette}
-          />
-        </View>
-
-        {showSpecForm ? (
-          <View
-            style={{
-              padding: 12,
-              borderRadius: 10,
-              backgroundColor: palette.surface,
-              borderWidth: hairline(),
-              borderColor: palette.borderStrong,
-              gap: 8,
-            }}
-          >
-            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
-              <View style={{ width: "100%", minWidth: 0, gap: 6 }}>
-                <Text style={{ fontSize: 11, color: colors.foregroundMuted }}>关联 Issue</Text>
-                {localGoals.length === 0 ? <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>当前主机暂无可关联的 Issue</Text> : null}
-                {localGoals.map(({ goal }, index) => (
-                  <Pressable key={goal.id} accessibilityRole="button" accessibilityLabel={`关联 Issue ${goal.identifier ?? ""} · ${goal.title}`}
-                    accessibilityState={{ selected: specIssueId ? goal.id === specIssueId : index === 0 }}
-                    onPress={() => setSpecIssueId(goal.id)}
-                    style={{ padding: 8, borderRadius: 6, borderWidth: hairline(), borderColor: palette.border, backgroundColor: (specIssueId ? goal.id === specIssueId : index === 0) ? palette.accentSoft : palette.surface }}>
-                    <Text numberOfLines={2} style={{ fontSize: 12, color: colors.foreground }}>{goal.identifier ?? "Issue"} · {goal.title}</Text>
-                  </Pressable>
-                ))}
-              </View>
-              <View style={{ flex: 2, minWidth: 180, gap: 4 }}>
-                <Text style={{ fontSize: 11, color: colors.foregroundMuted }}>探索标题</Text>
-                <TextInput
-                  accessibilityLabel="探索标题"
-                value={specTitle}
-                  onChangeText={setSpecTitle}
-                  placeholder="例如：验证方案 A 离线指标"
-                  placeholderTextColor={palette.textMuted}
-                  style={{
-                    borderWidth: hairline(),
-                    borderColor: palette.borderStrong,
-                    borderRadius: 6,
-                    paddingHorizontal: 9,
-                    paddingVertical: 5,
-                    color: colors.foreground,
-                    fontSize: 12,
-                  }}
-                />
-              </View>
-              <View style={{ width: 90, gap: 4 }}>
-                <Text style={{ fontSize: 11, color: colors.foregroundMuted }}>预算上限(分)</Text>
-                <TextInput
-                  accessibilityLabel="探索预算上限（分钟）"
-                value={specMaxMin}
-                  onChangeText={setSpecMaxMin}
-                  keyboardType="numeric"
-                  style={{
-                    borderWidth: hairline(),
-                    borderColor: palette.borderStrong,
-                    borderRadius: 6,
-                    paddingHorizontal: 9,
-                    paddingVertical: 5,
-                    color: colors.foreground,
-                    fontFamily: MONO_FONT,
-                    fontSize: 12,
-                  }}
-                />
-              </View>
-            </View>
-            <View style={{ gap: 4 }}>
-              <Text style={{ fontSize: 11, color: colors.foregroundMuted }}>假设 / 预测方向</Text>
-              <TextInput
-                accessibilityLabel="探索假设"
-                value={specHypothesis}
-                onChangeText={setSpecHypothesis}
-                placeholder="例如：假设人类更倾向采用方案 A（低显存开销）"
-                placeholderTextColor={palette.textMuted}
-                style={{
-                  borderWidth: hairline(),
-                  borderColor: palette.borderStrong,
-                  borderRadius: 6,
-                  paddingHorizontal: 9,
-                  paddingVertical: 5,
-                  color: colors.foreground,
-                  fontSize: 12,
-                }}
-              />
-            </View>
-            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6, alignItems: "center" }}>
-              <Text style={{ fontSize: 11, color: colors.foregroundMuted }}>占用闲置资源（可选）：</Text>
-              <Pressable
-                onPress={() => setSpecResourceId("")}
-                style={{
-                  paddingHorizontal: 8,
-                  paddingVertical: 3,
-                  borderRadius: 6,
-                  backgroundColor: specResourceId === "" ? palette.accentSoft : palette.subtle,
-                }}
-              >
-                <Text style={{ fontSize: 11, color: specResourceId === "" ? colors.accent : colors.foreground }}>无</Text>
-              </Pressable>
-              {(snapshot?.resources ?? []).map((r) => (
-                <Pressable
-                  key={r.id}
-                  onPress={() => setSpecResourceId(r.id)}
-                  style={{
-                    paddingHorizontal: 8,
-                    paddingVertical: 3,
-                    borderRadius: 6,
-                    backgroundColor: specResourceId === r.id ? palette.accentSoft : palette.subtle,
-                  }}
-                >
-                  <Text style={{ fontSize: 11, color: specResourceId === r.id ? colors.accent : colors.foreground }}>
-                    {r.name}
-                  </Text>
-                </Pressable>
-              ))}
-            </View>
-            <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 8 }}>
-              <ActionBtn label="取消" variant="outline" onPress={() => setShowSpecForm(false)} colors={colors} palette={palette} />
-              <ActionBtn label="登记只读探索" variant="primary" disabled={busy} onPress={() => void handleStartSpeculative()} colors={colors} palette={palette} />
-            </View>
+      <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: 14, gap: 12 }}>
+        {error ? (
+          <View style={{ padding: 10, borderRadius: 8, backgroundColor: palette.surface, borderWidth: hairline(), borderColor: colors.statusDanger }}>
+            <Text style={{ fontSize: 12, color: colors.statusDanger }}>资源同步提示：{error}</Text>
           </View>
         ) : null}
 
-        {(snapshot?.speculativeBranches ?? []).length === 0 ? (
-          <View
-            style={{
-              padding: 12,
-              borderRadius: 10,
-              backgroundColor: palette.surface,
-              borderWidth: hairline(),
-              borderColor: palette.border,
-            }}
-          >
-            <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>
-              暂无分支探索记录。当 Issue 等待人类决策时，Agent 可通过 issue_speculative_start 发起只读探索。
-            </Text>
-          </View>
-        ) : (
-          (snapshot?.speculativeBranches ?? []).map((br) => {
-            const g = goalsById.get(br.issueId);
-            const statusText = {
-              running: "已登记 / 预算计时中",
-              paused: "已让路暂停",
-              ready: "待拍板",
-              adopted: "已采纳",
-              discarded: "已丢弃",
-            }[br.status];
-            return (
-              <View
-                key={br.id}
-                style={{
-                  padding: 12,
-                  borderRadius: 10,
-                  backgroundColor: palette.surface,
-                  borderWidth: hairline(),
-                  borderColor: br.status === "ready" ? colors.accent : palette.border,
-                  gap: 6,
-                }}
-              >
-                <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                  <Text style={{ fontSize: 13, fontWeight: "700", color: colors.foreground }}>
-                    {g?.identifier ?? br.issueId} · {br.title}
-                  </Text>
-                  <Text style={{ fontSize: 11, fontFamily: MONO_FONT, color: colors.accent }}>
-                    [{statusText}] · {br.branchName} · 上限 {br.budgetCap.maxDurationMin}m · 只读探索预算
-                  </Text>
-                </View>
-                <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>假设：{br.hypothesis}</Text>
-                {br.evidenceSummary ? (
-                  <Text style={{ fontSize: 12, color: colors.foreground }}>实测结论：{br.evidenceSummary}</Text>
-                ) : null}
-                {br.status === "running" || br.status === "paused" || br.status === "ready" ? (
-                  <View style={{ flexDirection: "row", gap: 8, marginTop: 2 }}>
-                    <ActionBtn
-                      label="采纳分支"
-                      variant="primary"
-                      disabled={busy}
-                      onPress={() => void handleBranchDecision(br.id, "adopted")}
-                      colors={colors}
-                      palette={palette}
-                    />
-                    <ActionBtn
-                      label="丢弃并释放"
-                      variant="outline"
-                      disabled={busy}
-                      onPress={() => void handleBranchDecision(br.id, "discarded")}
-                      colors={colors}
-                      palette={palette}
-                    />
-                  </View>
-                ) : null}
-              </View>
-            );
-          })
-        )}
-      </View>
-
-      {/* Historical Utilization Section */}
-      <View style={{ gap: 10, marginTop: 4 }}>
-        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
-          <Text style={{ fontSize: 14, fontWeight: "700", color: colors.foreground }}>历史资源利用率回顾</Text>
-          <View style={{ flexDirection: "row", gap: 6 }}>
-            {(["24h", "7d"] as const).map((r) => (
-              <Pressable
-                key={r}
-                onPress={() => setHistoryRange(r)}
-                style={{
-                  paddingHorizontal: 10,
-                  paddingVertical: 4,
-                  borderRadius: 999,
-                  backgroundColor: historyRange === r ? palette.accentSoft : palette.surface,
-                  borderWidth: hairline(),
-                  borderColor: historyRange === r ? colors.accent : palette.border,
-                }}
-              >
-                <Text style={{ fontSize: 11.5, fontWeight: "600", color: historyRange === r ? colors.accent : colors.foregroundMuted }}>
-                  {r === "24h" ? "过去 24 小时" : "过去 7 天"}
-                </Text>
-              </Pressable>
-            ))}
-          </View>
-        </View>
-
-        {(snapshot?.resources ?? []).map((res) => {
-          const buckets = buildResourceHistoryBuckets(res.id, snapshot?.samples ?? [], historyRange);
-          return (
-            <View
-              key={`hist-${res.id}`}
-              style={{
-                padding: 14,
-                borderRadius: 10,
-                backgroundColor: palette.surface,
-                borderWidth: hairline(),
-                borderColor: palette.border,
-                gap: 10,
-              }}
-            >
-              <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
-                <Text style={{ fontSize: 13, fontWeight: "600", color: colors.foreground }}>{res.name}</Text>
-                <Text style={{ fontSize: 11, color: palette.textMuted }}>
-                  绿：我方占用 · 黄：外部占用 · 灰：空闲
-                </Text>
-              </View>
-              <View style={{ flexDirection: "row", alignItems: "flex-end", gap: 8, height: 96 }}>
-                {buckets.map((b) => (
-                  <View key={b.tsStart} style={{ flex: 1, alignItems: "center", gap: 4, height: "100%", justifyContent: "flex-end" }}>
-                    <View
-                      style={{
-                        width: "100%",
-                        maxWidth: 32,
-                        height: 72,
-                        borderRadius: 5,
-                        backgroundColor: palette.subtle,
-                        overflow: "hidden",
-                        flexDirection: "column-reverse",
-                        borderWidth: hairline(),
-                        borderColor: palette.border,
-                      }}
-                    >
-                      <View style={{ height: `${b.managedPct}%`, backgroundColor: colors.statusSuccess }} />
-                      <View style={{ height: `${b.externalPct}%`, backgroundColor: colors.statusWarning }} />
-                    </View>
-                    <Text style={{ fontSize: 10, fontFamily: MONO_FONT, color: palette.textMuted }}>{b.label}</Text>
-                  </View>
-                ))}
-              </View>
-            </View>
-          );
-        })}
-
-        {/* Per-Issue Ledger */}
-        {issueLedger.length > 0 ? (
+        {/* Agent Session Registration Guide (replaces manual UI form) */}
+        {showAgentGuide ? (
           <View
             style={{
               padding: 14,
               borderRadius: 10,
               backgroundColor: palette.surface,
               borderWidth: hairline(),
-              borderColor: palette.border,
-              gap: 8,
+              borderColor: colors.accent,
+              gap: 10,
             }}
           >
-            <Text style={{ fontSize: 13, fontWeight: "600", color: colors.foreground }}>按 Issue 汇总的资源租约账本</Text>
-            {issueLedger.map((row) => {
-              const g = goalsById.get(row.issueId);
-              return (
-                <View
-                  key={row.issueId}
-                  style={{
-                    flexDirection: "row",
-                    justifyContent: "space-between",
-                    paddingVertical: 5,
-                    borderBottomWidth: hairline(),
-                    borderBottomColor: palette.border,
-                  }}
-                >
-                  <Text style={{ fontSize: 12, color: colors.foreground }}>
-                    {g?.identifier ?? row.issueId} {g?.title ? `· ${g.title}` : ""}
-                  </Text>
-                  <Text style={{ fontSize: 11.5, fontFamily: MONO_FONT, color: colors.foregroundMuted }}>
-                    活跃 {row.active} · 排队 {row.queued} · 累计 {row.total} 次
-                  </Text>
-                </View>
-              );
-            })}
+            <Text style={{ fontSize: 13.5, fontWeight: "700", color: colors.foreground }}>
+              在 Paseo 会话中通过 Agent 注册资源
+            </Text>
+            <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>
+              资源参数较多且配置频率低，建议直接在任意 Paseo 会话里让 Agent 自动探测机器硬件或编写额度轮询脚本，并调用 MCP 工具{" "}
+              <Text style={{ fontFamily: MONO_FONT, color: colors.accent }}>issue_resource_save</Text> 完成注册（自动分配 R-1、R-2… 编号）。
+            </Text>
+            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+              <ActionBtn
+                label="复制：注册 Paseo Host 机器"
+                size="xs"
+                variant="primary"
+                onPress={() => handleCopyPrompt(REGISTER_HOST_PROMPT, "注册 Paseo Host")}
+                colors={colors}
+                palette={palette}
+              />
+              <ActionBtn
+                label="复制：注册 API 额度（自定义轮询）"
+                size="xs"
+                variant="outline"
+                onPress={() => handleCopyPrompt(REGISTER_QUOTA_PROMPT, "注册 API 额度")}
+                colors={colors}
+                palette={palette}
+              />
+            </View>
           </View>
         ) : null}
-      </View>
-    </ScrollView>
+
+        {/* TAB 1: ALERTS */}
+        {activeTab === "alerts" ? (
+          <View style={{ gap: 10 }}>
+            {alertCount === 0 ? (
+              <View
+                style={{
+                  padding: 20,
+                  borderRadius: 10,
+                  backgroundColor: palette.surface,
+                  borderWidth: hairline(),
+                  borderColor: palette.border,
+                  alignItems: "center",
+                  gap: 8,
+                }}
+              >
+                <Text style={{ fontSize: 13.5, fontWeight: "600", color: colors.foreground }}>
+                  当前无资源预警或待处理提案
+                </Text>
+                <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>
+                  磁盘水位、算力队列与探针状态均正常
+                </Text>
+                <ActionBtn
+                  label="查看资源列表"
+                  size="xs"
+                  variant="outline"
+                  onPress={() => setActiveTab("list")}
+                  colors={colors}
+                  palette={palette}
+                />
+              </View>
+            ) : (
+              <>
+                {openProposals.map((prop) => {
+                  const borderColor =
+                    prop.severity === "critical"
+                      ? colors.statusDanger
+                      : prop.severity === "warning"
+                        ? colors.statusWarning
+                        : colors.accent;
+                  return (
+                    <View
+                      key={prop.id}
+                      style={{
+                        padding: 12,
+                        borderRadius: 10,
+                        backgroundColor: palette.surface,
+                        borderWidth: hairline(),
+                        borderColor,
+                        gap: 6,
+                      }}
+                    >
+                      <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                        <Text style={{ fontSize: 13, fontWeight: "700", color: colors.foreground, flex: 1 }}>
+                          {prop.title}
+                        </Text>
+                        {prop.resourceId ? (
+                          <ActionBtn
+                            label="查看详情 →"
+                            size="xs"
+                            variant="outline"
+                            onPress={() => setSelectedResourceId(prop.resourceId)}
+                            colors={colors}
+                            palette={palette}
+                          />
+                        ) : null}
+                      </View>
+                      <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>{prop.summary}</Text>
+                      <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6, marginTop: 2 }}>
+                        {prop.options.map((opt, idx) => (
+                          <ActionBtn
+                            key={opt.id}
+                            label={opt.label}
+                            size="xs"
+                            variant={idx === 0 && opt.action !== "dismiss" ? "primary" : "outline"}
+                            disabled={busy}
+                            onPress={() => void handleProposalOption(prop.id, opt.id, opt.label)}
+                            colors={colors}
+                            palette={palette}
+                          />
+                        ))}
+                      </View>
+                    </View>
+                  );
+                })}
+
+                {probeErrorResources.map((res) => (
+                  <Pressable
+                    key={`probe-err-${res.id}`}
+                    accessibilityRole="button"
+                    onPress={() => setSelectedResourceId(res.id)}
+                    style={{
+                      padding: 12,
+                      borderRadius: 10,
+                      backgroundColor: palette.surface,
+                      borderWidth: hairline(),
+                      borderColor: colors.statusDanger,
+                      gap: 4,
+                    }}
+                  >
+                    <Text style={{ fontSize: 13, fontWeight: "700", color: colors.statusDanger }}>
+                      {res.identifier || res.id} · {res.name} 探针异常
+                    </Text>
+                    <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>
+                      {snapshot?.probes[res.id]?.error ?? "无法读取实时水位，已暂停新租约准入"}
+                    </Text>
+                  </Pressable>
+                ))}
+              </>
+            )}
+
+            {/* Ready / Running Speculative Branches */}
+            {(snapshot?.speculativeBranches ?? []).length > 0 ? (
+              <View style={{ gap: 8, marginTop: 6 }}>
+                <Text style={{ fontSize: 12.5, fontWeight: "700", color: colors.foregroundMuted }}>
+                  分支探索状态 ({snapshot?.speculativeBranches.length})
+                </Text>
+                {(snapshot?.speculativeBranches ?? []).map((br) => (
+                  <View
+                    key={br.id}
+                    style={{
+                      padding: 11,
+                      borderRadius: 10,
+                      backgroundColor: palette.surface,
+                      borderWidth: hairline(),
+                      borderColor: br.status === "ready" ? colors.accent : palette.border,
+                      gap: 5,
+                    }}
+                  >
+                    <View style={{ flexDirection: "row", justifyContent: "space-between", flexWrap: "wrap", gap: 6 }}>
+                      <Text style={{ fontSize: 12.5, fontWeight: "700", color: colors.foreground }}>
+                        {goalsById.get(br.issueId)?.identifier ?? br.issueId} · {br.title}
+                      </Text>
+                      <Text style={{ fontSize: 11, fontFamily: MONO_FONT, color: colors.accent }}>
+                        [{br.status}] · {br.branchName} · 上限 {br.budgetCap.maxDurationMin}m
+                      </Text>
+                    </View>
+                    {br.evidenceSummary ? (
+                      <Text style={{ fontSize: 12, color: colors.foreground }}>{br.evidenceSummary}</Text>
+                    ) : null}
+                    {br.status === "running" || br.status === "paused" || br.status === "ready" ? (
+                      <View style={{ flexDirection: "row", gap: 6, marginTop: 2 }}>
+                        <ActionBtn
+                          label="采纳分支"
+                          size="xs"
+                          variant="primary"
+                          disabled={busy}
+                          onPress={() => void handleBranchDecision(br.id, "adopted")}
+                          colors={colors}
+                          palette={palette}
+                        />
+                        <ActionBtn
+                          label="丢弃"
+                          size="xs"
+                          variant="outline"
+                          disabled={busy}
+                          onPress={() => void handleBranchDecision(br.id, "discarded")}
+                          colors={colors}
+                          palette={palette}
+                        />
+                      </View>
+                    ) : null}
+                  </View>
+                ))}
+              </View>
+            ) : null}
+          </View>
+        ) : (
+          /* TAB 2: RESOURCES LIST (R-1, R-2, ... compact rows) */
+          <View
+            style={{
+              borderRadius: 10,
+              backgroundColor: palette.surface,
+              borderWidth: hairline(),
+              borderColor: palette.border,
+              overflow: "hidden",
+            }}
+          >
+            {(snapshot?.resources ?? []).length === 0 ? (
+              <View style={{ padding: 20, alignItems: "center", gap: 8 }}>
+                <Text style={{ fontSize: 13, color: colors.foregroundMuted }}>尚未注册任何资源</Text>
+                <ActionBtn
+                  label="通过 Paseo 会话注册资源"
+                  size="xs"
+                  variant="primary"
+                  onPress={() => setShowAgentGuide(true)}
+                  colors={colors}
+                  palette={palette}
+                />
+              </View>
+            ) : (
+              (snapshot?.resources ?? []).map((res, idx) => {
+                const probe = snapshot?.probes[res.id];
+                const cap = computeResourceCapacityView(res, probe, snapshot?.leases ?? []);
+                const usagePct = computeUsagePercent(res, cap, probe);
+                const activeCount = (snapshot?.leases ?? []).filter(
+                  (l) => l.resourceId === res.id && l.status === "active",
+                ).length;
+                const qCount = (snapshot?.queueOrder[res.id] ?? []).length;
+                const tone = resolvePillTone(res, cap.available, cap.total, qCount, cap.probeHealthy, colors);
+                const resetLabel = formatQuotaResetLabel(probe?.resetAt ?? res.resetAt);
+
+                const inUse =
+                  activeCount > 0 ||
+                  cap.externalUsed > 0 ||
+                  (res.kind === "human" && Number(probe?.meta?.openInboxCount ?? "0") > 0);
+                const statusBadge = !cap.probeHealthy
+                  ? { text: "探针异常", color: colors.statusDanger }
+                  : tone.warn
+                    ? { text: qCount > 0 ? `排队 ${qCount}` : "预警", color: tone.color }
+                    : inUse
+                      ? { text: "使用中", color: colors.statusSuccess }
+                      : { text: "空闲", color: colors.foregroundMuted };
+
+                return (
+                  <Pressable
+                    key={res.id}
+                    accessibilityRole="button"
+                    accessibilityLabel={`打开资源 ${res.identifier || res.id} ${res.name}`}
+                    onPress={() => setSelectedResourceId(res.id)}
+                    style={({ pressed }) => ({
+                      flexDirection: "row",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 10,
+                      paddingHorizontal: 14,
+                      paddingVertical: 11,
+                      borderTopWidth: idx === 0 ? 0 : hairline(),
+                      borderTopColor: palette.border,
+                      backgroundColor: pressed ? palette.hover : "transparent",
+                      flexWrap: "wrap",
+                    })}
+                  >
+                    {/* Left: R-N + Name + Kind + Status capsule */}
+                    <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flex: 1, minWidth: 180 }}>
+                      <View style={{ width: 7, height: 7, borderRadius: 4, backgroundColor: tone.color }} />
+                      <Text style={{ fontSize: 12, fontFamily: MONO_FONT, fontWeight: "700", color: colors.foregroundMuted, minWidth: 32 }}>
+                        {res.identifier || `R-${idx + 1}`}
+                      </Text>
+                      <Text numberOfLines={1} style={{ fontSize: 13.5, fontWeight: "600", color: colors.foreground, flexShrink: 1 }}>
+                        {res.name}
+                      </Text>
+                      <View
+                        style={{
+                          paddingHorizontal: 6,
+                          paddingVertical: 1,
+                          borderRadius: 4,
+                          backgroundColor: palette.subtle,
+                          borderWidth: hairline(),
+                          borderColor: palette.border,
+                        }}
+                      >
+                        <Text style={{ fontSize: 10.5, color: colors.foregroundMuted }}>{KIND_LABELS[res.kind]}</Text>
+                      </View>
+                      <View
+                        style={{
+                          paddingHorizontal: 7,
+                          paddingVertical: 2,
+                          borderRadius: 999,
+                          backgroundColor: palette.subtle,
+                          borderWidth: hairline(),
+                          borderColor: statusBadge.color,
+                        }}
+                      >
+                        <Text style={{ fontSize: 10.5, fontWeight: "600", color: statusBadge.color }}>
+                          {statusBadge.text}
+                        </Text>
+                      </View>
+                    </View>
+
+                    {/* Right: Usage bar + ratio/quota + optional reset time + chevron */}
+                    <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
+                      {cap.probeHealthy ? (
+                        <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                          <View
+                            style={{
+                              width: 64,
+                              height: 6,
+                              borderRadius: 99,
+                              backgroundColor: palette.subtle,
+                              overflow: "hidden",
+                            }}
+                          >
+                            <View style={{ width: `${usagePct}%`, height: "100%", backgroundColor: tone.color }} />
+                          </View>
+                          <Text style={{ fontSize: 12, fontFamily: MONO_FONT, color: colors.foreground, minWidth: 96, textAlign: "right" }}>
+                            {res.kind === "human"
+                              ? `待处理 ${probe?.meta?.openInboxCount ?? "0"}`
+                              : `${usagePct}% · ${cap.available}/${cap.total}${res.unit}`}
+                          </Text>
+                        </View>
+                      ) : (
+                        <Text style={{ fontSize: 11.5, fontFamily: MONO_FONT, color: colors.statusDanger }}>
+                          容量未知
+                        </Text>
+                      )}
+                      {resetLabel ? (
+                        <Text style={{ fontSize: 11, fontFamily: MONO_FONT, color: colors.accent }}>
+                          {resetLabel}
+                        </Text>
+                      ) : null}
+                      <Icon name="ChevronRight" size={14} color={palette.textMuted} />
+                    </View>
+                  </Pressable>
+                );
+              })
+            )}
+          </View>
+        )}
+      </ScrollView>
+    </View>
   );
 }

@@ -7,10 +7,18 @@ import { getIssuePriority } from "./priority.ts";
 // 1. Resource Registry, Probe SPI & Lease Data Model (M1 + M2)
 // ============================================================================
 
-export const resourceKindSchema = z.enum(["capacity", "quota", "stock", "human"]);
+export const resourceKindSchema = z.enum([
+  "paseo_host",
+  "api_quota",
+  "capacity",
+  "quota",
+  "stock",
+  "human",
+]);
 export type ResourceKind = z.infer<typeof resourceKindSchema>;
 
 export const resourceProbeTypeSchema = z.enum([
+  "builtin:paseo-host",
   "builtin:disk",
   "builtin:local-gpu",
   "builtin:manual",
@@ -39,6 +47,7 @@ export type LeaseDriverConfig = z.infer<typeof leaseDriverConfigSchema>;
 
 export const resourceDefinitionSchema = z.object({
   id: z.string().trim().min(1).max(80),
+  identifier: z.string().trim().max(32).default(""),
   name: z.string().trim().min(1).max(120),
   scope: z.string().trim().min(1).max(120).default("global"),
   kind: resourceKindSchema,
@@ -46,6 +55,9 @@ export const resourceDefinitionSchema = z.object({
   capacity: z.number().finite().min(0),
   safetyMargin: z.number().finite().min(0).default(0),
   spillTarget: z.string().trim().max(1024).nullable().default(null),
+  hostId: z.string().trim().max(120).nullable().optional(),
+  agentProviders: z.array(z.string().trim().min(1).max(64)).default([]),
+  resetAt: z.string().nullable().optional(),
   probe: resourceProbeConfigSchema.default({ type: "builtin:manual", timeoutMs: 8_000 }),
   driver: leaseDriverConfigSchema.optional(),
   enabled: z.boolean().default(true),
@@ -56,6 +68,7 @@ export type ResourceDefinition = z.infer<typeof resourceDefinitionSchema>;
 
 export const resourceInputSchema = z.object({
   id: z.string().trim().min(1).max(80).optional(),
+  identifier: z.string().trim().max(32).optional(),
   name: z.string().trim().min(1).max(120),
   scope: z.string().trim().min(1).max(120).default("global"),
   kind: resourceKindSchema,
@@ -63,11 +76,27 @@ export const resourceInputSchema = z.object({
   capacity: z.number().finite().min(0),
   safetyMargin: z.number().finite().min(0).default(0),
   spillTarget: z.string().trim().max(1024).nullable().optional(),
+  hostId: z.string().trim().max(120).nullable().optional(),
+  agentProviders: z.array(z.string().trim().min(1).max(64)).optional(),
+  resetAt: z.string().nullable().optional(),
   probe: resourceProbeConfigSchema.partial().optional(),
   driver: leaseDriverConfigSchema.optional(),
   enabled: z.boolean().optional(),
 });
 export type ResourceInput = z.input<typeof resourceInputSchema>;
+
+export const hostMetricsSchema = z.object({
+  cpuCores: z.number().int().min(1),
+  cpuLoadPct: z.number().finite().min(0).max(100),
+  memTotalGb: z.number().finite().min(0),
+  memFreeGb: z.number().finite().min(0),
+  diskTotalGb: z.number().finite().min(0),
+  diskFreeGb: z.number().finite().min(0),
+  gpuTotal: z.number().int().min(0).optional(),
+  gpuAvailable: z.number().int().min(0).optional(),
+  agentProviders: z.array(z.string()).optional(),
+});
+export type HostMetrics = z.infer<typeof hostMetricsSchema>;
 
 /**
  * Standard SPI output for any ResourceProbe (built-in or user command).
@@ -80,6 +109,7 @@ export const resourceProbeSnapshotSchema = z.object({
   resetAt: z.string().nullable().optional(),
   sampledAt: z.string(),
   error: z.string().nullable().optional(),
+  hostMetrics: hostMetricsSchema.optional(),
   meta: z.record(z.string(), z.string()).optional(),
 });
 export type ResourceProbeSnapshot = z.infer<typeof resourceProbeSnapshotSchema>;
@@ -249,6 +279,35 @@ export const queuedLeaseEntrySchema = z.object({
 });
 export type QueuedLeaseEntry = z.infer<typeof queuedLeaseEntrySchema>;
 
+export const resourceActivityKindSchema = z.enum([
+  "resource_saved",
+  "lease_requested",
+  "lease_activated",
+  "lease_paused",
+  "lease_resumed",
+  "lease_spilled",
+  "lease_restored",
+  "lease_released",
+  "proposal_resolved",
+  "probe_error",
+  "probe_recovered",
+]);
+export type ResourceActivityKind = z.infer<typeof resourceActivityKindSchema>;
+
+export const resourceActivityEntrySchema = z.object({
+  id: z.string().trim().min(1).max(80),
+  resourceId: z.string().trim().min(1).max(80),
+  at: z.string(),
+  kind: resourceActivityKindSchema,
+  issueId: z.string().nullable().default(null),
+  leaseId: z.string().nullable().default(null),
+  ownerType: leaseOwnerTypeSchema.nullable().default(null),
+  ownerId: z.string().nullable().default(null),
+  summary: z.string().max(500),
+  actorLabel: z.string().max(120).default("系统"),
+});
+export type ResourceActivityEntry = z.infer<typeof resourceActivityEntrySchema>;
+
 export const resourceSnapshotSchema = z.object({
   resources: z.array(resourceDefinitionSchema),
   probes: z.record(z.string(), resourceProbeSnapshotSchema),
@@ -257,9 +316,31 @@ export const resourceSnapshotSchema = z.object({
   samples: z.array(resourceSampleSchema),
   proposals: z.array(resourceProposalSchema).default([]),
   speculativeBranches: z.array(speculativeBranchSchema).default([]),
+  activities: z.array(resourceActivityEntrySchema).default([]),
   updatedAt: z.string(),
 });
 export type ResourceSnapshot = z.infer<typeof resourceSnapshotSchema>;
+
+export function parseResourceNumber(identifier: string | undefined | null): number {
+  if (!identifier) return 0;
+  const match = /^R-(\d+)$/i.exec(identifier.trim());
+  return match ? Number(match[1]) : 0;
+}
+
+export function formatQuotaResetLabel(resetAt: string | null | undefined, nowMs = Date.now()): string | null {
+  if (!resetAt) return null;
+  const ts = Date.parse(resetAt);
+  if (!Number.isFinite(ts)) return resetAt;
+  const diffMin = Math.round((ts - nowMs) / 60_000);
+  if (diffMin <= 0) return "即将重置";
+  if (diffMin < 60) return `${diffMin}m 后重置`;
+  const hours = Math.floor(diffMin / 60);
+  const mins = diffMin % 60;
+  if (hours < 24) return mins > 0 ? `${hours}h${mins}m 后重置` : `${hours}h 后重置`;
+  const days = Math.floor(hours / 24);
+  const remHours = hours % 24;
+  return remHours > 0 ? `${days}d${remHours}h 后重置` : `${days}d 后重置`;
+}
 
 // ============================================================================
 // 2. Pure Priority Queue, Inheritance & History Aggregation

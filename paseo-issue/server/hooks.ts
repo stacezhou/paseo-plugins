@@ -20,10 +20,12 @@ import { isAllowlistedGoalToolPermission } from "./allowlist.ts";
 import { extractParentSessionKey, type FleetBridge, type PaseoApi } from "./fleet.ts";
 import {
   computeResourceCapacityView,
+  formatQuotaResetLabel,
   leaseBudgetCapSchema,
   leaseOwnerTypeSchema,
   leaseYieldHintSchema,
   leaseYieldModeSchema,
+  resourceInputSchema,
   speculativeBranchStatusSchema,
 } from "../shared/resources.ts";
 import type { ResourceManagerEngine } from "./resource-engine.ts";
@@ -456,9 +458,42 @@ The tracker consumes reports while this session is idle. Task completion does no
                     const cap = computeResourceCapacityView(r, snap.probes[r.id], snap.leases);
                     const q = snap.queueOrder[r.id] ?? [];
                     const active = snap.leases.filter((l) => l.resourceId === r.id && l.status === "active");
-                    return `- ${r.id} (${r.name}, ${r.kind}): available ${cap.available}/${cap.total}${r.unit} (managed ${cap.managedUsed}, external ${cap.externalUsed}, safetyMargin ${r.safetyMargin}) | active=${active.length}, queued=${q.length}`;
+                    const resetLabel = formatQuotaResetLabel(snap.probes[r.id]?.resetAt ?? r.resetAt);
+                    const idPart = r.identifier ? `${r.identifier} (${r.id})` : r.id;
+                    return `- ${idPart} [${r.name}, ${r.kind}]: available ${cap.available}/${cap.total}${r.unit} (managed ${cap.managedUsed}, external ${cap.externalUsed}, safetyMargin ${r.safetyMargin})${resetLabel ? ` · ${resetLabel}` : ""} | active=${active.length}, queued=${q.length}`;
                   });
                   return { text: `Resources:\n${lines.join("\n")}` };
+                },
+              }),
+              defineAgentTool({
+                name: "issue_resource_save",
+                title: "Register or Update Resource",
+                description:
+                  "Register a new resource (auto-assigns monotonic R-1, R-2... identifier) or update an existing resource by id or R-N. Supports builtin kinds 'paseo_host' (auto-probes CPU/RAM/Disk/GPU + installed agentProviders), 'api_quota' (supports custom polling command returning JSON {total, available, resetAt}), 'capacity', 'stock', 'quota', and 'human'.",
+                input: resourceInputSchema,
+                async execute(input) {
+                  const mgr = await options.getResourceManager?.();
+                  if (!mgr) return { isError: true, text: "Resource manager not ready." };
+                  mgr.saveResource(input);
+                  const snap = await mgr.pollProbesAndSample(true);
+                  const saved = input.id
+                    ? snap.resources.find((r) => r.id === input.id || r.identifier.toLowerCase() === input.id!.trim().toLowerCase())
+                    : snap.resources[snap.resources.length - 1];
+                  return {
+                    text: `Saved resource ${saved?.identifier ?? ""} "${saved?.name ?? input.name}" (id: ${saved?.id ?? ""}, kind: ${saved?.kind ?? input.kind}, capacity: ${saved?.capacity ?? input.capacity}${saved?.unit ?? input.unit}).`,
+                  };
+                },
+              }),
+              defineAgentTool({
+                name: "issue_resource_delete",
+                title: "Delete Registered Resource",
+                description: "Delete a registered resource by id or short identifier (e.g. R-1), releasing any active leases first.",
+                input: z.object({ id: z.string().trim().min(1) }),
+                async execute(input) {
+                  const mgr = await options.getResourceManager?.();
+                  if (!mgr) return { isError: true, text: "Resource manager not ready." };
+                  await mgr.removeResource(input.id);
+                  return { text: `Deleted resource ${input.id}.` };
                 },
               }),
               defineAgentTool({

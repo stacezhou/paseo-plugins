@@ -1,7 +1,9 @@
 import { execFile } from "node:child_process";
+import { cpus, freemem, loadavg, totalmem } from "node:os";
 import { promisify } from "node:util";
 import { z } from "zod";
 import type {
+  HostMetrics,
   ResourceDefinition,
   ResourceLease,
   ResourceProbeSnapshot,
@@ -21,6 +23,7 @@ export interface ResourceProbeContext {
   managedUsed: number;
   openInboxCount: number;
   nowIso: string;
+  agentProviders?: string[];
 }
 
 /**
@@ -118,6 +121,94 @@ export function interpolateDriverTemplate(
     return shellEscape(val);
   });
 }
+
+export const builtinPaseoHostProbe: ResourceProbeProvider = {
+  async sample(resource, ctx) {
+    const targetPath = resource.probe.path?.trim() || "/";
+    const timeout = resource.probe.timeoutMs ?? 8_000;
+    const cpuCores = Math.max(1, cpus().length);
+    const load1 = loadavg()[0] ?? 0;
+    const cpuLoadPct = Math.min(100, Math.max(0, Math.round((load1 / cpuCores) * 100)));
+    const memTotalGb = round1(totalmem() / (1024 ** 3));
+    const memFreeGb = round1(freemem() / (1024 ** 3));
+
+    let diskTotalGb = 0;
+    let diskFreeGb = 0;
+    try {
+      const { stdout } = await execFileAsync("df", ["-k", targetPath], { timeout });
+      const parsed = parseDfKilobytesOutput(stdout);
+      if (parsed) {
+        diskTotalGb = parsed.totalGb;
+        diskFreeGb = parsed.availableGb;
+      }
+    } catch {
+      // Non-fatal if df fails on non-POSIX environments
+    }
+
+    let gpuTotal: number | undefined;
+    let gpuAvailable: number | undefined;
+    try {
+      const { stdout } = await execFileAsync(
+        "nvidia-smi",
+        ["--query-gpu=index,utilization.gpu,memory.used,memory.total", "--format=csv,noheader,nounits"],
+        { timeout: Math.min(timeout, 3_000) },
+      );
+      const gpu = parseNvidiaSmiOutput(stdout);
+      if (gpu) {
+        gpuTotal = gpu.total;
+        gpuAvailable = gpu.available;
+      }
+    } catch {
+      // Optional GPU: ignore ENOENT when host has no NVIDIA GPU
+    }
+
+    const providers = Array.from(
+      new Set([...(resource.agentProviders ?? []), ...(ctx.agentProviders ?? [])]),
+    );
+
+    const hostMetrics: HostMetrics = {
+      cpuCores,
+      cpuLoadPct,
+      memTotalGb,
+      memFreeGb,
+      diskTotalGb,
+      diskFreeGb,
+      ...(typeof gpuTotal === "number" ? { gpuTotal, gpuAvailable } : {}),
+      ...(providers.length > 0 ? { agentProviders: providers } : {}),
+    };
+
+    const memUsedPct = memTotalGb > 0 ? Math.round(((memTotalGb - memFreeGb) / memTotalGb) * 100) : 0;
+    const diskUsedPct = diskTotalGb > 0 ? Math.round(((diskTotalGb - diskFreeGb) / diskTotalGb) * 100) : 0;
+    const pressurePct = Math.min(100, Math.max(cpuLoadPct, memUsedPct, diskUsedPct));
+
+    // Align primary total/available with the resource's configured unit
+    let total = 100;
+    let available = Math.max(0, 100 - pressurePct);
+    if (resource.unit === "GB" && diskTotalGb > 0) {
+      total = diskTotalGb;
+      available = diskFreeGb;
+    } else if (resource.unit === "卡" && typeof gpuTotal === "number" && gpuTotal > 0) {
+      total = gpuTotal;
+      available = gpuAvailable ?? 0;
+    }
+
+    const externalUsed = Math.max(0, round1(total - available - ctx.managedUsed));
+    return {
+      total,
+      available,
+      externalUsed,
+      sampledAt: ctx.nowIso,
+      hostMetrics,
+      meta: {
+        path: targetPath,
+        cpu: `${cpuCores}C (${cpuLoadPct}%)`,
+        mem: `${round1(memTotalGb - memFreeGb)}/${memTotalGb}GB`,
+        disk: `${round1(diskTotalGb - diskFreeGb)}/${diskTotalGb}GB`,
+        ...(typeof gpuTotal === "number" ? { gpu: `${gpuTotal - (gpuAvailable ?? 0)}/${gpuTotal}` } : {}),
+      },
+    };
+  },
+};
 
 export const builtinDiskProbe: ResourceProbeProvider = {
   async sample(resource, ctx) {

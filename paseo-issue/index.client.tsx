@@ -120,7 +120,12 @@ function ResourcesStandaloneScreen(props: PluginScreenProps) {
   return (
     <ResourceHostProvider hostId={props.host.id}>
       <View style={{ flex: 1, backgroundColor: palette.canvas }}>
-        <ResourcesScreen goals={snapshot?.goals ?? []} colors={colors} palette={palette} />
+        <ResourcesScreen
+          goals={snapshot?.goals ?? []}
+          liveSessions={snapshot?.liveSessions ?? {}}
+          colors={colors}
+          palette={palette}
+        />
       </View>
     </ResourceHostProvider>
   );

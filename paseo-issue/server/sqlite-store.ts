@@ -13,11 +13,13 @@ import {
   type RemoteObservedComputation,
 } from "../shared/contracts.ts";
 import {
+  resourceActivityEntrySchema,
   resourceDefinitionSchema,
   resourceLeaseSchema,
   resourceProposalSchema,
   resourceSampleSchema,
   speculativeBranchSchema,
+  type ResourceActivityEntry,
   type ResourceDefinition,
   type ResourceLease,
   type ResourceProposal,
@@ -141,6 +143,14 @@ export class SqliteIssueStore implements GoalStore {
         updated_at TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_speculative_branches_issue ON speculative_branches (issue_id);
+
+      CREATE TABLE IF NOT EXISTS resource_activity (
+        id TEXT PRIMARY KEY,
+        resource_id TEXT NOT NULL,
+        at TEXT NOT NULL,
+        data TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_resource_activity_res_at ON resource_activity (resource_id, at);
     `);
   }
 
@@ -373,6 +383,7 @@ export class SqliteIssueStore implements GoalStore {
       this.db.prepare("DELETE FROM resources WHERE id = ?").run(id);
       this.db.prepare("DELETE FROM resource_leases WHERE resource_id = ?").run(id);
       this.db.prepare("DELETE FROM resource_samples WHERE resource_id = ?").run(id);
+      this.db.prepare("DELETE FROM resource_activity WHERE resource_id = ?").run(id);
       this.db.exec("COMMIT");
     } catch (err) {
       this.db.exec("ROLLBACK");
@@ -476,6 +487,28 @@ export class SqliteIssueStore implements GoalStore {
         "INSERT OR REPLACE INTO speculative_branches (id, issue_id, status, data, updated_at) VALUES (?, ?, ?, ?, ?)",
       )
       .run(branch.id, branch.issueId, branch.status, JSON.stringify(branch), branch.updatedAt);
+  }
+
+  appendResourceActivity(entry: ResourceActivityEntry): void {
+    this.db
+      .prepare("INSERT OR REPLACE INTO resource_activity (id, resource_id, at, data) VALUES (?, ?, ?, ?)")
+      .run(entry.id, entry.resourceId, entry.at, JSON.stringify(entry));
+  }
+
+  listResourceActivities(limit = 300): ResourceActivityEntry[] {
+    const rows = this.db
+      .prepare("SELECT data FROM resource_activity ORDER BY at DESC LIMIT ?")
+      .all(limit) as Array<{ data: string }>;
+    const out: ResourceActivityEntry[] = [];
+    for (const row of rows) {
+      try {
+        const parsed = resourceActivityEntrySchema.safeParse(JSON.parse(row.data));
+        if (parsed.success) out.push(parsed.data);
+      } catch {
+        // Ignore corrupt row
+      }
+    }
+    return out;
   }
 
   async close(): Promise<void> {

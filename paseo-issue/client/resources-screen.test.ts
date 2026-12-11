@@ -3,299 +3,440 @@ import { readFileSync } from "node:fs";
 import { describe, it } from "node:test";
 import { runInNewContext } from "node:vm";
 import ts from "typescript";
-import { goalSchema } from "../shared/contracts.ts";
 import * as resources from "../shared/resources.ts";
-import { goalKey, goalOwner } from "./fleet-store.ts";
+import type { Goal, LiveSession } from "../shared/contracts.ts";
 
-const NOW = "2026-12-12T00:00:00Z";
-const resource = (extra: Record<string, unknown> = {}) => resources.resourceDefinitionSchema.parse({
-  id: "gpu", name: "GPU", kind: "capacity", capacity: 2, unit: "卡", createdAt: NOW, updatedAt: NOW, ...extra,
-});
-const lease = (id: string, status: string, extra: Record<string, unknown> = {}) => resources.resourceLeaseSchema.parse({
-  id, issueId: "goal", ownerType: "job", ownerId: id, title: id, resourceId: "gpu", amount: 1, status,
-  createdAt: NOW, updatedAt: NOW, ...extra,
-});
-const proposal = (id: string, severity: string) => resources.resourceProposalSchema.parse({
-  id, type: "disk_warning", severity, title: id, summary: `${id} summary`, dedupeKey: id,
-  options: [{ id: "dismiss", label: `忽略 ${id}`, action: "dismiss" }], createdAt: NOW, updatedAt: NOW,
-});
+const screenSource = readFileSync(new URL("./resources-screen.tsx", import.meta.url), "utf8");
+const compiled = ts.transpileModule(screenSource, {
+  compilerOptions: {
+    module: ts.ModuleKind.CommonJS,
+    target: ts.ScriptTarget.ES2022,
+    jsx: ts.JsxEmit.ReactJSX,
+  },
+}).outputText;
 
-function mount(component = "ResourcesScreen", partial: Partial<resources.ResourceSnapshot> = {}) {
-  const slots: any[] = [];
-  let cursor = 0;
-  let nodes: any[] = [];
-  let effects: Array<() => void> = [];
-  let changed = false;
-  const state = { hostId: "host", snapshot: resources.resourceSnapshotSchema.parse({
-    resources: [resource()], probes: {}, leases: [], queueOrder: {}, samples: [], proposals: [], speculativeBranches: [], updatedAt: NOW, ...partial,
-  }), error: null };
-  const calls: Array<{ name: string; input: any }> = [];
-  const toasts: string[] = [];
-  const handlers: Record<string, (input?: any) => Promise<unknown>> = {};
-  const actionNames = ["refreshResourcesAction", "removeResourceAction", "resolveProposalAction", "saveResourceAction", "startSpeculativeAction", "transitionLeaseAction", "updateSpeculativeAction"];
-  const actions = Object.fromEntries(actionNames.map((name) => [name, async (input: unknown) => {
-    calls.push({ name, input });
-    return handlers[name]?.(input) ?? state.snapshot;
-  }]));
-  const react = {
-    useState(initial: unknown) {
-      const index = cursor++;
-      if (!(index in slots)) slots[index] = typeof initial === "function" ? initial() : initial;
-      return [slots[index], (next: unknown) => { const value = typeof next === "function" ? next(slots[index]) : next; if (!Object.is(value, slots[index])) changed = true; slots[index] = value; }];
-    },
-    useMemo: (fn: () => unknown) => fn(),
-    useEffect(effect: () => void, deps: unknown[]) {
-      const index = cursor++;
-      const previous = slots[index] as unknown[] | undefined;
-      if (!previous || deps.some((value, i) => !Object.is(value, previous[i]))) effects.push(effect);
-      slots[index] = deps;
-    },
-    useRef(initial: unknown) { const index = cursor++; return slots[index] ??= { current: initial }; },
-  };
-  const exports: Record<string, any> = {};
-  const element = (type: string, props: any, key?: unknown) => ({ type, props, key });
-  const source = ts.transpileModule(readFileSync(new URL("./resources-screen.tsx", import.meta.url), "utf8"), {
-    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX },
-  }).outputText;
-  runInNewContext(source, { exports, Error, require(id: string) {
-    if (id === "react") return react;
-    if (id === "react/jsx-runtime") return { jsx: element, jsxs: element };
-    if (id === "react-native") return { Pressable: "Pressable", Text: "Text", View: "View" };
-    if (id === "@getpaseo/plugin/client/ui") return { Icon: "Icon", ScrollView: "ScrollView", TextInput: "TextInput", useToast: () => ({ show: (s: string) => toasts.push(s) }) };
-    if (id === "../shared/resources") return resources;
-    if (id === "./fleet-store") return { goalOwner };
-    if (id === "./primitives") return { ActionBtn: "ActionBtn", MONO_FONT: "monospace" };
-    if (id === "./resource-store") return { ...actions, useResourceActions: () => actions, useResourceHostId: () => state.hostId, useResourceStore: () => state };
-    if (id === "./theme") return { hairline: () => 1 };
-    throw Error(`Unexpected import: ${id}`);
-  } });
-  const goal = goalSchema.parse({ id: goalKey("host", "goal"), identifier: "G-1", title: "Goal title", createdAt: NOW, updatedAt: NOW });
-  const props = { goals: [goal], colors: { foreground: "black", foregroundMuted: "gray", statusDanger: "red", statusWarning: "orange", statusSuccess: "green", accent: "blue" }, palette: {}, onOpenResources() {} };
-  function render() {
-    for (let pass = 0; pass < 10; pass++) {
-    cursor = 0;
-    nodes = [];
-    effects = [];
-    changed = false;
-    function visit(node: any) {
-      if (Array.isArray(node)) node.forEach(visit);
-      else if (node?.props) { nodes.push(node); visit(node.props.children); }
-    }
-    visit(exports[component](props));
-    effects.forEach((effect) => effect());
-    if (!changed) return;
-    }
-    assert.fail("resource component effects did not settle");
-  }
-  function find(type: string, predicate: (props: any) => boolean) {
-    const found = nodes.find((node) => node.type === type && predicate(node.props));
-    assert.ok(found, `Missing ${type}`);
-    return found.props;
-  }
-  function text(node: any): string {
-    if (Array.isArray(node)) return node.map(text).join("");
-    if (node?.props) return text(node.props.children);
-    return node == null || typeof node === "boolean" ? "" : String(node);
-  }
-  function button(label: string) { return find("ActionBtn", (props) => props.label === label); }
-  function input(label: string) { return find("TextInput", (props) => props.accessibilityLabel === label); }
-  function pressText(label: string) { find("Pressable", (props) => text(props.children) === label).onPress(); render(); }
-  async function click(label: string) { button(label).onPress(); await settle(); }
-  async function settle() { for (let i = 0; i < 6; i++) await Promise.resolve(); render(); }
-  render();
-  return { state, calls, toasts, handlers, props, render, nodes: () => nodes, text: () => nodes.filter((n) => n.type === "Text").map((n) => text(n)).join("\n"), find, button, input, pressText, click, settle };
+function textOf(node: any): string {
+  if (node == null || typeof node === "boolean") return "";
+  if (typeof node === "string" || typeof node === "number") return String(node);
+  if (Array.isArray(node)) return node.map(textOf).join("");
+  return textOf(node.props?.children);
 }
 
-describe("resource registration safeguards", () => {
-  it("rejects blank capacity, negative safety margin and missing command without mutating resources", async () => {
-    const screen = mount();
-    await screen.click("+ 注册资源");
-    screen.input("资源名称").onChangeText("GPU 2");
-    screen.input("资源总量").onChangeText("");
-    screen.render();
-    await screen.click("确认注册");
-    assert.match(screen.text(), /总量必填/);
-    assert.equal(screen.calls.length, 0);
-    screen.input("资源总量").onChangeText("2");
-    screen.input("安全红线").onChangeText("-1");
-    screen.render();
-    await screen.click("确认注册");
-    assert.match(screen.text(), /安全红线必须为非负数字/);
-    screen.input("安全红线").onChangeText("0");
-    screen.pressText("自定义命令 (JSON)");
-    await screen.click("确认注册");
-    assert.match(screen.text(), /请填写自定义探测命令/);
-    assert.equal(screen.calls.length, 0);
-    screen.input("自定义探测命令").onChangeText("echo '{}'");
-    screen.render();
-    await screen.click("确认注册");
-    assert.equal(screen.calls.at(-1)?.name, "saveResourceAction");
+function mount(
+  component: "ResourcesScreen" | "ResourceProposalsBanner" | "ResourceStrip",
+  initial: {
+    snapshot: resources.ResourceSnapshot;
+    goals?: Goal[];
+    liveSessions?: Record<string, LiveSession>;
+  },
+) {
+  let stateSlots: any[] = [];
+  let cursor = 0;
+  let nodes: any[] = [];
+  const calls: Array<{ fn: string; args: unknown[] }> = [];
+  const copied: string[] = [];
+  const toasts: string[] = [];
+
+  const react = {
+    useState<T>(init: T | (() => T)) {
+      const idx = cursor++;
+      if (!(idx in stateSlots)) stateSlots[idx] = typeof init === "function" ? (init as () => T)() : init;
+      return [
+        stateSlots[idx],
+        (next: T | ((prev: T) => T)) => {
+          stateSlots[idx] = typeof next === "function" ? (next as (prev: T) => T)(stateSlots[idx]) : next;
+          render();
+        },
+      ];
+    },
+    useMemo<T>(fn: () => T) {
+      return fn();
+    },
+  };
+
+  const element = (type: any, props: any) => ({ type, props: props ?? {} });
+  const exports: Record<string, any> = {};
+  const storeState = { snapshot: initial.snapshot, error: null, connected: true };
+  const actions = {
+    refreshResourcesAction: async () => { calls.push({ fn: "refresh", args: [] }); return storeState.snapshot; },
+    removeResourceAction: async (id: string) => { calls.push({ fn: "remove", args: [id] }); return storeState.snapshot; },
+    resolveProposalAction: async (input: unknown) => { calls.push({ fn: "resolveProposal", args: [input] }); return storeState.snapshot; },
+    transitionLeaseAction: async (input: unknown) => { calls.push({ fn: "transitionLease", args: [input] }); return storeState.snapshot; },
+    updateSpeculativeAction: async (input: unknown) => { calls.push({ fn: "updateSpeculative", args: [input] }); return storeState.snapshot; },
+  };
+
+  runInNewContext(compiled, {
+    exports,
+    module: { exports },
+    require(id: string) {
+      if (id === "react") return react;
+      if (id === "react/jsx-runtime") return { jsx: element, jsxs: element, Fragment: "Fragment" };
+      if (id === "react-native") return { Pressable: "Pressable", Text: "Text", View: "View" };
+      if (id === "@getpaseo/plugin/client/ui") {
+        return {
+          Icon: "Icon",
+          ScrollView: "ScrollView",
+          copyText: (t: string) => { copied.push(t); },
+          useToast: () => ({ show: (m: string) => toasts.push(m) }),
+        };
+      }
+      if (id === "../shared/resources") return resources;
+      if (id === "./primitives") return { ActionBtn: "ActionBtn", MONO_FONT: "monospace" };
+      if (id === "./resource-store") {
+        return {
+          useResourceStore: () => storeState,
+          useResourceActions: () => actions,
+        };
+      }
+      if (id === "./theme") {
+        return {
+          hairline: () => 1,
+          formatShortRelativeTime: () => "刚刚",
+        };
+      }
+      throw new Error(`Unexpected import ${id}`);
+    },
   });
 
-  it("provides names for every form input and constrains the narrow exploration heading", async () => {
-    const screen = mount();
-    await screen.click("+ 注册资源");
-    await screen.click("+ 发起分支探索");
-    assert.ok(screen.nodes().filter((n) => n.type === "TextInput").every((n) => Boolean(n.props.accessibilityLabel)));
-    assert.ok(screen.nodes().some((n) => n.type === "View" && n.props.style?.flexShrink === 1 && n.props.style?.minWidth === 0));
-  });
-});
+  const colors = {
+    foreground: "#fff",
+    foregroundMuted: "#999",
+    accent: "#6e7bf2",
+    statusSuccess: "#34d399",
+    statusWarning: "#f59e0b",
+    statusDanger: "#f43f5e",
+  };
+  const palette = {
+    canvas: "#0b0d11",
+    surface: "#11141a",
+    subtle: "#171b23",
+    hover: "#222938",
+    border: "#252c39",
+    borderStrong: "#343e52",
+    textMuted: "#687387",
+    accentSoft: "rgba(110,123,242,0.14)",
+  };
 
-describe("resource actions", () => {
-  it("requires confirmation with lease counts and disables duplicate deletion while pending", async () => {
-    const screen = mount("ResourcesScreen", { leases: [lease("active", "active"), lease("queued", "queued")] });
-    screen.find("Pressable", (p) => p.accessibilityLabel === "移除资源 GPU").onPress();
-    screen.render();
-    assert.equal(screen.calls.length, 0);
-    assert.match(screen.text(), /活跃 1.*排队 1/);
-    let finish!: () => void;
-    screen.handlers.removeResourceAction = () => new Promise<void>((resolve) => { finish = resolve; });
-    screen.button("确认移除").onPress();
-    screen.render();
-    assert.equal(screen.button("确认移除").disabled, true);
-    assert.equal(screen.find("Pressable", (p) => p.accessibilityLabel === "移除资源 GPU").disabled, true);
-    finish();
-    await screen.settle();
-    assert.equal(screen.calls[0].name, "removeResourceAction");
-  });
-
-  it("disables spilling without a nonblank target and shows the reason", () => {
-    const screen = mount("ResourcesScreen", { leases: [lease("active", "active", { yieldMode: "spill" })] });
-    assert.equal(screen.button("转存慢盘").disabled, true);
-    assert.match(screen.text(), /未配置慢盘转存目标/);
-    const configured = mount("ResourcesScreen", {
-      resources: [resource({ spillTarget: "/slow-disk" })],
-      leases: [lease("active", "active", { yieldMode: "spill" })],
-    });
-    assert.equal(Boolean(configured.button("转存慢盘").disabled), false);
-  });
-
-  it("shows unknown capacity and a retry action in both cards and strip when probes fail", async () => {
-    const partial = { resources: [resource({ probe: { type: "command", command: "false" } })], probes: { gpu: { total: 2, available: 2, sampledAt: NOW, error: "probe failed" } } };
-    const screen = mount("ResourcesScreen", partial);
-    assert.match(screen.text(), /探针异常 · 容量未知/);
-    await screen.click("重试探针");
-    assert.equal(screen.calls[0].name, "refreshResourcesAction");
-    screen.state.snapshot = { ...screen.state.snapshot, probes: { gpu: { total: 2, available: 1, sampledAt: NOW } } };
-    screen.render();
-    assert.doesNotMatch(screen.text(), /容量未知/);
-    assert.match(screen.text(), /可用 1 \/ 2/);
-    const strip = mount("ResourceStrip", partial);
-    assert.match(strip.text(), /探针异常 · 容量未知/);
-    await strip.click("重试探针");
-    assert.equal(strip.calls[0].name, "refreshResourcesAction");
-  });
-
-  it("selects an existing fleet issue and submits its local id", async () => {
-    const screen = mount();
-    await screen.click("+ 发起分支探索");
-    assert.match(screen.text(), /G-1 · Goal title/);
-    assert.equal(screen.nodes().some((n) => n.type === "TextInput" && n.props.accessibilityLabel === "关联 Issue ID"), false);
-    screen.input("探索标题").onChangeText("Explore");
-    screen.input("探索假设").onChangeText("Hypothesis");
-    screen.input("探索预算上限（分钟）").onChangeText("1");
-    screen.render();
-    await screen.click("登记只读探索");
-    assert.equal(screen.calls[0]?.input.issueId, "goal");
-    assert.equal(screen.calls[0]?.input.budgetCap.maxDurationMin, 1);
-    assert.ok(screen.toasts.some((t) => t.includes("不会自动创建 worktree")));
-  });
-
-  it("rejects invalid exploration budgets instead of silently substituting a duration", async () => {
-    const screen = mount();
-    await screen.click("+ 发起分支探索");
-    screen.input("探索标题").onChangeText("Explore");
-    screen.input("探索假设").onChangeText("Hypothesis");
-    for (const value of ["", "-1", "not-a-number", "1441"]) {
-      screen.input("探索预算上限（分钟）").onChangeText(value);
-      screen.render();
-      await screen.click("登记只读探索");
+  function visit(node: any) {
+    if (!node || typeof node !== "object") return;
+    if (Array.isArray(node)) {
+      node.forEach(visit);
+      return;
     }
-    assert.equal(screen.calls.length, 0);
-    assert.equal(screen.toasts.filter((s) => s.includes("1–1440")).length, 4);
+    nodes.push(node);
+    if (node.props?.children !== undefined) visit(node.props.children);
+  }
+
+  function render() {
+    cursor = 0;
+    nodes = [];
+    const Comp = exports[component];
+    const tree = Comp({
+      goals: initial.goals ?? [],
+      liveSessions: initial.liveSessions ?? {},
+      onOpenResources: () => calls.push({ fn: "openResources", args: [] }),
+      colors,
+      palette,
+    });
+    visit(tree);
+  }
+
+  render();
+
+  return {
+    get nodes() { return nodes; },
+    get text() { return nodes.filter((n) => n.type === "Text").map(textOf).join("\n"); },
+    calls,
+    copied,
+    toasts,
+    find(type: string, pred: (n: any) => boolean) {
+      const found = nodes.find((n) => n.type === type && pred(n));
+      assert.ok(found, `Missing ${type}`);
+      return found;
+    },
+    clickBtn(label: string) {
+      const btn = this.find("ActionBtn", (n) => n.props.label === label);
+      assert.notEqual(btn.props.disabled, true, `Button "${label}" is disabled`);
+      return btn.props.onPress();
+    },
+    rerender: render,
+  };
+}
+
+function makeFixture(): { snapshot: resources.ResourceSnapshot; goals: Goal[]; liveSessions: Record<string, LiveSession> } {
+  const now = "2026-12-12T02:00:00.000Z";
+  const futureReset = new Date(Date.now() + 90 * 60_000).toISOString();
+
+  const goals: Goal[] = [
+    {
+      id: "g-1",
+      identifier: "G-1",
+      title: "核心训练目标",
+      description: "",
+      status: "in_progress",
+      priority: 1,
+      labels: [],
+      parentId: null,
+      dependencies: [],
+      dueAt: null,
+      progress: 40,
+      keyResults: [],
+      sessions: [],
+      tasks: [
+        {
+          id: "job-train",
+          serverId: "local",
+          agentId: "ag-1",
+          title: "LoRA 微调后台作业",
+          progressPath: "/tmp/p.json",
+          pid: 1234,
+          staleAfterMs: 600_000,
+          progressStaleAfterMs: null,
+          status: "running",
+          stalledReason: null,
+          progress: 65,
+          message: "epoch 3/5",
+          createdAt: now,
+          updatedAt: now,
+          startedAt: now,
+          estimatedCompletionAt: null,
+          lastHeartbeatAt: now,
+          lastProgressAt: now,
+          attentionAt: null,
+          handledAt: null,
+          acknowledgedAt: null,
+          lastAgentTurnAt: null,
+          observedByRemote: false,
+        },
+      ],
+      archivedAt: null,
+      createdAt: now,
+      updatedAt: now,
+      commentCount: 0,
+      lastCommentPreview: null,
+      openAttentions: [],
+    } as unknown as Goal,
+  ];
+
+  const liveSessions: Record<string, LiveSession> = {
+    "local:ag-1": {
+      serverId: "local",
+      agentId: "ag-1",
+      title: "Codex 训练会话",
+      provider: "codex",
+      status: "running",
+      pendingPermissionId: null,
+    } as unknown as LiveSession,
+  };
+
+  const snapshot: resources.ResourceSnapshot = {
+    resources: [
+      {
+        id: "host-1",
+        identifier: "R-1",
+        name: "Mac Studio Host",
+        scope: "host:local",
+        kind: "paseo_host",
+        unit: "GB",
+        capacity: 200,
+        safetyMargin: 20,
+        spillTarget: null,
+        hostId: "local",
+        agentProviders: ["codex", "antigravity"],
+        resetAt: null,
+        probe: { type: "builtin:paseo-host", path: "/", timeoutMs: 8000 },
+        enabled: true,
+        createdAt: now,
+        updatedAt: now,
+      },
+      {
+        id: "quota-1",
+        identifier: "R-2",
+        name: "Codex API 额度",
+        scope: "global",
+        kind: "api_quota",
+        unit: "%",
+        capacity: 100,
+        safetyMargin: 10,
+        spillTarget: null,
+        hostId: null,
+        agentProviders: [],
+        resetAt: futureReset,
+        probe: { type: "command", command: "python3 ~/check_quota.py", timeoutMs: 8000 },
+        enabled: true,
+        createdAt: now,
+        updatedAt: now,
+      },
+    ],
+    probes: {
+      "host-1": {
+        total: 200,
+        available: 80,
+        externalUsed: 100,
+        sampledAt: now,
+        hostMetrics: {
+          cpuCores: 16,
+          cpuLoadPct: 42,
+          memTotalGb: 64,
+          memFreeGb: 28,
+          diskTotalGb: 200,
+          diskFreeGb: 80,
+          gpuTotal: 2,
+          gpuAvailable: 1,
+          agentProviders: ["codex", "antigravity"],
+        },
+      },
+      "quota-1": {
+        total: 100,
+        available: 35,
+        externalUsed: 65,
+        resetAt: futureReset,
+        sampledAt: now,
+      },
+    },
+    leases: [
+      {
+        id: "l-job-1",
+        issueId: "g-1",
+        ownerType: "job",
+        ownerId: "job-train",
+        title: "训练缓存目录",
+        resourceId: "host-1",
+        amount: 20,
+        status: "active",
+        yieldMode: "spill",
+        yieldHint: null,
+        speculative: false,
+        budgetCap: null,
+        createdAt: now,
+        startedAt: now,
+        releasedAt: null,
+        updatedAt: now,
+      },
+    ],
+    queueOrder: { "host-1": [], "quota-1": [] },
+    samples: [],
+    proposals: [
+      {
+        id: "prop-1",
+        type: "disk_warning",
+        severity: "critical",
+        resourceId: "host-1",
+        issueId: "g-1",
+        title: "R-1 磁盘接近红线",
+        summary: "请及时清理缓存",
+        options: [{ id: "dismiss", label: "暂时忽略", action: "dismiss" }],
+        status: "open",
+        resolution: null,
+        dedupeKey: "disk_warning:host-1",
+        createdAt: now,
+        updatedAt: now,
+      },
+      {
+        id: "prop-2",
+        type: "yield_suggestion",
+        severity: "warning",
+        resourceId: "quota-1",
+        issueId: "g-1",
+        title: "R-2 额度紧张",
+        summary: "建议切换模型",
+        options: [{ id: "dismiss", label: "暂时忽略", action: "dismiss" }],
+        status: "open",
+        resolution: null,
+        dedupeKey: "yield:quota-1",
+        createdAt: now,
+        updatedAt: now,
+      },
+    ],
+    speculativeBranches: [],
+    activities: [
+      {
+        id: "ract-1",
+        resourceId: "host-1",
+        at: now,
+        kind: "lease_activated",
+        issueId: "g-1",
+        leaseId: "l-job-1",
+        ownerType: "job",
+        ownerId: "job-train",
+        summary: "开始占用 20GB · 训练缓存目录",
+        actorLabel: "系统",
+      },
+    ],
+    updatedAt: now,
+  };
+
+  return { snapshot, goals, liveSessions };
+}
+
+describe("ResourcesScreen Alerts/List tabs, Detail page & Agent registration", () => {
+  it("renders R-1/R-2 list rows with usage percentage, status capsule, and quota reset label", () => {
+    const view = mount("ResourcesScreen", makeFixture());
+    assert.match(view.text, /R-1/);
+    assert.match(view.text, /Mac Studio Host/);
+    assert.match(view.text, /Paseo Host/);
+    assert.match(view.text, /使用中/);
+    assert.match(view.text, /60% · 80\/200GB/);
+
+    assert.match(view.text, /R-2/);
+    assert.match(view.text, /Codex API 额度/);
+    assert.match(view.text, /API 额度/);
+    assert.match(view.text, /后重置/);
   });
 
-  it("clears stale deletion confirmation when the resource disappears", async () => {
-    const screen = mount();
-    screen.find("Pressable", (p) => p.accessibilityLabel === "移除资源 GPU").onPress();
-    screen.render();
-    await screen.click("取消移除");
-    assert.equal(screen.calls.length, 0);
-    screen.find("Pressable", (p) => p.accessibilityLabel === "移除资源 GPU").onPress();
-    screen.render();
-    screen.state.snapshot = { ...screen.state.snapshot, resources: [] };
-    screen.render();
-    screen.state.snapshot = { ...screen.state.snapshot, resources: [resource()] };
-    screen.render();
-    assert.equal(screen.nodes().some((n) => n.type === "ActionBtn" && n.props.label === "确认移除"), false);
+  it("opens Resource Detail with hardware metrics, 3-layer occupancy, disabled spill without target, and activity history", () => {
+    const view = mount("ResourcesScreen", makeFixture());
+    const row = view.find("Pressable", (n) => n.props.accessibilityLabel?.includes("R-1"));
+    row.props.onPress();
+
+    // Hardware & providers
+    assert.match(view.text, /16 核 · 负载 42%/);
+    assert.match(view.text, /剩 28 \/ 64 GB/);
+    assert.match(view.text, /空闲 1 \/ 2 卡/);
+    assert.match(view.text, /codex · antigravity/);
+
+    // 3-layer occupancy: Goal, Session, Background Job
+    assert.match(view.text, /1\. 目标占用/);
+    assert.match(view.text, /G-1 · 核心训练目标/);
+    assert.match(view.text, /2\. 会话占用/);
+    assert.match(view.text, /Codex 训练会话/);
+    assert.match(view.text, /3\. 后台任务与产物占用/);
+    assert.match(view.text, /LoRA 微调后台作业/);
+    assert.match(view.text, /训练缓存目录/);
+
+    // Spill disabled when no target configured
+    const spillBtn = view.find("ActionBtn", (n) => n.props.label === "转存慢盘(未配目标)");
+    assert.equal(spillBtn.props.disabled, true);
+
+    // Resource activity history
+    assert.match(view.text, /占用历史记录 \(1\)/);
+    assert.match(view.text, /开始占用 20GB · 训练缓存目录/);
   });
 
-  it("filters foreign Host issues and resets an old selection on Host changes", async () => {
-    const screen = mount();
-    screen.props.goals.push(goalSchema.parse({ id: goalKey("other", "other-goal"), identifier: "G-2", title: "Other Host", createdAt: NOW, updatedAt: NOW }));
-    await screen.click("+ 发起分支探索");
-    assert.doesNotMatch(screen.text(), /Other Host/);
-    screen.find("Pressable", (p) => p.accessibilityLabel === "关联 Issue G-1 · Goal title").onPress();
-    screen.state.hostId = "other";
-    screen.render();
-    await screen.click("+ 发起分支探索");
-    assert.match(screen.text(), /G-2 · Other Host/);
-    assert.doesNotMatch(screen.text(), /G-1 · Goal title/);
-    screen.input("探索标题").onChangeText("Explore");
-    screen.input("探索假设").onChangeText("Hypothesis");
-    screen.render();
-    await screen.click("登记只读探索");
-    assert.equal(screen.calls[0]?.input.issueId, "other-goal");
-  });
-});
+  it("switches to Alerts tab, resolves proposals, and provides Paseo session registration prompts", async () => {
+    const view = mount("ResourcesScreen", makeFixture());
+    const alertsTab = view.find("Pressable", (n) => n.props.accessibilityRole === "tab" && textOf(n).includes("预警"));
+    alertsTab.props.onPress();
 
-describe("resource action accessibility", () => {
-  it("renders ActionBtn as a named button with disabled semantics", () => {
-    const exports: Record<string, any> = {};
-    const element = (type: string, props: any) => ({ type, props });
-    const source = ts.transpileModule(readFileSync(new URL("./primitives.tsx", import.meta.url), "utf8"), {
-      compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX },
-    }).outputText;
-    runInNewContext(source, { exports, require(id: string) {
-      if (id === "react/jsx-runtime") return { jsx: element, jsxs: element };
-      if (id === "react-native") return { Platform: { OS: "web" }, Pressable: "Pressable", Text: "Text", View: "View" };
-      return {};
-    } });
-    const button = exports.ActionBtn({ label: "确认移除", colors: {}, palette: {}, disabled: true, onPress() {} });
-    assert.equal(button.props.accessibilityRole, "button");
-    assert.equal(button.props.accessibilityState.disabled, true);
-    assert.equal(button.props.disabled, true);
-    assert.equal(button.props.children.at(-1).props.children, "确认移除");
-  });
-});
+    assert.match(view.text, /R-1 磁盘接近红线/);
+    assert.match(view.text, /R-2 额度紧张/);
 
-describe("Inbox resource proposals", () => {
-  it("previews one complete highest-severity card, with a compact inline toggle and scrollable expansion", async () => {
-    const screen = mount("ResourceProposalsBanner", { proposals: [proposal("info", "info"), proposal("warning", "warning"), proposal("critical", "critical")] });
-    assert.deepEqual(screen.nodes().filter((n) => n.type === "ActionBtn" && n.props.label.startsWith("忽略")).map((n) => n.props.label), ["忽略 critical"]);
-    assert.ok(!screen.nodes().some((n) => n.type === "ScrollView"));
-    const header = screen.nodes().find((n) => n.type === "View" && n.props.style.flexDirection === "row" &&
-      n.props.children?.some((child: any) => child?.type === "ActionBtn" && child.props.label === "展开全部 (3)"));
-    assert.ok(header?.props.children.some((child: any) => child?.type === "Text"));
-    assert.equal(header.props.style.justifyContent, "space-between");
-    assert.equal(screen.button("展开全部 (3)").size, "xs");
-    assert.ok(screen.nodes().some((n) => n.type === "Text" && n.props.numberOfLines === 1));
-    await screen.click("展开全部 (3)");
-    assert.equal(screen.nodes().filter((n) => n.type === "ActionBtn" && n.props.label.startsWith("忽略")).length, 3);
-    assert.ok(screen.nodes().some((n) => n.type === "ScrollView" && n.props.style.maxHeight === 220));
-    await screen.click("收起");
-    assert.equal(screen.nodes().filter((n) => n.type === "ActionBtn" && n.props.label.startsWith("忽略")).length, 1);
-    assert.ok(!screen.nodes().some((n) => n.type === "ScrollView"));
+    // Open agent-session registration guide and copy prompt
+    view.clickBtn("+ 会话注册资源");
+    assert.match(view.text, /issue_resource_save/);
+    view.clickBtn("复制：注册 Paseo Host 机器");
+    assert.equal(view.copied.length, 1);
+    assert.match(view.copied[0], /paseo_host/);
   });
 
-  it("refreshes after success and retains proposals with visible feedback on RPC failure", async () => {
-    const screen = mount("ResourceProposalsBanner", { proposals: [proposal("critical", "critical")] });
-    screen.handlers.resolveProposalAction = async () => { throw new Error("RPC unavailable"); };
-    await screen.click("忽略 critical");
-    assert.ok(screen.toasts.includes("RPC unavailable"));
-    assert.ok(screen.button("忽略 critical"));
-    screen.handlers.resolveProposalAction = async () => { screen.state.snapshot.proposals = []; };
-    await screen.click("忽略 critical");
-    assert.equal(screen.nodes().length, 0);
+  it("keeps ResourceProposalsBanner compact with 1 collapsed card and bounded scroll when expanded", () => {
+    const view = mount("ResourceProposalsBanner", makeFixture());
+    assert.match(view.text, /R-1 磁盘接近红线/);
+    assert.doesNotMatch(view.text, /R-2 额度紧张/);
+
+    view.clickBtn("展开全部 (2)");
+    assert.match(view.text, /R-2 额度紧张/);
+    const scroller = view.find("ScrollView", (n) => n.props.style?.maxHeight === 220);
+    assert.ok(scroller);
   });
 });

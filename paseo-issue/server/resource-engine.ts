@@ -5,10 +5,13 @@ import {
   detectResourceProposals,
   evaluateResourceQueue,
   leaseRequestInputSchema,
+  parseResourceNumber,
   resourceInputSchema,
   speculativeBranchStartInputSchema,
   type LeaseRequestInput,
   type QueuedLeaseEntry,
+  type ResourceActivityEntry,
+  type ResourceActivityKind,
   type ResourceDefinition,
   type ResourceInput,
   type ResourceLease,
@@ -25,6 +28,7 @@ import {
   builtinDiskProbe,
   builtinLocalGpuProbe,
   builtinManualProbe,
+  builtinPaseoHostProbe,
   builtinPaseoInboxProbe,
   commandProbeProvider,
   createCommandLeaseDriver,
@@ -65,6 +69,8 @@ export class ResourceManagerEngine {
   private leases: ResourceLease[] = [];
   private proposals: ResourceProposal[] = [];
   private branches: SpeculativeBranch[] = [];
+  private activities: ResourceActivityEntry[] = [];
+  private nextResourceNumber = 1;
 
   constructor(options: ResourceEngineOptions) {
     this.store = options.store;
@@ -74,11 +80,53 @@ export class ResourceManagerEngine {
     this.driver = options.driver ?? createCommandLeaseDriver();
     this.seedDefaults = options.seedDefaults ?? true;
 
+    this.registerProbe("builtin:paseo-host", builtinPaseoHostProbe);
     this.registerProbe("builtin:disk", builtinDiskProbe);
     this.registerProbe("builtin:local-gpu", builtinLocalGpuProbe);
     this.registerProbe("builtin:manual", builtinManualProbe);
     this.registerProbe("builtin:paseo-inbox", builtinPaseoInboxProbe);
     this.registerProbe("command", commandProbeProvider);
+  }
+
+  private allocateResourceIdentifier(): string {
+    const num = this.nextResourceNumber;
+    this.nextResourceNumber += 1;
+    this.store.setMeta("nextResourceNumber", String(this.nextResourceNumber));
+    return `R-${num}`;
+  }
+
+  private resolveResourceId(reference: string): string {
+    const found = this.resources.find(
+      (r) => r.id === reference || (r.identifier && r.identifier.toLowerCase() === reference.trim().toLowerCase()),
+    );
+    return found ? found.id : reference;
+  }
+
+  private recordActivity(input: {
+    resourceId: string;
+    kind: ResourceActivityKind;
+    summary: string;
+    issueId?: string | null;
+    leaseId?: string | null;
+    ownerType?: ResourceLease["ownerType"] | null;
+    ownerId?: string | null;
+    actorLabel?: string;
+  }): void {
+    const entry: ResourceActivityEntry = {
+      id: `ract-${randomUUID().slice(0, 8)}`,
+      resourceId: input.resourceId,
+      at: new Date(this.now()).toISOString(),
+      kind: input.kind,
+      issueId: input.issueId ?? null,
+      leaseId: input.leaseId ?? null,
+      ownerType: input.ownerType ?? null,
+      ownerId: input.ownerId ?? null,
+      summary: input.summary,
+      actorLabel: input.actorLabel ?? "系统",
+    };
+    this.activities.unshift(entry);
+    if (this.activities.length > 300) this.activities.length = 300;
+    this.store.appendResourceActivity(entry);
   }
 
   private async withResourceLock<T>(resourceId: string, fn: () => Promise<T>): Promise<T> {
@@ -177,26 +225,48 @@ export class ResourceManagerEngine {
     this.leases = this.store.listResourceLeases();
     this.proposals = this.store.listResourceProposals();
     this.branches = this.store.listSpeculativeBranches();
+    this.activities = this.store.listResourceActivities(300);
+
+    const persistedNext = Number(this.store.getMeta("nextResourceNumber") ?? "1");
+    let maxNum = Number.isFinite(persistedNext) && persistedNext >= 1 ? persistedNext - 1 : 0;
+    for (const res of this.resources) {
+      const n = parseResourceNumber(res.identifier);
+      if (n > maxNum) maxNum = n;
+    }
+    this.nextResourceNumber = maxNum + 1;
+
+    // Backfill R-N identifiers for any legacy resources
+    for (const res of this.resources) {
+      if (!res.identifier) {
+        res.identifier = this.allocateResourceIdentifier();
+        this.store.upsertResource(res);
+      }
+    }
 
     if (this.seedDefaults && this.resources.length === 0 && !this.store.getMeta("resourcesSeeded")) {
       const nowIso = new Date(this.now()).toISOString();
       const defaults: ResourceDefinition[] = [
         {
-          id: "local-disk",
-          name: "本机磁盘空间",
+          id: "local-host",
+          identifier: this.allocateResourceIdentifier(),
+          name: "本机 Paseo Host",
           scope: "host:local",
-          kind: "stock",
+          kind: "paseo_host",
           unit: "GB",
           capacity: 200,
           safetyMargin: 20,
           spillTarget: null,
-          probe: { type: "builtin:disk", path: "/", timeoutMs: 8_000 },
+          hostId: "local",
+          agentProviders: [],
+          resetAt: null,
+          probe: { type: "builtin:paseo-host", path: "/", timeoutMs: 8_000 },
           enabled: true,
           createdAt: nowIso,
           updatedAt: nowIso,
         },
         {
           id: "human-inbox",
+          identifier: this.allocateResourceIdentifier(),
           name: "人类注意力 (Inbox)",
           scope: "global",
           kind: "human",
@@ -204,6 +274,9 @@ export class ResourceManagerEngine {
           capacity: 1,
           safetyMargin: 0,
           spillTarget: null,
+          hostId: null,
+          agentProviders: [],
+          resetAt: null,
           probe: { type: "builtin:paseo-inbox", timeoutMs: 5_000 },
           enabled: true,
           createdAt: nowIso,
@@ -264,6 +337,7 @@ export class ResourceManagerEngine {
       samples,
       proposals: [...this.proposals],
       speculativeBranches: [...this.branches],
+      activities: [...this.activities],
       updatedAt: new Date(this.now()).toISOString(),
     };
   }
@@ -271,12 +345,22 @@ export class ResourceManagerEngine {
   saveResource(rawInput: ResourceInput): ResourceSnapshot {
     const input = resourceInputSchema.parse(rawInput);
     const nowIso = new Date(this.now()).toISOString();
-    const existingIdx = input.id ? this.resources.findIndex((r) => r.id === input.id) : -1;
+    const resolvedId = input.id ? this.resolveResourceId(input.id) : null;
+    const existingIdx = resolvedId ? this.resources.findIndex((r) => r.id === resolvedId) : -1;
     const existing = existingIdx >= 0 ? this.resources[existingIdx] : null;
 
-    const id = input.id ?? `res-${randomUUID().slice(0, 8)}`;
+    const id = existing?.id ?? input.id ?? `res-${randomUUID().slice(0, 8)}`;
+    const identifier = existing?.identifier || input.identifier?.trim() || this.allocateResourceIdentifier();
+    const defaultProbeType: ResourceProbeType =
+      input.kind === "paseo_host"
+        ? "builtin:paseo-host"
+        : input.kind === "api_quota" && input.probe?.command
+          ? "command"
+          : "builtin:manual";
+
     const next: ResourceDefinition = {
       id,
+      identifier,
       name: input.name,
       scope: input.scope,
       kind: input.kind,
@@ -284,8 +368,11 @@ export class ResourceManagerEngine {
       capacity: input.capacity,
       safetyMargin: input.safetyMargin,
       spillTarget: input.spillTarget ?? existing?.spillTarget ?? null,
+      hostId: input.hostId !== undefined ? input.hostId : existing?.hostId ?? null,
+      agentProviders: input.agentProviders ?? existing?.agentProviders ?? [],
+      resetAt: input.resetAt !== undefined ? input.resetAt : existing?.resetAt ?? null,
       probe: {
-        type: input.probe?.type ?? existing?.probe.type ?? "builtin:manual",
+        type: input.probe?.type ?? existing?.probe.type ?? defaultProbeType,
         path: input.probe?.path ?? existing?.probe.path,
         command: input.probe?.command ?? existing?.probe.command,
         timeoutMs: input.probe?.timeoutMs ?? existing?.probe.timeoutMs ?? 8_000,
@@ -302,11 +389,19 @@ export class ResourceManagerEngine {
     } else {
       this.resources.push(next);
     }
+    this.recordActivity({
+      resourceId: next.id,
+      kind: "resource_saved",
+      summary: existing
+        ? `更新资源配置 ${next.identifier} (${next.name})`
+        : `注册资源 ${next.identifier} (${next.name} · ${next.capacity}${next.unit})`,
+    });
     this.emit();
     return this.snapshot();
   }
 
-  async removeResource(id: string): Promise<ResourceSnapshot> {
+  async removeResource(idOrIdentifier: string): Promise<ResourceSnapshot> {
+    const id = this.resolveResourceId(idOrIdentifier);
     return this.withResourceLock(id, async () => {
       const resource = this.resources.find((r) => r.id === id);
       if (!resource) return this.snapshot();
@@ -324,6 +419,7 @@ export class ResourceManagerEngine {
         this.store.deleteResource(id);
         this.resources = this.resources.filter((r) => r.id !== id);
         this.leases = this.leases.filter((l) => l.resourceId !== id);
+        this.activities = this.activities.filter((a) => a.resourceId !== id);
         this.probeSnapshots.delete(id);
         this.lastSampledMs.delete(id);
       } finally {
@@ -336,6 +432,7 @@ export class ResourceManagerEngine {
 
   async requestLease(rawInput: LeaseRequestInput): Promise<{ lease: ResourceLease; snapshot: ResourceSnapshot }> {
     const input = leaseRequestInputSchema.parse(rawInput);
+    input.resourceId = this.resolveResourceId(input.resourceId);
     return this.withResourceLock(input.resourceId, () => this.requestLeaseUnlocked(input));
   }
 
@@ -393,6 +490,15 @@ export class ResourceManagerEngine {
 
     this.leases.push(lease);
     this.store.upsertResourceLease(lease);
+    this.recordActivity({
+      resourceId: resource.id,
+      kind: "lease_requested",
+      issueId: lease.issueId,
+      leaseId: lease.id,
+      ownerType: lease.ownerType,
+      ownerId: lease.ownerId,
+      summary: `申请占用 ${lease.amount}${resource.unit} · ${lease.title}`,
+    });
     if (parentBranch) {
       parentBranch.leaseIds.push(lease.id);
       parentBranch.updatedAt = nowIso;
@@ -442,6 +548,15 @@ export class ResourceManagerEngine {
         lease.releasedAt = nowIso;
         lease.updatedAt = nowIso;
         this.store.upsertResourceLease(lease);
+        this.recordActivity({
+          resourceId: resource.id,
+          kind: "lease_released",
+          issueId: lease.issueId,
+          leaseId: lease.id,
+          ownerType: lease.ownerType,
+          ownerId: lease.ownerId,
+          summary: prevStatus === "queued" ? `取消排队 · ${lease.title}` : `释放占用 ${lease.amount}${resource.unit} · ${lease.title}`,
+        });
         if (prevStatus === "active") this.adjustManualOrCachedProbe(resource, lease.amount);
         await this.drainQueueUnlocked(resource.id);
       }
@@ -454,6 +569,15 @@ export class ResourceManagerEngine {
       this.syncBranchStatus(lease, "paused");
       lease.updatedAt = nowIso;
       this.store.upsertResourceLease(lease);
+      this.recordActivity({
+        resourceId: resource.id,
+        kind: "lease_paused",
+        issueId: lease.issueId,
+        leaseId: lease.id,
+        ownerType: lease.ownerType,
+        ownerId: lease.ownerId,
+        summary: `休眠让行 ${lease.amount}${resource.unit} · ${lease.title}`,
+      });
       this.adjustManualOrCachedProbe(resource, lease.amount);
       await this.drainQueueUnlocked(resource.id);
     } else if (input.action === "resume") {
@@ -465,6 +589,15 @@ export class ResourceManagerEngine {
       lease.status = "queued";
       lease.updatedAt = nowIso;
       this.store.upsertResourceLease(lease);
+      this.recordActivity({
+        resourceId: resource.id,
+        kind: "lease_resumed",
+        issueId: lease.issueId,
+        leaseId: lease.id,
+        ownerType: lease.ownerType,
+        ownerId: lease.ownerId,
+        summary: `恢复排队 · ${lease.title}`,
+      });
       await this.drainQueueUnlocked(resource.id);
     } else if (input.action === "spill") {
       if (lease.status !== "active") {
@@ -476,6 +609,15 @@ export class ResourceManagerEngine {
       lease.status = "spilled";
       lease.updatedAt = nowIso;
       this.store.upsertResourceLease(lease);
+      this.recordActivity({
+        resourceId: resource.id,
+        kind: "lease_spilled",
+        issueId: lease.issueId,
+        leaseId: lease.id,
+        ownerType: lease.ownerType,
+        ownerId: lease.ownerId,
+        summary: `转存至 ${target} (${lease.amount}${resource.unit}) · ${lease.title}`,
+      });
       this.adjustManualOrCachedProbe(resource, lease.amount);
       await this.drainQueueUnlocked(resource.id);
     } else if (input.action === "restore") {
@@ -487,6 +629,15 @@ export class ResourceManagerEngine {
       lease.status = "queued";
       lease.updatedAt = nowIso;
       this.store.upsertResourceLease(lease);
+      this.recordActivity({
+        resourceId: resource.id,
+        kind: "lease_restored",
+        issueId: lease.issueId,
+        leaseId: lease.id,
+        ownerType: lease.ownerType,
+        ownerId: lease.ownerId,
+        summary: `迁回排队 · ${lease.title}`,
+      });
       await this.drainQueueUnlocked(resource.id);
     }
 
@@ -638,6 +789,14 @@ export class ResourceManagerEngine {
 
     prop.updatedAt = nowIso;
     this.store.upsertResourceProposal(prop);
+    if (prop.resourceId) {
+      this.recordActivity({
+        resourceId: prop.resourceId,
+        kind: "proposal_resolved",
+        issueId: prop.issueId,
+        summary: `处理预警「${prop.title}」→ ${option.label}`,
+      });
+    }
     this.refreshProposals();
     this.emit();
     return this.snapshot();
@@ -786,6 +945,15 @@ export class ResourceManagerEngine {
       lease.startedAt = lease.startedAt ?? nowIso;
       lease.updatedAt = nowIso;
       this.store.upsertResourceLease(lease);
+      this.recordActivity({
+        resourceId: resource.id,
+        kind: "lease_activated",
+        issueId: lease.issueId,
+        leaseId: lease.id,
+        ownerType: lease.ownerType,
+        ownerId: lease.ownerId,
+        summary: `开始占用 ${lease.amount}${resource.unit} (${activation}) · ${lease.title}`,
+      });
       this.adjustManualOrCachedProbe(resource, -lease.amount);
       promoted.push(lease);
     }

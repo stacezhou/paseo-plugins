@@ -77,6 +77,7 @@ describe("Resource priority queue & inheritance (M1)", () => {
   it("orders queued leases by effective priority then FIFO and respects safetyMargin", () => {
     const res: ResourceDefinition = {
       id: "disk-a",
+      identifier: "R-1",
       name: "Host-A 磁盘",
       scope: "host:a",
       kind: "stock",
@@ -84,6 +85,7 @@ describe("Resource priority queue & inheritance (M1)", () => {
       capacity: 100,
       safetyMargin: 20,
       spillTarget: "/mnt/hdd",
+      agentProviders: [],
       probe: { type: "builtin:manual", timeoutMs: 5000 },
       enabled: true,
       createdAt: "2026-12-12T00:00:00.000Z",
@@ -548,6 +550,65 @@ describe("M3 Exception Proposals & Speculative Branch Exploration", () => {
     assert.equal(afterPause.leases.find((l) => l.id === "l-gpu-urg")?.status, "active");
     // idle_hold auto-closes since low lease is no longer holding GPU
     assert.equal(afterPause.proposals.find((p) => p.type === "idle_hold")?.status, "dismissed");
+
+    await store.close();
+  });
+
+  it("assigns monotonic R-1/R-2 identifiers, supports paseo_host and api_quota, and logs resource activity history", async () => {
+    const store = new SqliteIssueStore(":memory:");
+    const g1 = makeGoal({ id: "g-1", identifier: "G-1", priority: 1 });
+    const engine = new ResourceManagerEngine({
+      store,
+      getGoals: () => [g1],
+      seedDefaults: false,
+    });
+    engine.initialize();
+
+    const s1 = engine.saveResource({
+      name: "主力开发机",
+      kind: "paseo_host",
+      scope: "host:mac",
+      unit: "GB",
+      capacity: 500,
+      safetyMargin: 30,
+      agentProviders: ["codex", "antigravity"],
+    });
+    const hostRes = s1.resources[0];
+    assert.equal(hostRes.identifier, "R-1");
+    assert.equal(hostRes.probe.type, "builtin:paseo-host");
+
+    const s2 = engine.saveResource({
+      name: "OpenAI API 额度",
+      kind: "api_quota",
+      scope: "global",
+      unit: "%",
+      capacity: 100,
+      safetyMargin: 10,
+      resetAt: "2026-12-13T00:00:00.000Z",
+      probe: { type: "command", command: "echo '{\"total\":100,\"available\":60}'" },
+    });
+    const quotaRes = s2.resources[1];
+    assert.equal(quotaRes.identifier, "R-2");
+
+    // Request lease by short identifier R-1 and release it
+    const req = await engine.requestLease({
+      issueId: "G-1",
+      resourceId: "R-1",
+      title: "数据集缓存",
+      ownerType: "artifact",
+      ownerId: "dir-data",
+      amount: 40,
+    });
+    assert.equal(req.lease.resourceId, hostRes.id);
+    assert.equal(req.lease.status, "active");
+
+    const afterRel = await engine.transitionLease({ leaseId: req.lease.id, action: "release" });
+    const acts = afterRel.activities.filter((a) => a.resourceId === hostRes.id);
+    const kinds = acts.map((a) => a.kind);
+    assert.ok(kinds.includes("resource_saved"));
+    assert.ok(kinds.includes("lease_requested"));
+    assert.ok(kinds.includes("lease_activated"));
+    assert.ok(kinds.includes("lease_released"));
 
     await store.close();
   });

@@ -6,6 +6,7 @@ import {
   buildResourceHistoryBuckets,
   computeResourceCapacityView,
   formatQuotaResetLabel,
+  matchesResourceHost,
   type ResourceDefinition,
   type ResourceKind,
   type ResourceProbeSnapshot,
@@ -300,11 +301,13 @@ export function ResourceProposalsBanner({
 export function ResourcesScreen({
   goals,
   liveSessions = {},
+  selfHostId = null,
   colors,
   palette,
 }: {
   goals: readonly Goal[];
   liveSessions?: Readonly<Record<string, LiveSession>>;
+  selfHostId?: string | null;
   colors: Colors;
   palette: GoalPalette;
 }) {
@@ -448,27 +451,35 @@ export function ResourcesScreen({
       goalOccupancy.set(l.issueId, cur);
     }
 
-    // Layer 2: Session occupancy (explicit session leases + live Paseo sessions on this paseo_host)
+    // Layer 2: Session occupancy (explicit session leases + live Paseo sessions strictly on this paseo_host, deduped)
     const sessionLeases = resLeases.filter((l) => l.ownerType === "session" && l.status !== "released");
+    const leasedSessionKeys = new Set(sessionLeases.map((l) => l.ownerId));
     const hostLiveSessions =
       res.kind === "paseo_host"
         ? Object.values(liveSessions).filter(
             (s) =>
-              s.status === "running" ||
-              s.status === "initializing" ||
-              Boolean(s.pendingPermissionId),
+              matchesResourceHost(res, s.serverId, selfHostId) &&
+              (s.status === "running" || s.status === "initializing" || Boolean(s.pendingPermissionId)) &&
+              !leasedSessionKeys.has(s.agentId) &&
+              !leasedSessionKeys.has(`${s.serverId}:${s.agentId}`),
           )
         : [];
 
-    // Layer 3: Background jobs & artifacts (job/artifact leases + active Goal computation tasks on paseo_host)
+    // Layer 3: Background jobs & artifacts (explicit job/artifact leases + active tasks strictly on this paseo_host, deduped)
     const jobLeases = resLeases.filter(
       (l) => (l.ownerType === "job" || l.ownerType === "artifact") && l.status !== "released",
     );
+    const leasedJobIds = new Set(jobLeases.map((l) => l.ownerId));
     const hostComputations =
       res.kind === "paseo_host"
         ? goals.flatMap((g) =>
             (g.tasks ?? [])
-              .filter((t) => t.status === "running" || t.status === "stalled")
+              .filter(
+                (t) =>
+                  matchesResourceHost(res, t.serverId, selfHostId) &&
+                  (t.status === "running" || t.status === "stalled") &&
+                  !leasedJobIds.has(t.id),
+              )
               .map((t) => ({ goal: g, task: t })),
           )
         : [];
@@ -764,60 +775,74 @@ export function ResourcesScreen({
 
           {/* Layer 2: Sessions */}
           {occupancyTab === "sessions" ? (
-            <View style={{ gap: 6 }}>
+            <View style={{ gap: 8 }}>
               {sessionLeases.length === 0 && hostLiveSessions.length === 0 ? (
                 <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>当前无活跃 Agent 会话占用</Text>
               ) : (
                 <>
-                  {sessionLeases.map((lease) => (
-                    <View
-                      key={lease.id}
-                      style={{
-                        flexDirection: "row",
-                        justifyContent: "space-between",
-                        alignItems: "center",
-                        paddingHorizontal: 10,
-                        paddingVertical: 6,
-                        borderRadius: 7,
-                        backgroundColor: palette.subtle,
-                        gap: 8,
-                      }}
-                    >
-                      <Text style={{ fontSize: 12, color: colors.foreground, flex: 1 }}>
-                        {lease.title} ({lease.ownerId.slice(0, 12)}) · {lease.amount}{res.unit} [{lease.status}]
+                  {sessionLeases.length > 0 ? (
+                    <View style={{ gap: 6 }}>
+                      <Text style={{ fontSize: 11, fontWeight: "600", color: colors.foregroundMuted }}>
+                        已申请的资源占用 ({sessionLeases.length})
                       </Text>
-                      <ActionBtn
-                        label="释放"
-                        size="xs"
-                        variant="outline"
-                        disabled={busy}
-                        onPress={() => void handleLeaseTransition(lease.id, "release")}
-                        colors={colors}
-                        palette={palette}
-                      />
+                      {sessionLeases.map((lease) => (
+                        <View
+                          key={lease.id}
+                          style={{
+                            flexDirection: "row",
+                            justifyContent: "space-between",
+                            alignItems: "center",
+                            paddingHorizontal: 10,
+                            paddingVertical: 6,
+                            borderRadius: 7,
+                            backgroundColor: palette.subtle,
+                            gap: 8,
+                          }}
+                        >
+                          <Text style={{ fontSize: 12, color: colors.foreground, flex: 1 }}>
+                            {lease.title} ({lease.ownerId.slice(0, 12)}) · {lease.amount}{res.unit} [{lease.status}]
+                          </Text>
+                          <ActionBtn
+                            label="释放"
+                            size="xs"
+                            variant="outline"
+                            disabled={busy}
+                            onPress={() => void handleLeaseTransition(lease.id, "release")}
+                            colors={colors}
+                            palette={palette}
+                          />
+                        </View>
+                      ))}
                     </View>
-                  ))}
-                  {hostLiveSessions.map((sess) => (
-                    <View
-                      key={`${sess.serverId}:${sess.agentId}`}
-                      style={{
-                        flexDirection: "row",
-                        justifyContent: "space-between",
-                        alignItems: "center",
-                        paddingHorizontal: 10,
-                        paddingVertical: 6,
-                        borderRadius: 7,
-                        backgroundColor: palette.subtle,
-                      }}
-                    >
-                      <Text style={{ fontSize: 12, color: colors.foreground, flex: 1 }}>
-                        {sess.title || sess.agentId.slice(0, 10)}
+                  ) : null}
+                  {hostLiveSessions.length > 0 ? (
+                    <View style={{ gap: 6 }}>
+                      <Text style={{ fontSize: 11, fontWeight: "600", color: colors.foregroundMuted }}>
+                        该主机活跃会话（实时观测，未申请资源配额 · {hostLiveSessions.length}）
                       </Text>
-                      <Text style={{ fontSize: 11, fontFamily: MONO_FONT, color: colors.statusSuccess }}>
-                        {sess.provider || "agent"} · {sess.status}
-                      </Text>
+                      {hostLiveSessions.map((sess) => (
+                        <View
+                          key={`${sess.serverId}:${sess.agentId}`}
+                          style={{
+                            flexDirection: "row",
+                            justifyContent: "space-between",
+                            alignItems: "center",
+                            paddingHorizontal: 10,
+                            paddingVertical: 6,
+                            borderRadius: 7,
+                            backgroundColor: palette.subtle,
+                          }}
+                        >
+                          <Text style={{ fontSize: 12, color: colors.foreground, flex: 1 }}>
+                            {sess.title || sess.agentId.slice(0, 10)}
+                          </Text>
+                          <Text style={{ fontSize: 11, fontFamily: MONO_FONT, color: colors.statusSuccess }}>
+                            {sess.provider || "agent"} · {sess.status}
+                          </Text>
+                        </View>
+                      ))}
                     </View>
-                  ))}
+                  ) : null}
                 </>
               )}
             </View>
@@ -825,11 +850,16 @@ export function ResourcesScreen({
 
           {/* Layer 3: Background Jobs & Artifacts */}
           {occupancyTab === "jobs" ? (
-            <View style={{ gap: 6 }}>
-            {jobLeases.length === 0 && hostComputations.length === 0 ? (
-              <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>当前无后台任务或大文件产物占用</Text>
-            ) : (
-              <>
+            <View style={{ gap: 8 }}>
+              {jobLeases.length === 0 && hostComputations.length === 0 ? (
+                <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>当前无后台任务或大文件产物占用</Text>
+              ) : (
+                <>
+                  {jobLeases.length > 0 ? (
+                    <Text style={{ fontSize: 11, fontWeight: "600", color: colors.foregroundMuted }}>
+                      已申请的资源占用 ({jobLeases.length})
+                    </Text>
+                  ) : null}
                 {jobLeases.map((lease) => {
                   const g = goalsById.get(lease.issueId);
                   const spillTargetConfigured = Boolean((lease.yieldHint?.target ?? res.spillTarget ?? "").trim());
@@ -905,7 +935,12 @@ export function ResourcesScreen({
                     </View>
                   );
                 })}
-                {hostComputations.map(({ goal, task }) => (
+                  {hostComputations.length > 0 ? (
+                    <Text style={{ fontSize: 11, fontWeight: "600", color: colors.foregroundMuted, marginTop: jobLeases.length > 0 ? 4 : 0 }}>
+                      该主机运行中后台任务（实时观测，未申请资源配额 · {hostComputations.length}）
+                    </Text>
+                  ) : null}
+                  {hostComputations.map(({ goal, task }) => (
                   <View
                     key={`${goal.id}:${task.id}`}
                     style={{

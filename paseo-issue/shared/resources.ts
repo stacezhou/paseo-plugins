@@ -327,6 +327,39 @@ export function parseResourceNumber(identifier: string | undefined | null): numb
   return match ? Number(match[1]) : 0;
 }
 
+/**
+ * Resolves the canonical Paseo serverId associated with a resource (from `hostId` or `scope: "host:<id>"`).
+ * Returns null if the resource is not bound to a specific host (fail-closed).
+ */
+export function resolveResourceHostId(
+  res: Pick<ResourceDefinition, "hostId" | "scope">,
+  selfHostId?: string | null,
+): string | null {
+  const raw =
+    res.hostId?.trim() ||
+    (res.scope.startsWith("host:") ? res.scope.slice("host:".length).trim() : "");
+  if (!raw) return null;
+  if (raw === "local") return selfHostId?.trim() || "local";
+  return raw;
+}
+
+/**
+ * Checks whether a live session or background computation running on `targetServerId`
+ * belongs to the given `paseo_host` resource. Fail-closed when host identity is missing.
+ */
+export function matchesResourceHost(
+  res: Pick<ResourceDefinition, "kind" | "hostId" | "scope">,
+  targetServerId: string | null | undefined,
+  selfHostId?: string | null,
+): boolean {
+  if (res.kind !== "paseo_host") return false;
+  const expected = resolveResourceHostId(res, selfHostId);
+  const rawActual = targetServerId?.trim();
+  if (!expected || !rawActual) return false;
+  const actual = rawActual === "local" ? selfHostId?.trim() || "local" : rawActual;
+  return expected === actual;
+}
+
 export function formatQuotaResetLabel(resetAt: string | null | undefined, nowMs = Date.now()): string | null {
   if (!resetAt) return null;
   const ts = Date.parse(resetAt);

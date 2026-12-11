@@ -123,6 +123,7 @@ function ResourcesStandaloneScreen(props: PluginScreenProps) {
         <ResourcesScreen
           goals={snapshot?.goals ?? []}
           liveSessions={snapshot?.liveSessions ?? {}}
+          selfHostId={snapshot?.selfHostId ?? props.host.id}
           colors={colors}
           palette={palette}
         />

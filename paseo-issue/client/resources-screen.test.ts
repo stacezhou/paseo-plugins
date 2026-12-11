@@ -28,6 +28,7 @@ function mount(
     snapshot: resources.ResourceSnapshot;
     goals?: Goal[];
     liveSessions?: Record<string, LiveSession>;
+    selfHostId?: string | null;
   },
 ) {
   let stateSlots: any[] = [];
@@ -134,6 +135,7 @@ function mount(
     const tree = Comp({
       goals: initial.goals ?? [],
       liveSessions: initial.liveSessions ?? {},
+      selfHostId: initial.selfHostId ?? "local",
       onOpenResources: () => calls.push({ fn: "openResources", args: [] }),
       colors,
       palette,
@@ -406,8 +408,10 @@ describe("ResourcesScreen Alerts/List tabs, Detail page & Agent registration", (
 
     const jobsTab = view.find("Pressable", (n) => n.props.accessibilityRole === "tab" && textOf(n).includes("后台任务"));
     jobsTab.props.onPress();
-    assert.match(view.text, /LoRA 微调后台作业/);
+    // job-train is already covered by explicit lease l-job-1 (deduped from hostComputations)
+    assert.match(view.text, /已申请的资源占用 \(1\)/);
     assert.match(view.text, /训练缓存目录/);
+    assert.doesNotMatch(view.text, /LoRA 微调后台作业/);
 
     // Spill disabled when no target configured
     const spillBtn = view.find("ActionBtn", (n) => n.props.label === "转存慢盘(未配目标)");
@@ -443,5 +447,72 @@ describe("ResourcesScreen Alerts/List tabs, Detail page & Agent registration", (
     assert.match(view.text, /R-2 额度紧张/);
     const scroller = view.find("ScrollView", (n) => n.props.style?.maxHeight === 220);
     assert.ok(scroller);
+  });
+
+  it("matches paseo_host live sessions and background tasks strictly by hostId/serverId and deduplicates leased owners", () => {
+    const now = "2026-12-12T03:00:00.000Z";
+    const mkHost = (id: string, identifier: string, name: string, hostId: string): resources.ResourceDefinition => ({
+      id,
+      identifier,
+      name,
+      scope: `host:${hostId}`,
+      kind: "paseo_host",
+      unit: "GB",
+      capacity: 200,
+      safetyMargin: 20,
+      spillTarget: null,
+      hostId,
+      agentProviders: ["codex"],
+      resetAt: null,
+      probe: { type: "builtin:paseo-host", path: "/", timeoutMs: 8000 },
+      enabled: true,
+      createdAt: now,
+      updatedAt: now,
+    });
+
+    const fixture = makeFixture();
+    fixture.snapshot.resources = [
+      mkHost("mbp", "R-3", "MacBook Pro", "srv-mbp"),
+      mkHost("mba", "R-4", "MacBook Air", "srv-mba"),
+      mkHost("h20", "R-6", "ram-m13-h20", "srv-h20"),
+    ];
+    fixture.snapshot.leases = [];
+    fixture.snapshot.queueOrder = { mbp: [], mba: [], h20: [] };
+    fixture.liveSessions = {
+      "srv-mbp:ag-mbp": {
+        serverId: "srv-mbp",
+        agentId: "ag-mbp",
+        title: "MBP 活跃会话",
+        provider: "codex",
+        status: "running",
+        pendingPermissionId: null,
+      } as unknown as LiveSession,
+    };
+    fixture.goals[0].tasks[0].serverId = "srv-mbp";
+
+    const view = mount("ResourcesScreen", { ...fixture, selfHostId: "srv-mbp" });
+
+    // Open R-3 (MacBook Pro): MUST show MBP session and MBP background task
+    view.find("Pressable", (n) => n.props.accessibilityLabel?.includes("R-3")).props.onPress();
+    view.find("Pressable", (n) => n.props.accessibilityRole === "tab" && textOf(n).includes("会话")).props.onPress();
+    assert.match(view.text, /MBP 活跃会话/);
+    assert.match(view.text, /该主机活跃会话（实时观测，未申请资源配额 · 1）/);
+    view.find("Pressable", (n) => n.props.accessibilityRole === "tab" && textOf(n).includes("后台任务")).props.onPress();
+    assert.match(view.text, /LoRA 微调后台作业/);
+
+    // Go back and open R-4 (MacBook Air): MUST NOT show MBP session or task
+    view.clickBtn("← 返回");
+    view.find("Pressable", (n) => n.props.accessibilityLabel?.includes("R-4")).props.onPress();
+    view.find("Pressable", (n) => n.props.accessibilityRole === "tab" && textOf(n).includes("会话")).props.onPress();
+    assert.doesNotMatch(view.text, /MBP 活跃会话/);
+    assert.match(view.text, /当前无活跃 Agent 会话占用/);
+    view.find("Pressable", (n) => n.props.accessibilityRole === "tab" && textOf(n).includes("后台任务")).props.onPress();
+    assert.doesNotMatch(view.text, /LoRA 微调后台作业/);
+
+    // Go back and open R-6 (ram-m13-h20): MUST NOT show MBP session or task
+    view.clickBtn("← 返回");
+    view.find("Pressable", (n) => n.props.accessibilityLabel?.includes("R-6")).props.onPress();
+    view.find("Pressable", (n) => n.props.accessibilityRole === "tab" && textOf(n).includes("会话")).props.onPress();
+    assert.doesNotMatch(view.text, /MBP 活跃会话/);
   });
 });

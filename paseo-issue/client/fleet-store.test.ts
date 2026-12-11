@@ -232,11 +232,13 @@ describe("multi-host goals", () => {
     const dummyClient = { rpc: (async () => hubSnap) as NonNullable<TrackerHost["client"]>["rpc"] };
     store.register("srv_a", "Host A", dummyClient).update(hubSnap);
     store.register("srv_b", "Host B", dummyClient).update(hubSnap);
-    store.register("srv_c", "Host C", dummyClient).update(hubSnap);
+    const isolated = store.register("srv_isolated", "Host Isolated", dummyClient);
+    isolated.fail(new Error("fetch failed"));
 
     const merged = mergeFleet(store.read(), null);
     assert.ok(merged);
     assert.equal(merged.goals.length, 2);
+    assert.equal(merged.error, null);
     assert.deepEqual(
       merged.goals.map((g) => g.title),
       ["Shared Issue 1", "Shared Issue 2"],

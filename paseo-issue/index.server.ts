@@ -68,6 +68,7 @@ export default function contribute(server: PluginServerContext) {
 
   let hubRuntime: HubRuntime | null = null;
   let activeHubKey = "";
+  let lastHubSnapshot: ReturnType<GoalTrackerEngine["snapshot"]> | null = null;
 
   const rememberPaseo = (paseo: PaseoApi | undefined) => {
     if (paseo) {
@@ -194,7 +195,24 @@ export default function contribute(server: PluginServerContext) {
   server.handle(getSnapshot, async (_input, context) => {
     rememberPaseo(context.paseo);
     await refreshHubConfig();
-    if (hubRuntime) return (await hubRuntime.rpc.call("getSnapshot", {})) as ReturnType<GoalTrackerEngine["snapshot"]>;
+    if (hubRuntime) {
+      try {
+        const snap = (await hubRuntime.rpc.call("getSnapshot", {})) as ReturnType<GoalTrackerEngine["snapshot"]>;
+        lastHubSnapshot = snap;
+        return snap;
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        const fallback = lastHubSnapshot ?? {
+          selfHostId: "issue-hub",
+          selfHostLabel: "Issue Hub",
+          hosts: [],
+          goals: [],
+          liveSessions: {},
+          error: null,
+        };
+        return { ...fallback, error: message };
+      }
+    }
     const inst = await requireTracker();
     return inst.syncFleet(context.paseo).catch(() => inst.snapshot());
   });

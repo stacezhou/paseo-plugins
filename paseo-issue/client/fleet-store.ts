@@ -263,6 +263,9 @@ export function mergeFleet(hosts: readonly TrackerHost[], hostId: string | null)
   for (const host of hosts) {
     directory.set(host.hostId, { serverId: host.hostId, label: host.label, self: false, status: host.client ? "online" : "offline" });
   }
+  const hasHealthyHubSnapshot = snapshots.some(
+    ({ host }) => Boolean(host.sourceHubId) && Boolean(host.client) && !host.error,
+  );
   return {
     selfHostId: hostId ?? snapshots[0].host.hostId,
     selfHostLabel: selected[0]?.label ?? "",
@@ -273,6 +276,10 @@ export function mergeFleet(hosts: readonly TrackerHost[], hostId: string | null)
       return goal.priority === priority ? goal : { ...goal, priority };
     })),
     liveSessions,
-    error: selected.filter((h) => h.error).map((h) => `${h.label}: ${h.error}`).join("；") || null,
+    // When a healthy central Issue Hub snapshot is already loaded, suppress redundant
+    // proxy/network errors from other isolated daemons so users aren't confused by noise.
+    error: hasHealthyHubSnapshot
+      ? null
+      : selected.filter((h) => h.error).map((h) => `${h.label}: ${h.error}`).join("；") || null,
   };
 }

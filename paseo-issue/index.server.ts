@@ -29,7 +29,7 @@ import {
   isHubConfigured,
   subscribeHubClientSnapshots,
 } from "./server/hub-client.ts";
-import { openGoalStore, type GoalStore } from "./server/store.ts";
+import { openSqliteIssueStore, type SqliteIssueStore } from "./server/sqlite-store.ts";
 import { GoalTrackerEngine } from "./server/tracker.ts";
 import { createPollingTask } from "./server/computation-monitor.ts";
 import { createGoalNotifier } from "./server/notifications.ts";
@@ -61,7 +61,7 @@ export default function contribute(server: PluginServerContext) {
 
   const fleet = new FleetBridge();
   let tracker: GoalTrackerEngine | null = null;
-  let store: GoalStore | null = null;
+  let store: SqliteIssueStore | null = null;
   let cachedPaseo: PaseoApi | null = null;
   let disposed = false;
 
@@ -136,7 +136,7 @@ export default function contribute(server: PluginServerContext) {
   void refreshHubConfig();
 
   const ready = (async () => {
-    const opened = await openGoalStore(storeDir);
+    const opened = await openSqliteIssueStore(storeDir);
     if (disposed) {
       await opened.close();
       return null;

@@ -1,6 +1,7 @@
 import type { PluginClientContext } from "@getpaseo/plugin/client";
 import type { TrackerSnapshot } from "../shared/contracts.ts";
 import {
+  applyTrackerDelta,
   HUB_RPC_DEFINITIONS,
   hubPingOutputSchema,
   hubRpcEnvelopeSchema,
@@ -90,6 +91,7 @@ export function connectDirectIssueHub(
   let pingTimer: ReturnType<typeof setInterval> | null = null;
   let attempt = 0;
   let revision = 0;
+  let latestSnapshot: TrackerSnapshot | null = null;
 
   const clientAdapter = createHubRpcAdapter(normalized);
   const registration = store.register(ISSUE_HUB_HOST_ID, "Issue Hub", clientAdapter);
@@ -97,6 +99,7 @@ export function connectDirectIssueHub(
 
   const apply = (snapshot: TrackerSnapshot) => {
     if (stopped) return;
+    latestSnapshot = snapshot;
     onSnapshot(snapshot);
     registration.update(snapshot);
   };
@@ -167,6 +170,15 @@ export function connectDirectIssueHub(
       } else if (msg.type === "client.snapshot") {
         revision += 1;
         apply(msg.snapshot);
+      } else if (msg.type === "client.delta") {
+        revision += 1;
+        if (latestSnapshot) {
+          apply(applyTrackerDelta(latestSnapshot, msg.delta));
+        } else {
+          void invokeHubRpc(normalized, "getSnapshot", {})
+            .then((snap) => apply(snap as TrackerSnapshot))
+            .catch(() => undefined);
+        }
       }
     });
 

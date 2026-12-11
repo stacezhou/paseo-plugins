@@ -1,4 +1,5 @@
 import { z } from "zod";
+import type { Goal, LiveSession, TrackerSnapshot } from "./contracts.ts";
 import {
   addGoalComment,
   approveSessionPermission,
@@ -322,6 +323,21 @@ export const clientToHubMessageSchema = z.discriminatedUnion("type", [
 
 export type ClientToHubMessage = z.output<typeof clientToHubMessageSchema>;
 
+export const trackerDeltaSchema = z.object({
+  revision: z.number().int().nonnegative(),
+  selfHostId: z.string().optional(),
+  selfHostLabel: z.string().optional(),
+  hosts: z.array(hostInfoSchema).optional(),
+  upsertedGoals: z.array(goalSchema).optional(),
+  removedGoalIds: z.array(z.string()).optional(),
+  goalOrder: z.array(z.string()).optional(),
+  upsertedSessions: z.record(z.string(), liveSessionSchema).optional(),
+  removedSessionKeys: z.array(z.string()).optional(),
+  error: z.string().nullable().optional(),
+});
+
+export type TrackerDelta = z.output<typeof trackerDeltaSchema>;
+
 export const hubToClientMessageSchema = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("client.auth_ok"),
@@ -333,7 +349,12 @@ export const hubToClientMessageSchema = z.discriminatedUnion("type", [
   }),
   z.object({
     type: z.literal("client.snapshot"),
+    revision: z.number().int().nonnegative().optional(),
     snapshot: trackerSnapshotSchema,
+  }),
+  z.object({
+    type: z.literal("client.delta"),
+    delta: trackerDeltaSchema,
   }),
   z.object({
     type: z.literal("pong"),
@@ -342,6 +363,185 @@ export const hubToClientMessageSchema = z.discriminatedUnion("type", [
 ]);
 
 export type HubToClientMessage = z.output<typeof hubToClientMessageSchema>;
+
+// ============================================================================
+// 6. Incremental Snapshot Delta & Daemon Sync Pruning Helpers
+// ============================================================================
+
+export function computeTrackerDelta(
+  prev: TrackerSnapshot,
+  next: TrackerSnapshot,
+  revision: number,
+): TrackerDelta | null {
+  const delta: TrackerDelta = { revision };
+  let changed = false;
+
+  if (prev.selfHostId !== next.selfHostId) {
+    delta.selfHostId = next.selfHostId;
+    changed = true;
+  }
+  if (prev.selfHostLabel !== next.selfHostLabel) {
+    delta.selfHostLabel = next.selfHostLabel;
+    changed = true;
+  }
+  if (prev.error !== next.error) {
+    delta.error = next.error;
+    changed = true;
+  }
+  if (JSON.stringify(prev.hosts) !== JSON.stringify(next.hosts)) {
+    delta.hosts = next.hosts;
+    changed = true;
+  }
+
+  // Diff goals
+  const prevGoals = new Map<string, string>(prev.goals.map((g) => [g.id, JSON.stringify(g)]));
+  const nextIds = new Set<string>();
+  const upsertedGoals: Goal[] = [];
+  for (const g of next.goals) {
+    nextIds.add(g.id);
+    if (prevGoals.get(g.id) !== JSON.stringify(g)) {
+      upsertedGoals.push(g);
+    }
+  }
+  const removedGoalIds: string[] = [];
+  for (const id of prevGoals.keys()) {
+    if (!nextIds.has(id)) removedGoalIds.push(id);
+  }
+  if (upsertedGoals.length > 0) {
+    delta.upsertedGoals = upsertedGoals;
+    changed = true;
+  }
+  if (removedGoalIds.length > 0) {
+    delta.removedGoalIds = removedGoalIds;
+    changed = true;
+  }
+  const prevOrder = prev.goals.map((g) => g.id);
+  const nextOrder = next.goals.map((g) => g.id);
+  if (prevOrder.length !== nextOrder.length || prevOrder.some((id, idx) => id !== nextOrder[idx])) {
+    delta.goalOrder = nextOrder;
+    changed = true;
+  }
+
+  // Diff liveSessions
+  const upsertedSessions: Record<string, LiveSession> = {};
+  let hasUpsertedSessions = false;
+  for (const [key, session] of Object.entries(next.liveSessions)) {
+    const oldSession = prev.liveSessions[key];
+    if (!oldSession || JSON.stringify(oldSession) !== JSON.stringify(session)) {
+      upsertedSessions[key] = session;
+      hasUpsertedSessions = true;
+    }
+  }
+  const removedSessionKeys: string[] = [];
+  for (const key of Object.keys(prev.liveSessions)) {
+    if (!(key in next.liveSessions)) removedSessionKeys.push(key);
+  }
+  if (hasUpsertedSessions) {
+    delta.upsertedSessions = upsertedSessions;
+    changed = true;
+  }
+  if (removedSessionKeys.length > 0) {
+    delta.removedSessionKeys = removedSessionKeys;
+    changed = true;
+  }
+
+  return changed ? delta : null;
+}
+
+export function applyTrackerDelta(base: TrackerSnapshot, delta: TrackerDelta): TrackerSnapshot {
+  const goalMap = new Map<string, Goal>(base.goals.map((g) => [g.id, g]));
+  if (delta.removedGoalIds) {
+    for (const id of delta.removedGoalIds) goalMap.delete(id);
+  }
+  if (delta.upsertedGoals) {
+    for (const g of delta.upsertedGoals) goalMap.set(g.id, g);
+  }
+
+  let goals: Goal[];
+  if (delta.goalOrder) {
+    const ordered: Goal[] = [];
+    const seen = new Set<string>();
+    for (const id of delta.goalOrder) {
+      const g = goalMap.get(id);
+      if (g) {
+        ordered.push(g);
+        seen.add(id);
+      }
+    }
+    for (const [id, g] of goalMap) {
+      if (!seen.has(id)) ordered.push(g);
+    }
+    goals = ordered;
+  } else {
+    goals = Array.from(goalMap.values());
+  }
+
+  let liveSessions = base.liveSessions;
+  if (delta.removedSessionKeys || delta.upsertedSessions) {
+    const nextSessions: Record<string, LiveSession> = { ...base.liveSessions };
+    if (delta.removedSessionKeys) {
+      for (const key of delta.removedSessionKeys) delete nextSessions[key];
+    }
+    if (delta.upsertedSessions) {
+      for (const [key, session] of Object.entries(delta.upsertedSessions)) {
+        nextSessions[key] = session;
+      }
+    }
+    liveSessions = nextSessions;
+  }
+
+  return {
+    selfHostId: delta.selfHostId ?? base.selfHostId,
+    selfHostLabel: delta.selfHostLabel ?? base.selfHostLabel,
+    hosts: delta.hosts ?? base.hosts,
+    goals,
+    liveSessions,
+    error: delta.error !== undefined ? delta.error : base.error,
+  };
+}
+
+const RELEVANT_LABEL_KEYS = new Set(["paseo.parent-agent-id", "paseo.parent-server-id"]);
+const STALE_CLOSED_AGENT_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+
+function isRelevantMetadataKey(key: string): boolean {
+  return key.startsWith("paseo-goal.") || key.startsWith("paseo-issue.");
+}
+
+export function pruneDiscoveredAgentForHub(agent: HubDiscoveredAgent): HubDiscoveredAgent {
+  const metadata: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(agent.metadata ?? {})) {
+    if (isRelevantMetadataKey(k)) metadata[k] = v;
+  }
+  const labels: Record<string, string> = {};
+  for (const [k, v] of Object.entries(agent.labels ?? {})) {
+    if (RELEVANT_LABEL_KEYS.has(k)) labels[k] = v;
+  }
+  return { ...agent, metadata, labels };
+}
+
+export function filterAndPruneAgentsForHubSync(
+  agents: readonly HubDiscoveredAgent[],
+  sessions: readonly LiveSession[],
+  nowMs = Date.now(),
+): { agents: HubDiscoveredAgent[]; sessions: LiveSession[] } {
+  const keptAgents: HubDiscoveredAgent[] = [];
+  const keptAgentIds = new Set<string>();
+
+  for (const raw of agents) {
+    const pruned = pruneDiscoveredAgentForHub(raw);
+    if (pruned.status === "closed") {
+      const hasBindingMeta = Object.keys(pruned.metadata).length > 0;
+      const lastTs = pruned.lastActivityAt ? Date.parse(pruned.lastActivityAt) : NaN;
+      const isRecent = Number.isFinite(lastTs) && nowMs - lastTs <= STALE_CLOSED_AGENT_MAX_AGE_MS;
+      if (!hasBindingMeta && !isRecent) continue;
+    }
+    keptAgents.push(pruned);
+    keptAgentIds.add(pruned.agentId);
+  }
+
+  const keptSessions = sessions.filter((s) => s.status !== "closed" || keptAgentIds.has(s.agentId));
+  return { agents: keptAgents, sessions: keptSessions };
+}
 
 // Re-export commonly used schemas for convenience
 export { goalInputSchema, goalPatchSchema, goalTimelineEntrySchema, goalTimelineListOutputSchema };

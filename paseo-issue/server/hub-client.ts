@@ -4,6 +4,8 @@ import type {
   TrackerSnapshot,
 } from "../shared/contracts.ts";
 import {
+  applyTrackerDelta,
+  filterAndPruneAgentsForHubSync,
   HUB_RPC_DEFINITIONS,
   REMOTE_CONTROL_HOST_COMMANDS,
   hubPingOutputSchema,
@@ -109,6 +111,7 @@ export function subscribeHubClientSnapshots(
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   let pingTimer: ReturnType<typeof setInterval> | null = null;
   let attempt = 0;
+  let latestSnapshot: TrackerSnapshot | null = null;
 
   const scheduleReconnect = () => {
     if (stopped || reconnectTimer) return;
@@ -165,7 +168,13 @@ export function subscribeHubClientSnapshots(
         stopped = true;
         socket.close();
       } else if (msg.type === "client.snapshot") {
+        latestSnapshot = msg.snapshot;
         onSnapshot(msg.snapshot);
+      } else if (msg.type === "client.delta") {
+        if (latestSnapshot) {
+          latestSnapshot = applyTrackerDelta(latestSnapshot, msg.delta);
+          onSnapshot(latestSnapshot);
+        }
       }
     });
 
@@ -314,11 +323,12 @@ export class HubDaemonAgent {
       this.serverId = selfId;
       this.hostLabel = res.selfHost.label;
     }
-    // Only report this daemon's OWN local agents/sessions to prevent duplicates across fleet.
-    const localAgents = res.discovered.filter((a) => a.serverId === selfId || a.serverId === "local");
-    const localSessions = Object.values(res.liveSessions).filter(
+    // Only report this daemon's OWN local agents/sessions, pruning unrelated metadata/labels and stale closed agents.
+    const ownAgents = res.discovered.filter((a) => a.serverId === selfId || a.serverId === "local");
+    const ownSessions = Object.values(res.liveSessions).filter(
       (s) => s.serverId === selfId || s.serverId === "local",
     );
+    const { agents: localAgents, sessions: localSessions } = filterAndPruneAgentsForHubSync(ownAgents, ownSessions);
     this.hasActiveSessions = localSessions.some(
       (s) => s.status === "running" || s.status === "initializing",
     );

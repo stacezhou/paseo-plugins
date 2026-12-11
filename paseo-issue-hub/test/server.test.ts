@@ -1,6 +1,12 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { WebSocket } from "ws";
+import {
+  applyTrackerDelta,
+  computeTrackerDelta,
+  filterAndPruneAgentsForHubSync,
+  type HubDiscoveredAgent,
+} from "../../paseo-issue/shared/hub-protocol.ts";
 import { SqliteIssueStore } from "../src/sqlite-store.ts";
 import { createIssueHubServer } from "../src/server.ts";
 
@@ -94,10 +100,13 @@ describe("paseo-issue-hub server", () => {
       const initialSnap = await initialSnapPromise;
       assert.equal(initialSnap.type, "client.snapshot");
 
-      // 4. Create an issue via HTTP RPC and verify WS client receives updated snapshot
-      const updatedSnapPromise = waitForMessage(
+      // 4. Create an issue via HTTP RPC and verify WS client receives incremental client.delta
+      const updatedDeltaPromise = waitForMessage(
         clientWs,
-        (m) => m.type === "client.snapshot" && Array.isArray((m.snapshot as { goals?: unknown[] })?.goals) && (m.snapshot as { goals: unknown[] }).goals.length === 1,
+        (m) =>
+          m.type === "client.delta" &&
+          Array.isArray((m.delta as { upsertedGoals?: unknown[] })?.upsertedGoals) &&
+          (m.delta as { upsertedGoals: unknown[] }).upsertedGoals.length === 1,
       );
       const saveRes = await fetch(`${baseUrl}/api/rpc/saveGoal`, {
         method: "POST",
@@ -111,7 +120,7 @@ describe("paseo-issue-hub server", () => {
       const saveBody = (await saveRes.json()) as { ok: boolean; data: { goals: Array<{ id: string; identifier: string }> } };
       assert.equal(saveBody.ok, true);
       assert.equal(saveBody.data.goals[0].identifier, "G-1");
-      await updatedSnapPromise;
+      await updatedDeltaPromise;
 
       // 5. Approve permission via Hub RPC -> routed to srv_air over WS
       const approveRes = await fetch(`${baseUrl}/api/rpc/approveSessionPermission`, {
@@ -192,9 +201,18 @@ describe("paseo-issue-hub server", () => {
       await initialSnap;
 
       let broadcastCount = 0;
+      let lastDeltaGoals = 0;
       clientWs.on("message", (raw) => {
-        const msg = JSON.parse(raw.toString("utf8")) as { type?: string };
-        if (msg.type === "client.snapshot") broadcastCount += 1;
+        const msg = JSON.parse(raw.toString("utf8")) as {
+          type?: string;
+          delta?: { upsertedGoals?: unknown[] };
+        };
+        if (msg.type === "client.snapshot" || msg.type === "client.delta") {
+          broadcastCount += 1;
+          if (msg.type === "client.delta") {
+            lastDeltaGoals = msg.delta?.upsertedGoals?.length ?? 0;
+          }
+        }
       });
 
       // Send 3 identical empty host.sync frames -> should not spam client broadcasts
@@ -204,7 +222,7 @@ describe("paseo-issue-hub server", () => {
       await new Promise((r) => setTimeout(r, 200));
       assert.equal(broadcastCount, 0);
 
-      // Burst 3 rapid issue creates -> should coalesce into 1 broadcast frame
+      // Burst 3 rapid issue creates -> should coalesce into 1 client.delta frame
       await Promise.all([1, 2, 3].map((n) =>
         fetch(`${baseUrl}/api/rpc/saveGoal`, {
           method: "POST",
@@ -217,10 +235,77 @@ describe("paseo-issue-hub server", () => {
       ));
       await new Promise((r) => setTimeout(r, 220));
       assert.equal(broadcastCount, 1);
+      assert.equal(lastDeltaGoals, 3);
     } finally {
       hostWs?.close();
       clientWs?.close();
       await hub.close();
     }
+  });
+
+  it("prunes unrelated metadata/labels and stale closed agents in host.sync", () => {
+    const now = Date.parse("2026-12-11T12:00:00Z");
+    const baseAgent = (overrides: Partial<HubDiscoveredAgent>): HubDiscoveredAgent => ({
+      serverId: "srv_air",
+      hostLabel: "MacBook Air",
+      agentId: "a1",
+      workspaceId: "ws1",
+      workspaceName: "repo",
+      workspaceTitle: null,
+      agentTitle: null,
+      branch: "main",
+      title: "Session",
+      provider: "codex",
+      status: "idle",
+      requiresAttention: false,
+      attentionReason: null,
+      attentionTimestamp: null,
+      pendingPermissionId: null,
+      pendingPermissionTitle: null,
+      turnStartedAt: null,
+      lastActivityAt: "2026-12-11T11:00:00Z",
+      lastError: null,
+      lastUserMessage: null,
+      lastUserMessageAt: null,
+      parentSessionKey: null,
+      background: false,
+      labels: { "paseo.parent-agent-id": "p1", "unrelated.label": "huge-noise" },
+      metadata: { "paseo-goal.goalId": "goal-1", "huge.other.blob": "x".repeat(5000) },
+      ...overrides,
+    });
+
+    const active = baseAgent({ agentId: "a-active", status: "running" });
+    const staleClosedUnbound = baseAgent({
+      agentId: "a-stale",
+      status: "closed",
+      lastActivityAt: "2026-12-01T00:00:00Z",
+      metadata: { "other.key": "val" },
+    });
+    const staleClosedBound = baseAgent({
+      agentId: "a-bound-closed",
+      status: "closed",
+      lastActivityAt: "2026-12-01T00:00:00Z",
+      metadata: { "paseo-goal.goalId": "goal-1" },
+    });
+
+    const result = filterAndPruneAgentsForHubSync([active, staleClosedUnbound, staleClosedBound], [], now);
+    assert.deepEqual(result.agents.map((a) => a.agentId), ["a-active", "a-bound-closed"]);
+    assert.deepEqual(result.agents[0].metadata, { "paseo-goal.goalId": "goal-1" });
+    assert.deepEqual(result.agents[0].labels, { "paseo.parent-agent-id": "p1" });
+
+    // Round-trip delta check
+    const s1 = {
+      selfHostId: "issue-hub",
+      selfHostLabel: "Issue Hub",
+      hosts: [],
+      goals: [],
+      liveSessions: {},
+      error: null,
+    };
+    assert.equal(computeTrackerDelta(s1, s1, 1), null);
+    const s2 = { ...s1, error: "Temporary warning" };
+    const delta = computeTrackerDelta(s1, s2, 1);
+    assert.ok(delta);
+    assert.deepEqual(applyTrackerDelta(s1, delta), s2);
   });
 });

@@ -7,6 +7,7 @@ import { GoalTrackerEngine } from "../../paseo-issue/server/tracker.ts";
 import type { TrackerSnapshot } from "../../paseo-issue/shared/contracts.ts";
 import {
   clientToHubMessageSchema,
+  computeTrackerDelta,
   hostToHubMessageSchema,
   HUB_RPC_DEFINITIONS,
   hubRegisterComputationInputSchema,
@@ -120,7 +121,8 @@ export async function createIssueHubServer(options: IssueHubServerOptions): Prom
 
   const authedClients = new Set<WebSocket>();
   const broadcastCoalesceMs = options.broadcastCoalesceMs ?? 250;
-  let lastBroadcastJson = "";
+  let lastBroadcastSnapshot: TrackerSnapshot | null = null;
+  let broadcastRevision = 0;
   let pendingSnapshot: TrackerSnapshot | null = null;
   let broadcastTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -129,10 +131,24 @@ export async function createIssueHubServer(options: IssueHubServerOptions): Prom
     const snap = pendingSnapshot;
     pendingSnapshot = null;
     if (!snap || authedClients.size === 0) return;
-    const msg: HubToClientMessage = { type: "client.snapshot", snapshot: snap };
-    const serialized = JSON.stringify(msg);
-    if (serialized === lastBroadcastJson) return;
-    lastBroadcastJson = serialized;
+
+    let serialized: string;
+    if (lastBroadcastSnapshot) {
+      const delta = computeTrackerDelta(lastBroadcastSnapshot, snap, broadcastRevision + 1);
+      if (!delta) return;
+      broadcastRevision += 1;
+      lastBroadcastSnapshot = snap;
+      serialized = JSON.stringify({ type: "client.delta", delta } satisfies HubToClientMessage);
+    } else {
+      broadcastRevision += 1;
+      lastBroadcastSnapshot = snap;
+      serialized = JSON.stringify({
+        type: "client.snapshot",
+        revision: broadcastRevision,
+        snapshot: snap,
+      } satisfies HubToClientMessage);
+    }
+
     for (const ws of authedClients) {
       if (ws.readyState === 1) {
         ws.send(serialized);
@@ -493,14 +509,20 @@ export async function createIssueHubServer(options: IssueHubServerOptions): Prom
         }
         clearTimeout(authTimer);
         authed = true;
+        // Flush any pending delta for existing clients first so the new client joins cleanly at the latest state.
+        if (broadcastTimer) {
+          clearTimeout(broadcastTimer);
+          flushBroadcast();
+        }
+        const currentSnap = lastBroadcastSnapshot ?? tracker.snapshot();
+        lastBroadcastSnapshot = currentSnap;
         authedClients.add(ws);
         sendWs(ws, { type: "client.auth_ok", hubId });
-        const initialSerialized = JSON.stringify({
+        sendWs(ws, {
           type: "client.snapshot",
-          snapshot: tracker.snapshot(),
-        } satisfies HubToClientMessage);
-        lastBroadcastJson = initialSerialized;
-        if (ws.readyState === 1) ws.send(initialSerialized);
+          revision: broadcastRevision,
+          snapshot: currentSnap,
+        });
       }
     });
 

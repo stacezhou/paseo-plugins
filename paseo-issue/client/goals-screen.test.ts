@@ -87,6 +87,7 @@ function mountScreen(config: {
       if (id === "../shared/settings") return { goalSettings: {} };
       if (id === "../shared/priority") return priority;
       if (id === "./fleet-store") return fleet;
+      if (id === "./fleet-screen") return { fleetScreen: { open() {} } };
       if (id === "./fleet-tracker") return { useFleetGoalTracker: () => state.tracker };
       if (id === "./goal-detail") return { GoalDetail: "GoalDetail" };
       if (id === "./issue-priority-picker") return { IssuePriorityPicker: "IssuePriorityPicker" };

@@ -383,10 +383,10 @@ export function ModeSwitch({
   colors,
   palette,
 }: {
-  view: "inbox" | "issues" | "resources";
+  view: "inbox" | "issues";
   unreadCount: number;
   compact?: boolean;
-  onChange: (next: "inbox" | "issues" | "resources") => void;
+  onChange: (next: "inbox" | "issues") => void;
   colors: Colors;
   palette: GoalPalette;
 }) {
@@ -408,7 +408,6 @@ export function ModeSwitch({
         [
           { id: "inbox" as const, label: "Inbox", badge: unreadCount },
           { id: "issues" as const, label: "Issues", badge: 0 },
-          { id: "resources" as const, label: "资源", badge: 0 },
         ]
       ).map((item) => {
         const active = view === item.id;

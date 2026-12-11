@@ -11,8 +11,10 @@ import { SidebarRow } from "@getpaseo/plugin/client/ui";
 import { evaluateGoalRadar } from "./shared/health";
 import { AgentGoalPanel } from "./client/agent-goal-panel";
 import { clearTrackerSnapshot, setTrackerSnapshot } from "./client/goal-store";
-import { ResourceHostProvider, connectResourceTracker } from "./client/resource-store";
+import { ResourceHostProvider, connectResourceTracker, useResourceStore } from "./client/resource-store";
 import { GoalsScreen } from "./client/goals-screen";
+import { ResourcesScreen } from "./client/resources-screen";
+import { buildPalette } from "./client/theme";
 import { GoalWorkspaceBadge } from "./client/workspace-badge";
 import { fleetStore, mergeFleet } from "./client/fleet-store";
 import { fleetScreen } from "./client/fleet-screen";
@@ -70,6 +72,60 @@ function GoalsSidebarItem({ currentScreen, openScreen, theme }: PluginSidebarIte
   );
 }
 
+function ResourcesSidebarItem({ currentScreen, openScreen, theme }: PluginSidebarItemProps) {
+  const { snapshot } = useResourceStore();
+  let openProposals = 0;
+  let hasCritical = false;
+  let queuedCount = 0;
+
+  if (snapshot) {
+    for (const p of snapshot.proposals ?? []) {
+      if (p.status === "open") {
+        openProposals += 1;
+        if (p.severity === "critical") hasCritical = true;
+      }
+    }
+    for (const queue of Object.values(snapshot.queueOrder ?? {})) {
+      queuedCount += queue.length;
+    }
+  }
+
+  const trailing =
+    openProposals > 0 ? (
+      <CountTag
+        count={openProposals}
+        color={hasCritical ? theme.colors.statusDanger : theme.colors.statusWarning}
+        bg={theme.colors.surface2}
+      />
+    ) : queuedCount > 0 ? (
+      <CountTag count={queuedCount} color={theme.colors.statusWarning} bg={theme.colors.surface2} />
+    ) : undefined;
+
+  return (
+    <SidebarRow
+      icon="Cpu"
+      label="资源"
+      active={currentScreen?.screenId === "resources"}
+      onPress={() => openScreen({ screenId: "resources" })}
+      trailing={trailing}
+    />
+  );
+}
+
+function ResourcesStandaloneScreen(props: PluginScreenProps) {
+  const hosts = useSyncExternalStore(fleetStore.subscribe, fleetStore.read, fleetStore.read);
+  const snapshot = mergeFleet(hosts, null);
+  const colors = props.theme.colors;
+  const palette = buildPalette(colors);
+  return (
+    <ResourceHostProvider hostId={props.host.id}>
+      <View style={{ flex: 1, backgroundColor: palette.canvas }}>
+        <ResourcesScreen goals={snapshot?.goals ?? []} colors={colors} palette={palette} />
+      </View>
+    </ResourceHostProvider>
+  );
+}
+
 export default function contribute(client: PluginClientContext) {
   const disconnectTracker = connectFleetTracker(client, fleetStore, setTrackerSnapshot);
   const disconnectResources = connectResourceTracker(client);
@@ -108,7 +164,14 @@ export default function contribute(client: PluginClientContext) {
   const removeFleetScreen = fleetScreen.register(() => {
     const removeScreen = client.addScreen({ id: "goals", title: "目标", Component: BoundGoalsScreen });
     const removeSidebar = client.addSidebarHeaderItem({ id: "goals", title: "目标", Component: GoalsSidebarItem });
-    return () => { removeSidebar(); removeScreen(); };
+    const removeResourcesScreen = client.addScreen({ id: "resources", title: "资源", Component: ResourcesStandaloneScreen });
+    const removeResourcesSidebar = client.addSidebarHeaderItem({ id: "resources", title: "资源", Component: ResourcesSidebarItem });
+    return () => {
+      removeResourcesSidebar();
+      removeResourcesScreen();
+      removeSidebar();
+      removeScreen();
+    };
   }, (input) => client.openScreen(input));
   const removeAgentPanel = client.addAgentPanel({
     id: "goal-tracker",

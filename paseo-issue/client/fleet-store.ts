@@ -111,6 +111,15 @@ export interface TrackerHost {
   client: Pick<PluginClientContext, "rpc"> | null;
   snapshot: TrackerSnapshot | null;
   error: string | null;
+  sourceHubId?: string | null;
+}
+
+function detectSourceHubId(hostId: string, snapshot: TrackerSnapshot): string | null {
+  if (!snapshot.selfHostId || snapshot.selfHostId === "local" || snapshot.selfHostId === hostId) {
+    return null;
+  }
+  const hasSelfEntry = snapshot.hosts.some((h) => h.self && h.serverId === snapshot.selfHostId);
+  return hasSelfEntry ? null : snapshot.selfHostId;
 }
 
 export class FleetStore {
@@ -159,7 +168,12 @@ export class FleetStore {
     return {
       update: (snapshot: TrackerSnapshot) => {
         if (!active()) return;
-        current = { ...current, snapshot: scopeSnapshot(hostId, snapshot), error: snapshot.error };
+        current = {
+          ...current,
+          snapshot: scopeSnapshot(hostId, snapshot),
+          error: snapshot.error,
+          sourceHubId: detectSourceHubId(hostId, snapshot),
+        };
         publish();
       },
       fail: (error: unknown) => {
@@ -186,7 +200,16 @@ export class FleetStore {
   apply(hostId: string, client: TrackerHost["client"], snapshot: TrackerSnapshot): void {
     const host = this.allHosts.find((h) => h.hostId === hostId);
     if (host?.client !== client) return;
-    this.allHosts = this.allHosts.map((h) => h === host ? { ...h, snapshot: scopeSnapshot(hostId, snapshot), error: snapshot.error } : h);
+    this.allHosts = this.allHosts.map((h) =>
+      h === host
+        ? {
+            ...h,
+            snapshot: scopeSnapshot(hostId, snapshot),
+            error: snapshot.error,
+            sourceHubId: detectSourceHubId(hostId, snapshot),
+          }
+        : h,
+    );
     this.recomputeVisible();
   }
 }
@@ -199,8 +222,32 @@ export const fleetStore = globalFleet[FLEET] ?? (globalFleet[FLEET] = new FleetS
 
 export function mergeFleet(hosts: readonly TrackerHost[], hostId: string | null): TrackerSnapshot | null {
   const selected = hosts.filter((h) => !hostId || h.hostId === hostId);
-  const snapshots = selected.flatMap((h) => h.snapshot ? [{ host: h, snapshot: h.snapshot }] : []);
-  if (snapshots.length === 0) return null;
+  const rawSnapshots = selected.flatMap((h) => h.snapshot ? [{ host: h, snapshot: h.snapshot }] : []);
+  if (rawSnapshots.length === 0) return null;
+
+  // Deduplicate snapshots proxied from the same central Issue Hub across multiple daemons
+  // so issues are never duplicated N times when the client itself isn't in direct-Hub mode.
+  const snapshots: Array<{ host: TrackerHost; snapshot: TrackerSnapshot }> = [];
+  const hubIndexById = new Map<string, number>();
+  for (const item of rawSnapshots) {
+    const hubId = item.host.sourceHubId;
+    if (!hubId) {
+      snapshots.push(item);
+      continue;
+    }
+    const existingIdx = hubIndexById.get(hubId);
+    if (existingIdx === undefined) {
+      hubIndexById.set(hubId, snapshots.length);
+      snapshots.push(item);
+    } else {
+      const existing = snapshots[existingIdx];
+      const existingHealthy = Boolean(existing.host.client) && !existing.host.error;
+      const nextHealthy = Boolean(item.host.client) && !item.host.error;
+      if (!existingHealthy && nextHealthy) {
+        snapshots[existingIdx] = item;
+      }
+    }
+  }
   const liveSessions: TrackerSnapshot["liveSessions"] = {};
   const directory = new Map<string, TrackerSnapshot["hosts"][number]>();
   for (const { host, snapshot } of snapshots) {

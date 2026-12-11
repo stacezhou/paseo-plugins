@@ -55,14 +55,22 @@ export class HubRpcClient {
   }
 
   async call<M extends HubRpcMethod>(method: M, input: unknown = {}): Promise<unknown> {
-    const res = await fetch(`${this.hubUrl}/api/rpc/${method}`, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${this.password}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify(input ?? {}),
-    });
+    let res: Response;
+    try {
+      res = await fetch(`${this.hubUrl}/api/rpc/${method}`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${this.password}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify(input ?? {}),
+      });
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      throw new Error(
+        `无法连接 Issue Hub (${this.hubUrl})：${detail}。若此主机处于隔离网络，请清空该主机的 Hub 地址并改由可联网主机开启「联邦中继」。`,
+      );
+    }
     const text = await res.text();
     let parsedJson: unknown;
     try {

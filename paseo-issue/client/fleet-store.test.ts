@@ -212,6 +212,36 @@ describe("multi-host goals", () => {
     await createFleetGoalActions(store, "A", "B").refreshSessions();
     assert.equal(calls.at(-1)?.hostId, "B");
   });
+
+  it("deduplicates snapshots proxied from the same central Issue Hub across multiple daemons", () => {
+    const store = new FleetStore();
+    const hubSnap = trackerSnapshotSchema.parse({
+      selfHostId: "issue-hub",
+      selfHostLabel: "Issue Hub",
+      hosts: [
+        { serverId: "srv_a", label: "Host A", self: false, status: "online" },
+        { serverId: "srv_b", label: "Host B", self: false, status: "online" },
+      ],
+      goals: [
+        goalSchema.parse({ id: "g1", identifier: "G-1", title: "Shared Issue 1", createdAt: "2026-12-07", updatedAt: "2026-12-07" }),
+        goalSchema.parse({ id: "g2", identifier: "G-2", title: "Shared Issue 2", createdAt: "2026-12-07", updatedAt: "2026-12-07" }),
+      ],
+      liveSessions: {},
+      error: null,
+    });
+    const dummyClient = { rpc: (async () => hubSnap) as NonNullable<TrackerHost["client"]>["rpc"] };
+    store.register("srv_a", "Host A", dummyClient).update(hubSnap);
+    store.register("srv_b", "Host B", dummyClient).update(hubSnap);
+    store.register("srv_c", "Host C", dummyClient).update(hubSnap);
+
+    const merged = mergeFleet(store.read(), null);
+    assert.ok(merged);
+    assert.equal(merged.goals.length, 2);
+    assert.deepEqual(
+      merged.goals.map((g) => g.title),
+      ["Shared Issue 1", "Shared Issue 2"],
+    );
+  });
 });
 
 describe("goal session navigation", () => {

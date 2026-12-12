@@ -2,6 +2,6 @@
   "id": "paseo-plugin-manager",
   "name": "跨主机插件升级",
   "description": "在此主机检查和升级已连接主机上安装的指定插件。",
-  "build": [["npm", "ci", "--omit=dev", "--ignore-scripts", "--no-audit", "--no-fund"]],
+  "build": [["npm", "ci", "--omit=dev", "--replace-registry-host=never", "--ignore-scripts", "--no-audit", "--no-fund"]],
   "requirements": { "paseo": ">=0.21.1" }
 }

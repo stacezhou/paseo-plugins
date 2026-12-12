@@ -46,6 +46,8 @@ paseo plugin install github:stacezhou/paseo-plugins:paseo-plugin-manager
 
 Open **设置 → 插件 → 跨主机插件升级**, enter the plugin ID, then select **检查更新** to preview
 or **一键升级全部** to update immediately. A's daemon needs `paseo` and `npm` on PATH. SSH and Relay hosts use the saved route through A automatically.
+During installation and updates, the build downloads the locked packages from
+`registry.npmjs.org` without changing global npm settings.
 The optional address map lives at `$PASEO_HOME/paseo-plugin-manager/targets.json`
 (default home `~/.paseo`). Results persist in memory until the next run or reload.
 
@@ -56,7 +58,7 @@ Check the destinations with `paseo host ls --json`. Only hosts registered
 with A's daemon are included. Set `PASEO_HOME` if A uses a custom home.
 
 ```bash
-npm ci --prefix paseo-plugin-manager --omit=dev --ignore-scripts
+npm ci --prefix paseo-plugin-manager --omit=dev --ignore-scripts --replace-registry-host=never
 node scripts/update-plugin.mjs paseo-issue --check
 node scripts/update-plugin.mjs paseo-issue
 ```

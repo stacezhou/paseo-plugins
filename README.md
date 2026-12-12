@@ -45,7 +45,7 @@ paseo plugin install github:stacezhou/paseo-plugins:paseo-plugin-manager
 ```
 
 Open **设置 → 插件 → 跨主机插件升级**, enter the plugin ID, then select **检查更新** to preview
-or **一键升级全部** to update immediately. A's daemon needs `paseo` and `npm` on PATH. SSH and Relay hosts use the saved route through A automatically.
+or **一键升级全部** to update immediately. A's daemon needs `paseo` and `npm` on PATH. Registered hosts use the saved route through A automatically.
 During installation and updates, the build downloads the locked packages from
 `registry.npmjs.org` without changing global npm settings.
 The optional address map lives at `$PASEO_HOME/paseo-plugin-manager/targets.json`
@@ -63,17 +63,19 @@ node scripts/update-plugin.mjs paseo-issue --check
 node scripts/update-plugin.mjs paseo-issue
 ```
 
-The second command accepts updates without prompting. Each online host uses
+The last command accepts updates without prompting. Each online host uses
 its own configured source for the given plugin ID. Review those sources first.
 The script checks each server ID, processes up to four hosts at once, and
 skips A, duplicates, offline or disabled hosts, and missing or local-directory
 plugins. Failures are reported per host and set a nonzero exit code.
 
-SSH and Relay destinations use their registered server IDs through A.
-Direct TCP and WebSocket destinations still use the CLI. If you need to
+SSH, Relay, TCP and WebSocket destinations use their registered server IDs through A.
+For password-protected daemons, the manager authenticates to A using its local
+credential after checking the running daemon identity and listener. A handles
+remote authentication with the saved connection. If you need to
 override a route, supply a reachable endpoint such as a local forwarded port
-with `--targets targets.json`. This file overrides addresses only, it does
-not filter the host list. Use server IDs from `paseo host ls --json`.
+with `--targets targets.json`. Overrides use direct CLI connections and skip
+the saved route. They do not filter the host list. Use server IDs from `paseo host ls --json`.
 
 ```json
 {

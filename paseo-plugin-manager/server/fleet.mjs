@@ -1,4 +1,6 @@
 import { execFile } from "node:child_process";
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
 import { promisify } from "node:util";
 
 const run = promisify(execFile);
@@ -11,7 +13,7 @@ export async function paseo(args, timeout = 30000) {
     if (error.code === "ENOENT") throw new Error("paseo not found in PATH");
     let message;
     try {
-      message = JSON.parse(error.stdout).error?.message;
+      message = JSON.parse(error.stdout?.trim() || error.stderr).error?.message;
     } catch {
       // Transport errors can be plain text.
     }
@@ -35,16 +37,34 @@ async function directUpdate(host, endpoint, id, check, cli) {
   return describe(result, check);
 }
 
-// A host summary deliberately omits SSH credentials and Relay pairing data.
-// Ask the originating daemon to open its saved route instead of rebuilding it.
+// Only the local session to A may receive A's ephemeral credential. The SDK
+// opens a separate session to the destination using the saved host route.
+export function originOptions({ home, listen, serverId, pid }) {
+  const via = listen.replace(/^0\.0\.0\.0:/, "127.0.0.1:").replace(/^\[::\]:/, "[::1]:");
+  async function localCredential(endpoint) {
+    if (!home || !pid || !serverId || endpoint !== via) return null;
+    if (!/^(?:(?:127\.0\.0\.1|localhost|\[::1\]):\d+$|unix:\/\/\/|pipe:\/\/)/.test(via)) return null;
+    try {
+      const lock = JSON.parse(await readFile(join(home, "paseo.pid"), "utf8"));
+      if (lock.pid !== pid || lock.serverId !== serverId || lock.listen !== listen) return null;
+      const token = (await readFile(join(home, "local-credential"), "utf8")).trim();
+      return /^[A-Za-z0-9_-]{43}$/.test(token) ? token : null;
+    } catch {
+      return null;
+    }
+  }
+  return { via, localCredential };
+}
+
 async function openRoute(self, serverId) {
   const { createLeanHostClient, createHostTransportFactory } = await import("@getpaseo/client/node");
   const origin = self.listen ? self : await paseo(["daemon", "status"]);
   if (origin.serverId !== self.serverId || !origin.listen) {
     throw new Error("无法确认管理主机，请检查本机 Paseo CLI 和 PASEO_HOME");
   }
-  const via = origin.listen.replace(/^0\.0\.0\.0:/, "127.0.0.1:").replace(/^\[::\]:/, "[::1]:");
+  const { via, localCredential } = originOptions(origin);
   const transportFactory = createHostTransportFactory({ via, serverId }, undefined, {
+    localCredential,
     connectTimeoutMs: 15000,
   });
   return createLeanHostClient(via, {
@@ -106,9 +126,8 @@ export async function runFleet({ self, hosts, targets, id, check, report }, cli 
   async function worker() {
     for (const host of pendingIterator) {
       try {
-        const endpoint = targets[host.serverId] ?? host.targetDescription;
-        const routed = targets[host.serverId] == null && /^(ssh|relay):/.test(endpoint);
-        const { status, detail } = routed
+        const endpoint = targets[host.serverId];
+        const { status, detail } = endpoint == null
           ? await routedUpdate(self, host, id, check, open)
           : await directUpdate(host, endpoint, id, check, cli);
         report(host, status, detail);

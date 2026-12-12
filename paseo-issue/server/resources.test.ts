@@ -612,6 +612,151 @@ describe("M3 Exception Proposals & Speculative Branch Exploration", () => {
 
     await store.close();
   });
+
+  it("respects per-resource probe.intervalMs and allows manual forceSample override", async () => {
+    const store = new SqliteIssueStore(":memory:");
+    let clock = Date.parse("2026-12-12T10:00:00.000Z");
+    const counts: Record<string, number> = { fast: 0, slow: 0 };
+
+    const engine = new ResourceManagerEngine({
+      store,
+      getGoals: () => [],
+      now: () => clock,
+      seedDefaults: false,
+    });
+    engine.initialize();
+    engine.registerProbe("command", {
+      async sample(res, ctx) {
+        counts[res.id] = (counts[res.id] ?? 0) + 1;
+        return { total: 100, available: 80, sampledAt: ctx.nowIso };
+      },
+    });
+
+    engine.saveResource({
+      id: "fast",
+      name: "高频额度",
+      kind: "api_quota",
+      scope: "global",
+      unit: "%",
+      capacity: 100,
+      safetyMargin: 10,
+      probe: { type: "command", command: "echo fast", intervalMs: 10_000 },
+    });
+    engine.saveResource({
+      id: "slow",
+      name: "低频额度",
+      kind: "api_quota",
+      scope: "global",
+      unit: "%",
+      capacity: 100,
+      safetyMargin: 10,
+      probe: { type: "command", command: "echo slow", intervalMs: 300_000 },
+    });
+
+    await engine.pollProbesAndSample(false);
+    assert.deepEqual(counts, { fast: 1, slow: 1 });
+
+    // Advance 60s: fast (>=10s) polls again, slow (<300s) is skipped
+    clock += 60_000;
+    await engine.pollProbesAndSample(false);
+    assert.deepEqual(counts, { fast: 2, slow: 1 });
+
+    // Manual forceSample=true polls both immediately
+    clock += 1_000;
+    await engine.pollProbesAndSample(true);
+    assert.deepEqual(counts, { fast: 3, slow: 2 });
+
+    await store.close();
+  });
+
+  it("aggregates remote child host telemetry via Paseo federation and fails closed when offline", async () => {
+    const store = new SqliteIssueStore(":memory:");
+    let clock = Date.parse("2026-12-12T10:00:00.000Z");
+    let remoteOnline = true;
+    const published: string[] = [];
+
+    const engine = new ResourceManagerEngine({
+      store,
+      getGoals: () => [],
+      now: () => clock,
+      seedDefaults: false,
+      federation: {
+        getSelfHostId: () => "srv-hub",
+        getSelfHostLabel: () => "MacBook Pro",
+        fetchHostAvailableProviders: async () => ["codex"],
+        publishLocalHostTelemetry: async (t) => {
+          published.push(t.serverId);
+          return true;
+        },
+        fetchRemoteHostTelemetry: async (serverId) => {
+          if (!remoteOnline) {
+            return { online: false, hostLabel: "ram-m13-h20", providers: [], telemetry: null };
+          }
+          return {
+            online: true,
+            hostLabel: "ram-m13-h20",
+            providers: ["codex", "cursor"],
+            telemetry: {
+              serverId,
+              hostLabel: "ram-m13-h20",
+              sampledAt: new Date(clock - 10_000).toISOString(),
+              hostMetrics: {
+                cpuCores: 64,
+                cpuLoadPct: 35,
+                memTotalGb: 512,
+                memFreeGb: 320,
+                diskTotalGb: 2000,
+                diskFreeGb: 1200,
+                gpuTotal: 8,
+                gpuAvailable: 5,
+                agentProviders: ["codex"],
+              },
+            },
+          };
+        },
+      },
+    });
+    engine.initialize();
+
+    engine.saveResource({
+      id: "hub-host",
+      name: "Hub 本机",
+      kind: "paseo_host",
+      scope: "host:srv-hub",
+      hostId: "srv-hub",
+      unit: "GB",
+      capacity: 200,
+      safetyMargin: 20,
+      probe: { type: "builtin:paseo-host", path: "/" },
+    });
+    engine.saveResource({
+      id: "h20-host",
+      name: "ram-m13-h20",
+      kind: "paseo_host",
+      scope: "host:srv-h20",
+      hostId: "srv-h20",
+      unit: "卡",
+      capacity: 8,
+      safetyMargin: 0,
+      probe: { type: "builtin:paseo-host" },
+    });
+
+    const snap1 = await engine.pollProbesAndSample(true);
+    assert.ok(published.includes("srv-hub"));
+    const h20Probe = snap1.probes["h20-host"];
+    assert.equal(h20Probe?.total, 8);
+    assert.equal(h20Probe?.available, 5);
+    assert.equal(h20Probe?.meta?.source, "federated");
+    assert.deepEqual(h20Probe?.hostMetrics?.agentProviders, ["codex", "cursor"]);
+
+    // Remote host goes offline -> fails closed with error
+    remoteOnline = false;
+    clock += 60_000;
+    const snap2 = await engine.pollProbesAndSample(true);
+    assert.match(snap2.probes["h20-host"]?.error ?? "", /离线/);
+
+    await store.close();
+  });
 });
 
 

@@ -6,8 +6,10 @@ import {
   evaluateResourceQueue,
   leaseRequestInputSchema,
   parseResourceNumber,
+  resolveResourceHostId,
   resourceInputSchema,
   speculativeBranchStartInputSchema,
+  type HostResourceTelemetry,
   type LeaseRequestInput,
   type QueuedLeaseEntry,
   type ResourceActivityEntry,
@@ -38,14 +40,30 @@ import {
 import type { SqliteIssueStore } from "./sqlite-store.ts";
 
 const SAMPLE_INTERVAL_MS = 5 * 60_000;
+const DEFAULT_PROBE_INTERVAL_MS = 30_000;
+const REMOTE_TELEMETRY_STALE_MS = 10 * 60_000;
 const SAMPLE_RETENTION_DAYS = 30;
 const SNAPSHOT_HISTORY_DAYS = 7;
 const PROPOSAL_DISMISS_COOLDOWN_MS = 30 * 60_000;
+
+export interface ResourceFederationBridge {
+  getSelfHostId: () => string;
+  getSelfHostLabel: () => string;
+  fetchHostAvailableProviders: (serverId?: string) => Promise<string[]>;
+  publishLocalHostTelemetry: (telemetry: HostResourceTelemetry) => Promise<boolean>;
+  fetchRemoteHostTelemetry: (serverId: string) => Promise<{
+    online: boolean;
+    hostLabel: string;
+    providers: string[];
+    telemetry: HostResourceTelemetry | null;
+  }>;
+}
 
 export interface ResourceEngineOptions {
   store: SqliteIssueStore;
   getGoals: () => readonly Goal[];
   getOpenInboxCount?: () => number;
+  federation?: ResourceFederationBridge;
   now?: () => number;
   driver?: LeaseDriver;
   seedDefaults?: boolean;
@@ -55,6 +73,7 @@ export class ResourceManagerEngine {
   private readonly store: SqliteIssueStore;
   private readonly getGoals: () => readonly Goal[];
   private readonly getOpenInboxCount: () => number;
+  private readonly federation?: ResourceFederationBridge;
   private readonly now: () => number;
   private readonly driver: LeaseDriver;
   private readonly seedDefaults: boolean;
@@ -62,6 +81,7 @@ export class ResourceManagerEngine {
   private readonly resourceLocks = new Map<string, Promise<void>>();
   private readonly probes = new Map<string, ResourceProbeProvider>();
   private readonly probeSnapshots = new Map<string, ResourceProbeSnapshot>();
+  private readonly lastProbeRunMs = new Map<string, number>();
   private readonly lastSampledMs = new Map<string, number>();
   private readonly listeners = new Set<(snap: ResourceSnapshot) => void>();
 
@@ -76,6 +96,7 @@ export class ResourceManagerEngine {
     this.store = options.store;
     this.getGoals = options.getGoals;
     this.getOpenInboxCount = options.getOpenInboxCount ?? (() => 0);
+    this.federation = options.federation;
     this.now = options.now ?? (() => Date.now());
     this.driver = options.driver ?? createCommandLeaseDriver();
     this.seedDefaults = options.seedDefaults ?? true;
@@ -376,6 +397,7 @@ export class ResourceManagerEngine {
         path: input.probe?.path ?? existing?.probe.path,
         command: input.probe?.command ?? existing?.probe.command,
         timeoutMs: input.probe?.timeoutMs ?? existing?.probe.timeoutMs ?? 8_000,
+        intervalMs: input.probe?.intervalMs ?? existing?.probe.intervalMs,
       },
       driver: input.driver ?? existing?.driver,
       enabled: input.enabled ?? existing?.enabled ?? true,
@@ -421,6 +443,7 @@ export class ResourceManagerEngine {
         this.leases = this.leases.filter((l) => l.resourceId !== id);
         this.activities = this.activities.filter((a) => a.resourceId !== id);
         this.probeSnapshots.delete(id);
+        this.lastProbeRunMs.delete(id);
         this.lastSampledMs.delete(id);
       } finally {
         this.refreshProposals();
@@ -997,30 +1020,35 @@ export class ResourceManagerEngine {
         .map((listedResource) => this.withResourceLock(listedResource.id, async () => {
           const resource = this.resources.find((r) => r.id === listedResource.id);
           if (!resource || !resource.enabled) return;
-          const managedUsed = this.leases
-            .filter((l) => l.resourceId === resource.id && l.status === "active")
-            .reduce((sum, l) => sum + l.amount, 0);
+          const isZeroCostProbe =
+            resource.probe.type === "builtin:paseo-inbox" || resource.probe.type === "builtin:manual";
+          const intervalMs = resource.probe.intervalMs ?? (isZeroCostProbe ? 0 : DEFAULT_PROBE_INTERVAL_MS);
+          const lastProbeMs = this.lastProbeRunMs.get(resource.id) ?? 0;
+          const shouldProbe = forceSample || intervalMs === 0 || lastProbeMs === 0 || nowMs - lastProbeMs >= intervalMs;
 
-          const provider = this.probes.get(resource.probe.type) ?? builtinManualProbe;
-          try {
-            const snap = await provider.sample(resource, {
-              managedUsed,
-              openInboxCount,
-              nowIso,
-            });
-            if (this.resources.find((r) => r.id === resource.id) !== resource) return;
-            this.probeSnapshots.set(resource.id, snap);
-          } catch (err) {
-            if (this.resources.find((r) => r.id === resource.id) !== resource) return;
-            const prev = this.probeSnapshots.get(resource.id);
-            this.probeSnapshots.set(resource.id, {
-              total: prev?.total ?? resource.capacity,
-              available: prev?.available ?? Math.max(0, resource.capacity - managedUsed),
-              externalUsed: prev?.externalUsed,
-              resetAt: prev?.resetAt ?? null,
-              sampledAt: nowIso,
-              error: err instanceof Error ? err.message.slice(0, 240) : String(err).slice(0, 240),
-            });
+          if (shouldProbe) {
+            const managedUsed = this.leases
+              .filter((l) => l.resourceId === resource.id && l.status === "active")
+              .reduce((sum, l) => sum + l.amount, 0);
+
+            try {
+              const snap = await this.executeResourceProbe(resource, managedUsed, openInboxCount, nowMs, nowIso);
+              if (this.resources.find((r) => r.id === resource.id) !== resource) return;
+              this.probeSnapshots.set(resource.id, snap);
+              this.lastProbeRunMs.set(resource.id, nowMs);
+            } catch (err) {
+              if (this.resources.find((r) => r.id === resource.id) !== resource) return;
+              const prev = this.probeSnapshots.get(resource.id);
+              this.probeSnapshots.set(resource.id, {
+                total: prev?.total ?? resource.capacity,
+                available: prev?.available ?? Math.max(0, resource.capacity - managedUsed),
+                externalUsed: prev?.externalUsed,
+                resetAt: prev?.resetAt ?? null,
+                sampledAt: nowIso,
+                error: err instanceof Error ? err.message.slice(0, 240) : String(err).slice(0, 240),
+              });
+              this.lastProbeRunMs.set(resource.id, nowMs);
+            }
           }
 
           await this.drainQueueUnlocked(resource.id);
@@ -1057,5 +1085,119 @@ export class ResourceManagerEngine {
     this.refreshProposals();
     this.emit();
     return this.snapshot();
+  }
+
+  /**
+   * Executes a single-shot resource probe either locally or via Paseo federation
+   * when the resource targets a remote child host.
+   */
+  private async executeResourceProbe(
+    resource: ResourceDefinition,
+    managedUsed: number,
+    openInboxCount: number,
+    nowMs: number,
+    nowIso: string,
+  ): Promise<ResourceProbeSnapshot> {
+    const selfHostId = this.federation?.getSelfHostId() ?? "local";
+    const targetHostId = resolveResourceHostId(resource, selfHostId);
+    const isRemoteHost = Boolean(
+      this.federation &&
+      targetHostId &&
+      targetHostId !== "local" &&
+      targetHostId !== selfHostId,
+    );
+
+    const isFederatedBuiltin =
+      resource.probe.type === "builtin:paseo-host" ||
+      resource.probe.type === "builtin:disk" ||
+      resource.probe.type === "builtin:local-gpu";
+
+    if (isRemoteHost && isFederatedBuiltin && this.federation && targetHostId) {
+      const remote = await this.federation.fetchRemoteHostTelemetry(targetHostId);
+      if (!remote.online) {
+        throw new Error(`远端主机 ${remote.hostLabel} 当前离线`);
+      }
+      if (!remote.telemetry) {
+        const provHint = remote.providers.length > 0 ? `（已发现 Providers: ${remote.providers.join(", ")}）` : "";
+        throw new Error(`远端主机 ${remote.hostLabel} 在线${provHint}，尚未收到硬件遥测；请在子主机启用 paseo-issue 插件`);
+      }
+      const ageMs = nowMs - Date.parse(remote.telemetry.sampledAt);
+      if (Number.isFinite(ageMs) && ageMs > REMOTE_TELEMETRY_STALE_MS) {
+        throw new Error(`远端主机 ${remote.hostLabel} 硬件遥测已过期（超过 ${Math.round(REMOTE_TELEMETRY_STALE_MS / 60_000)} 分钟未更新）`);
+      }
+
+      const hm = remote.telemetry.hostMetrics;
+      const mergedProviders = Array.from(
+        new Set([...(resource.agentProviders ?? []), ...(hm.agentProviders ?? []), ...remote.providers]),
+      );
+      const hostMetrics = {
+        ...hm,
+        ...(mergedProviders.length > 0 ? { agentProviders: mergedProviders } : {}),
+      };
+
+      let total = 100;
+      let available = 100;
+      if (resource.probe.type === "builtin:disk" || (resource.probe.type === "builtin:paseo-host" && resource.unit === "GB")) {
+        total = hostMetrics.diskTotalGb;
+        available = hostMetrics.diskFreeGb;
+      } else if (resource.probe.type === "builtin:local-gpu" || (resource.probe.type === "builtin:paseo-host" && resource.unit === "卡")) {
+        if (typeof hostMetrics.gpuTotal !== "number") {
+          throw new Error(`远端主机 ${remote.hostLabel} 未检测到 NVIDIA GPU`);
+        }
+        total = hostMetrics.gpuTotal;
+        available = hostMetrics.gpuAvailable ?? 0;
+      } else {
+        const memUsedPct = hostMetrics.memTotalGb > 0
+          ? Math.round(((hostMetrics.memTotalGb - hostMetrics.memFreeGb) / hostMetrics.memTotalGb) * 100)
+          : 0;
+        const diskUsedPct = hostMetrics.diskTotalGb > 0
+          ? Math.round(((hostMetrics.diskTotalGb - hostMetrics.diskFreeGb) / hostMetrics.diskTotalGb) * 100)
+          : 0;
+        const pressurePct = Math.min(100, Math.max(hostMetrics.cpuLoadPct, memUsedPct, diskUsedPct));
+        total = 100;
+        available = Math.max(0, 100 - pressurePct);
+      }
+
+      const externalUsed = Math.max(0, Math.round((total - available - managedUsed) * 10) / 10);
+      return {
+        total,
+        available,
+        externalUsed,
+        sampledAt: remote.telemetry.sampledAt,
+        hostMetrics,
+        meta: {
+          source: "federated",
+          hostLabel: remote.hostLabel,
+        },
+      };
+    }
+
+    // Local probe execution
+    const agentProviders =
+      resource.probe.type === "builtin:paseo-host" && this.federation
+        ? await this.federation.fetchHostAvailableProviders(selfHostId).catch(() => [])
+        : undefined;
+
+    const provider = this.probes.get(resource.probe.type) ?? builtinManualProbe;
+    const snap = await provider.sample(resource, {
+      managedUsed,
+      openInboxCount,
+      nowIso,
+      agentProviders,
+    });
+
+    // Publish local host hardware telemetry so parent Hub nodes can aggregate it via Paseo federation
+    if (resource.probe.type === "builtin:paseo-host" && snap.hostMetrics && this.federation) {
+      void this.federation
+        .publishLocalHostTelemetry({
+          serverId: selfHostId,
+          hostLabel: this.federation.getSelfHostLabel(),
+          sampledAt: snap.sampledAt,
+          hostMetrics: snap.hostMetrics,
+        })
+        .catch(() => undefined);
+    }
+
+    return snap;
   }
 }

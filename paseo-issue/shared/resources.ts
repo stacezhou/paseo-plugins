@@ -32,6 +32,7 @@ export const resourceProbeConfigSchema = z.object({
   path: z.string().trim().max(4096).optional(),
   command: z.string().trim().max(2000).optional(),
   timeoutMs: z.number().int().min(500).max(60_000).default(8_000),
+  intervalMs: z.number().int().min(5_000).max(86_400_000).optional(),
 });
 export type ResourceProbeConfig = z.infer<typeof resourceProbeConfigSchema>;
 
@@ -97,6 +98,35 @@ export const hostMetricsSchema = z.object({
   agentProviders: z.array(z.string()).optional(),
 });
 export type HostMetrics = z.infer<typeof hostMetricsSchema>;
+
+export const HOST_RESOURCE_TELEMETRY_METADATA_KEY = "paseo-issue.hostTelemetry";
+
+export const hostResourceTelemetrySchema = z.object({
+  serverId: z.string().trim().min(1),
+  hostLabel: z.string().default(""),
+  sampledAt: z.string(),
+  hostMetrics: hostMetricsSchema,
+});
+export type HostResourceTelemetry = z.infer<typeof hostResourceTelemetrySchema>;
+
+export function parseHostResourceTelemetry(
+  metadata: Readonly<Record<string, unknown>> | null | undefined,
+): HostResourceTelemetry | null {
+  if (!metadata || typeof metadata !== "object") return null;
+  const raw = metadata[HOST_RESOURCE_TELEMETRY_METADATA_KEY];
+  if (!raw || typeof raw !== "object") return null;
+  const parsed = hostResourceTelemetrySchema.safeParse(raw);
+  return parsed.success ? parsed.data : null;
+}
+
+export function formatProbeIntervalLabel(intervalMs: number | undefined | null): string {
+  const ms = typeof intervalMs === "number" && Number.isFinite(intervalMs) ? intervalMs : 30_000;
+  if (ms < 60_000) return `每 ${Math.round(ms / 1000)}s 采样`;
+  const min = Math.round(ms / 60_000);
+  if (min < 60) return `每 ${min}m 采样`;
+  const hours = Math.round((min / 60) * 10) / 10;
+  return `每 ${hours}h 采样`;
+}
 
 /**
  * Standard SPI output for any ResourceProbe (built-in or user command).

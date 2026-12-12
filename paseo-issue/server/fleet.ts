@@ -8,6 +8,11 @@ import {
   type SyncedComputationObservation,
 } from "../shared/binding-metadata.ts";
 import type { BackgroundWorkItem, HostInfo, LiveSession, LiveSessionStatus, NativeHeartbeat } from "../shared/contracts.ts";
+import {
+  HOST_RESOURCE_TELEMETRY_METADATA_KEY,
+  parseHostResourceTelemetry,
+  type HostResourceTelemetry,
+} from "../shared/resources.ts";
 import { makeSessionKey, resolveSessionDisplayTitle } from "../shared/health.ts";
 import {
   type BackgroundWorkObservation,
@@ -707,6 +712,92 @@ export class FleetBridge {
       workspaceName: chosenWs.title || chosenWs.name || chosenWs.id,
       title: options.title.slice(0, 58),
       provider,
+    };
+  }
+
+  /** Lists enabled/available agent provider IDs on local or federated remote host. */
+  async fetchHostAvailableProviders(serverId?: string): Promise<string[]> {
+    const client = await this.getClient(serverId);
+    if (!client) return [];
+    try {
+      const avail = await client.providers.listAvailable();
+      return (avail?.providers ?? [])
+        .filter((p) => p.available)
+        .map((p) => p.provider)
+        .filter((id): id is string => typeof id === "string" && id.trim().length > 0);
+    } catch {
+      return [];
+    }
+  }
+
+  /**
+   * Publishes local host hardware telemetry onto an active local workspace's metadata
+   * so federated Hub nodes can aggregate remote child host metrics over Paseo federation without SSH.
+   */
+  async publishLocalHostTelemetry(telemetry: HostResourceTelemetry): Promise<boolean> {
+    if (!this.localPaseo) return false;
+    try {
+      const wsList = await this.localPaseo.workspaces.list({ page: { limit: 20 } });
+      const target = wsList.entries[0];
+      if (!target) return false;
+      const wsRef = this.localPaseo.workspaces.ref(target.id) as {
+        update?: (patch: { metadata?: Record<string, unknown> }) => Promise<unknown>;
+      };
+      if (typeof wsRef?.update !== "function") return false;
+      await wsRef.update({
+        metadata: {
+          [HOST_RESOURCE_TELEMETRY_METADATA_KEY]: telemetry,
+        },
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Fetches federated hardware telemetry and installed providers from a remote Paseo child host.
+   */
+  async fetchRemoteHostTelemetry(serverId: string): Promise<{
+    online: boolean;
+    hostLabel: string;
+    providers: string[];
+    telemetry: HostResourceTelemetry | null;
+  }> {
+    const hostLabel = this.getHostLabel(serverId);
+    const knownHost = this.hosts.find((h) => h.serverId === serverId);
+    if (knownHost && knownHost.status !== "online") {
+      return { online: false, hostLabel, providers: [], telemetry: null };
+    }
+    const client = await this.getClient(serverId);
+    if (!client) {
+      return { online: false, hostLabel, providers: [], telemetry: null };
+    }
+
+    const [providers, wsList] = await Promise.all([
+      this.fetchHostAvailableProviders(serverId),
+      client.workspaces.list({ page: { limit: 30 } }).catch(() => ({ entries: [] })),
+    ]);
+
+    let latest: HostResourceTelemetry | null = null;
+    let latestMs = -1;
+    for (const ws of wsList.entries) {
+      const meta = (ws as { metadata?: Record<string, unknown> | null }).metadata;
+      const parsed = parseHostResourceTelemetry(meta);
+      if (!parsed) continue;
+      if (parsed.serverId !== serverId && parsed.serverId !== "local") continue;
+      const ts = Date.parse(parsed.sampledAt);
+      if (Number.isFinite(ts) && ts > latestMs) {
+        latestMs = ts;
+        latest = parsed;
+      }
+    }
+
+    return {
+      online: true,
+      hostLabel,
+      providers,
+      telemetry: latest,
     };
   }
 

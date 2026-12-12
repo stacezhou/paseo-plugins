@@ -5,6 +5,7 @@ import type { Goal, LiveSession } from "../shared/contracts";
 import {
   buildResourceHistoryBuckets,
   computeResourceCapacityView,
+  formatProbeIntervalLabel,
   formatQuotaResetLabel,
   matchesResourceHost,
   type ResourceDefinition,
@@ -572,7 +573,8 @@ export function ResourcesScreen({
         >
           <View style={{ flexDirection: "row", justifyContent: "space-between", flexWrap: "wrap", gap: 6 }}>
             <Text style={{ fontSize: 12, fontFamily: MONO_FONT, color: colors.foregroundMuted }}>
-              {KIND_LABELS[res.kind]} · {res.scope} · {PROBE_LABELS[res.probe.type]}
+              {KIND_LABELS[res.kind]} · {res.scope} · {PROBE_LABELS[res.probe.type]} · {formatProbeIntervalLabel(res.probe.intervalMs)}
+              {probe?.meta?.source === "federated" ? " · 联邦子主机上报" : ""}
             </Text>
             {resetLabel ? (
               <Text style={{ fontSize: 12, fontFamily: MONO_FONT, color: colors.accent, fontWeight: "600" }}>

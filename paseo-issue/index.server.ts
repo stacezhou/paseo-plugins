@@ -124,6 +124,13 @@ export default function contribute(server: PluginServerContext) {
         const snap = engine.snapshot();
         return countOpenInboxItems(snap.goals, snap.liveSessions);
       },
+      federation: {
+        getSelfHostId: () => fleet.getSelfHost().serverId,
+        getSelfHostLabel: () => fleet.getSelfHost().label,
+        fetchHostAvailableProviders: (serverId) => fleet.fetchHostAvailableProviders(serverId),
+        publishLocalHostTelemetry: (telemetry) => fleet.publishLocalHostTelemetry(telemetry),
+        fetchRemoteHostTelemetry: (serverId) => fleet.fetchRemoteHostTelemetry(serverId),
+      },
     });
     resMgr.initialize();
     resourceManager = resMgr;
@@ -150,12 +157,8 @@ export default function contribute(server: PluginServerContext) {
   const pollComputations = createPollingTask(async () => {
     if (!disposed && tracker) await tracker.pollComputations();
   }, logPollingError);
-  let lastResourcePollAt = 0;
   const pollResources = createPollingTask(async () => {
     if (disposed || !resourceManager) return;
-    const nowMs = Date.now();
-    if (nowMs - lastResourcePollAt < 30_000) return;
-    lastResourcePollAt = nowMs;
     await resourceManager.pollProbesAndSample(false);
   }, logPollingError);
   const timer = setInterval(() => {

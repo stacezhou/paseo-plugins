@@ -20,9 +20,9 @@ export async function paseo(args, timeout = 30000) {
   return JSON.parse(stdout);
 }
 
-async function update(host, endpoint, id, check, cli) {
+async function directUpdate(host, endpoint, id, check, cli) {
   if (!/^(tcp|wss?):\/\/[^/?#@\s]+$/.test(endpoint)) {
-    throw new Error("Provide a direct TCP/WS/WSS endpoint in targets.json");
+    throw new Error("地址映射需要使用 tcp://、ws:// 或 wss://");
   }
   const target = ["--host", endpoint];
   const remote = await cli(["daemon", "status", ...target]);
@@ -32,6 +32,47 @@ async function update(host, endpoint, id, check, cli) {
 
   const results = await cli(["plugin", "update", id, check ? "--check" : "--yes", ...target], 660000);
   const result = results.find(item => item.id === id);
+  return describe(result, check);
+}
+
+// A host summary deliberately omits SSH credentials and Relay pairing data.
+// Ask the originating daemon to open its saved route instead of rebuilding it.
+async function openRoute(self, serverId) {
+  const { createLeanHostClient, createHostTransportFactory } = await import("@getpaseo/client/node");
+  const origin = self.listen ? self : await paseo(["daemon", "status"]);
+  if (origin.serverId !== self.serverId || !origin.listen) {
+    throw new Error("无法确认管理主机，请检查本机 Paseo CLI 和 PASEO_HOME");
+  }
+  const via = origin.listen.replace(/^0\.0\.0\.0:/, "127.0.0.1:").replace(/^\[::\]:/, "[::1]:");
+  const transportFactory = createHostTransportFactory({ via, serverId }, undefined, {
+    connectTimeoutMs: 15000,
+  });
+  return createLeanHostClient(via, {
+    clientId: crypto.randomUUID(), transportFactory, reconnect: { enabled: false },
+    connectTimeoutMs: 30000,
+  });
+}
+
+async function routedUpdate(self, host, id, check, open) {
+  const client = await open(self, host.serverId);
+  try {
+    await client.connect();
+    if (client.getLastServerInfoMessage()?.serverId !== host.serverId) {
+      throw new Error("Remote serverId mismatch");
+    }
+    const plugins = await client.listPlugins();
+    if (!plugins.some(plugin => plugin.id === id)) return { status: "skipped (not installed)", detail: "" };
+    const previews = await client.previewPluginUpdates({ pluginId: id });
+    const preview = previews.find(item => item.id === id);
+    if (check || preview?.outcome !== "update" || !preview.proposal) return describe(preview, check);
+    const results = await client.applyPluginUpdates([preview.proposal]);
+    return describe(results.find(item => item.id === id), false);
+  } finally {
+    await client.close();
+  }
+}
+
+function describe(result, check) {
   const current = result?.current?.currentRevision ?? result?.plugin?.installation?.currentRevision;
   const next = result?.target?.commit ?? result?.target?.version;
   const detail = [...new Set([current, next].filter(Boolean))].join(" → ");
@@ -48,7 +89,7 @@ async function update(host, endpoint, id, check, cli) {
   throw new Error(result?.error || "Update was not confirmed");
 }
 
-export async function runFleet({ self, hosts, targets, id, check, report }, cli = paseo) {
+export async function runFleet({ self, hosts, targets, id, check, report }, cli = paseo, open = openRoute) {
   const seen = new Set([self.serverId]);
   const pending = [];
   for (const host of hosts) {
@@ -66,7 +107,10 @@ export async function runFleet({ self, hosts, targets, id, check, report }, cli 
     for (const host of pendingIterator) {
       try {
         const endpoint = targets[host.serverId] ?? host.targetDescription;
-        const { status, detail } = await update(host, endpoint, id, check, cli);
+        const routed = targets[host.serverId] == null && /^(ssh|relay):/.test(endpoint);
+        const { status, detail } = routed
+          ? await routedUpdate(self, host, id, check, open)
+          : await directUpdate(host, endpoint, id, check, cli);
         report(host, status, detail);
       } catch (error) {
         report(host, "failed", error.message);

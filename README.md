@@ -45,7 +45,7 @@ paseo plugin install github:stacezhou/paseo-plugins:paseo-plugin-manager
 ```
 
 Open **设置 → 插件 → 跨主机插件升级**, enter the plugin ID, then select **检查更新** to preview
-or **一键升级全部** to update immediately. A's daemon needs `paseo` on PATH.
+or **一键升级全部** to update immediately. A's daemon needs `paseo` and `npm` on PATH. SSH and Relay hosts use the saved route through A automatically.
 The optional address map lives at `$PASEO_HOME/paseo-plugin-manager/targets.json`
 (default home `~/.paseo`). Results persist in memory until the next run or reload.
 
@@ -56,6 +56,7 @@ Check the destinations with `paseo host ls --json`. Only hosts registered
 with A's daemon are included. Set `PASEO_HOME` if A uses a custom home.
 
 ```bash
+npm ci --prefix paseo-plugin-manager --omit=dev --ignore-scripts
 node scripts/update-plugin.mjs paseo-issue --check
 node scripts/update-plugin.mjs paseo-issue
 ```
@@ -66,9 +67,9 @@ The script checks each server ID, processes up to four hosts at once, and
 skips A, duplicates, offline or disabled hosts, and missing or local-directory
 plugins. Failures are reported per host and set a nonzero exit code.
 
-The CLI must be able to connect directly from A. Saved SSH, Relay, passwords
-and custom WebSocket paths cannot be reconstructed from the host list.
-For these hosts, supply a reachable endpoint such as a local forwarded port
+SSH and Relay destinations use their registered server IDs through A.
+Direct TCP and WebSocket destinations still use the CLI. If you need to
+override a route, supply a reachable endpoint such as a local forwarded port
 with `--targets targets.json`. This file overrides addresses only, it does
 not filter the host list. Use server IDs from `paseo host ls --json`.
 

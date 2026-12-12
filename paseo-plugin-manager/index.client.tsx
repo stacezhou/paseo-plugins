@@ -67,7 +67,7 @@ function SettingsScreen({ theme: { colors: c } }: PluginSurfaceProps) {
 
   return <View style={{ gap: 16, paddingBottom: 24 }}>
     <Text style={{ color: c.foregroundMuted, lineHeight: 21 }}>
-      仅升级在线直连主机上已安装的指定插件。每台主机沿用自己的安装来源，升级后会重新加载插件。
+      仅升级在线主机上已安装的指定插件，支持 SSH 和 Relay。每台主机沿用自己的安装来源，升级后会重新加载插件。
     </Text>
     <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8, alignItems: "center" }}>
       <TextInput accessibilityLabel="插件 ID" placeholder="插件 ID，例如 paseo-issue" placeholderTextColor={c.foregroundMuted}
